@@ -22,8 +22,9 @@ elseif(WIN32)
   if(MSVC)
     # Static CRT so a clean Win7 machine needs no VC++ redistributable
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    add_compile_options(/utf-8)
   elseif(MINGW)
-    add_compile_options(-static-libgcc -static-libstdc++)
+    add_compile_options(-static-libgcc -static-libstdc++ -finput-charset=UTF-8 -fexec-charset=UTF-8)
     # Full -static also static-links libwinpthread (std::thread); plain
     # -static-libstdc++ alone still imports libwinpthread-1.dll, which a
     # clean Win7 does not have. CRT stays system msvcrt.dll (Win7 built-in)
