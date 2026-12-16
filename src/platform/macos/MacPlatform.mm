@@ -7,6 +7,7 @@
 #include "KeyMap.h"
 #include "Logger.h"
 #include "PlatformReal.h"
+#include <algorithm>
 #include <atomic>
 #include <cmath>
 #include <future>
@@ -26,6 +27,13 @@ constexpr uint64_t kDevRCmd   = 0x00000010ULL;
 constexpr uint64_t kDevLAlt   = 0x00000020ULL;
 constexpr uint64_t kDevRAlt   = 0x00000040ULL;
 constexpr uint64_t kDevRCtl   = 0x00002000ULL;
+
+// Right after entering remote mode, the cursor warp from the host edge to the
+// park point contaminates the next event's kCGMouseEventDeltaX/Y with a huge
+// jump (e.g. -959 px). Drop/limit such deltas so they cannot trigger an
+// immediate switch back to the host.
+constexpr int64_t kRemoteEnterGuardMs = 100;
+constexpr double kMaxRemoteDeltaPx = 256.0;
 
 struct MacScreenInfo : IScreenInfo {
   int width() const override {
@@ -298,6 +306,7 @@ struct MacCapture : IInputCapture {
   // Sub-pixel / continuous trackpad accumulators (accessed only on tap thread).
   double fracX = 0.0, fracY = 0.0;
   double scrollAccumX = 0.0, scrollAccumY = 0.0;
+  int64_t enterRemoteMs = 0;
 
   bool start() override {
     if (!AXIsProcessTrusted()) {
@@ -434,8 +443,19 @@ struct MacCapture : IInputCapture {
       case kCGEventOtherMouseDragged: {
         if (engine->isRemoteActive()) {
           // Cursor is disassociated and parked; forward exact hardware relative deltas.
-          cap->fracX += CGEventGetDoubleValueField(event, kCGMouseEventDeltaX);
-          cap->fracY += CGEventGetDoubleValueField(event, kCGMouseEventDeltaY);
+          double rawDx = CGEventGetDoubleValueField(event, kCGMouseEventDeltaX);
+          double rawDy = CGEventGetDoubleValueField(event, kCGMouseEventDeltaY);
+          // Discard warp-polluted jump right after entering remote mode.
+          if (nowMs() - cap->enterRemoteMs < kRemoteEnterGuardMs &&
+              (std::abs(rawDx) > kMaxRemoteDeltaPx || std::abs(rawDy) > kMaxRemoteDeltaPx)) {
+            cap->fracX = 0.0;
+            cap->fracY = 0.0;
+            return nullptr;
+          }
+          rawDx = std::clamp(rawDx, -kMaxRemoteDeltaPx, kMaxRemoteDeltaPx);
+          rawDy = std::clamp(rawDy, -kMaxRemoteDeltaPx, kMaxRemoteDeltaPx);
+          cap->fracX += rawDx;
+          cap->fracY += rawDy;
           int dx = int(std::trunc(cap->fracX));
           int dy = int(std::trunc(cap->fracY));
           cap->fracX -= dx;
@@ -451,6 +471,7 @@ struct MacCapture : IInputCapture {
         cap->fracY = 0.0;
         CGPoint p = CGEventGetLocation(event);
         bool consumed = engine->localMouseMove(int(std::floor(p.x)), int(std::floor(p.y)));
+        if (consumed && engine->isRemoteActive()) cap->enterRemoteMs = nowMs();
         return consumed ? nullptr : event;
       }
       case kCGEventLeftMouseDown:

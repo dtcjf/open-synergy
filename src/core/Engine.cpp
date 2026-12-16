@@ -12,6 +12,8 @@ namespace osyn {
 namespace {
 constexpr int kReturnEdgeInset = 4;
 constexpr int64_t kReturnBounceGuardMs = 120;
+constexpr int64_t kEnterBounceGuardMs = 100;
+constexpr int kMaxRemoteDeltaPx = 128;
 }  // namespace
 
 int64_t nowMs() {
@@ -260,6 +262,7 @@ void Engine::switchToClientLocked(const std::string& name, int vx, int vy, Trans
   if (!wasHost) sendTo(active_, MsgType::Leave, payloadLeave(1));
   active_ = name;
   remoteActive_.store(true, std::memory_order_release);
+  lastEnterClientMs_ = nowMs();
   virtualX_ = vx;
   virtualY_ = vy;
   int cx = std::min(std::max(vx - target->x, 0), std::max(0, target->w - 1));
@@ -307,27 +310,38 @@ void Engine::releaseAllLocked() {
 bool Engine::applyRemoteDeltaLocked(int dx, int dy, bool warpEachMove, TransitionAction& act) {
   const ScreenRect* host = cfg_.hostScreen();
   if (!host || active_.empty()) return false;
+  // Clamp single-event jumps so a corrupted delta (e.g. a cursor-warp echo)
+  // cannot traverse the whole client screen in one event.
+  dx = std::clamp(dx, -kMaxRemoteDeltaPx, kMaxRemoteDeltaPx);
+  dy = std::clamp(dy, -kMaxRemoteDeltaPx, kMaxRemoteDeltaPx);
   if (dx == 0 && dy == 0) return true;
 
   int nvx = virtualX_ + dx;
   int nvy = virtualY_ + dy;
+  const ScreenRect* cur = cfg_.findScreen(active_);
   Crossing c = checkCrossing(cfg_.screens, active_, nvx, nvy);
   if (c.crossed) {
-    const ScreenRect* cur = cfg_.findScreen(active_);
     if (c.neighbor == host->name) {
-      switchToHostLocked(c.dir, c.virtualX, c.virtualY, act);
-      return true;
+      bool justEntered = (nowMs() - lastEnterClientMs_) < kEnterBounceGuardMs;
+      if (!justEntered) {
+        switchToHostLocked(c.dir, c.virtualX, c.virtualY, act);
+        return true;
+      }
+      // Enter guard: ignore a transient bounce back to host right after
+      // entering a client (warp residue / trackpad jitter). Fall through and
+      // clamp at the entry edge instead.
+    } else {
+      bool known = false;
+      {
+        std::lock_guard<std::mutex> ck(clientsMu_);
+        known = clients_.count(c.neighbor) != 0;
+      }
+      if (known) {
+        switchToClientLocked(c.neighbor, c.virtualX, c.virtualY, act);
+        return true;
+      }
     }
-    bool known = false;
-    {
-      std::lock_guard<std::mutex> ck(clientsMu_);
-      known = clients_.count(c.neighbor) != 0;
-    }
-    if (known) {
-      switchToClientLocked(c.neighbor, c.virtualX, c.virtualY, act);
-      return true;
-    }
-    // Neighbour not connected: clamp inside current client.
+    // Neighbour not connected (or bounce blocked): clamp inside current client.
     if (cur) {
       nvx = std::min(std::max(nvx, cur->x), cur->x + cur->w - 1);
       nvy = std::min(std::max(nvy, cur->y), cur->y + cur->h - 1);
@@ -343,7 +357,6 @@ bool Engine::applyRemoteDeltaLocked(int dx, int dy, bool warpEachMove, Transitio
   }
 
   // Clamp if exited an outer edge with no neighbour.
-  const ScreenRect* cur = cfg_.findScreen(active_);
   if (cur) {
     nvx = std::min(std::max(nvx, cur->x), cur->x + cur->w - 1);
     nvy = std::min(std::max(nvy, cur->y), cur->y + cur->h - 1);

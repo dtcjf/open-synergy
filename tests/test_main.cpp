@@ -199,6 +199,13 @@ void testEngineIntegration() {
   CHECK(server.isRemoteActive(), "remoteActive flag set");
   CHECK(waitFor([&] { return !inj->moves().empty() && inj->moves().back().first == 0; }), "client cursor entered at left edge");
 
+  // Regression: a warp-polluted huge negative delta right after entering must NOT bounce back to host.
+  CHECK(server.localMouseDelta(-900, 0), "warp-polluted delta consumed");
+  CHECK(waitFor([&] { return !inj->moves().empty() && inj->moves().back().first == 0; }),
+        "polluted jump clamped at client entry edge");
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  CHECK(server.activeScreen() == "ClientA", "enter guard prevents instant bounce back to host");
+
   // Unpaired key-up while on client must NOT be swallowed (prevents stuck keys on host).
   CHECK(!server.localKey(osyn::hid::kLShift, false), "unpaired key-up passes through to host");
 

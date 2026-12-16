@@ -109,6 +109,7 @@ class Engine {
   std::set<int> pressedButtons_;
   int64_t lastFrameMs_ = 0;         // client role: last frame received from server
   int64_t lastReturnToHostMs_ = 0;  // server role: anti-bounce guard after returning to host
+  int64_t lastEnterClientMs_ = 0;   // server role: anti-bounce guard after entering a client
 };
 
 int64_t nowMs();
