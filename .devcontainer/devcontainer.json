@@ -4,6 +4,6 @@
   "features": {
     "ghcr.io/devcontainers/features/sshd:1": { "version": "latest" }
   },
-  "postCreateCommand": "sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends g++-mingw-w64-i686 binutils-mingw-w64-i686 nsis zip file",
+  "postCreateCommand": "sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends g++-mingw-w64-i686 g++-mingw-w64-i686-posix binutils-mingw-w64-i686 nsis zip file",
   "workspaceFolder": "/workspaces/open-synergy"
 }

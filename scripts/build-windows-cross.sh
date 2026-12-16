@@ -34,10 +34,10 @@ ensure_tools() {
       echo "Installing missing tools: ${missing[*]}"
       $SUDO apt-get update
       $SUDO env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
-        g++-mingw-w64-i686 binutils-mingw-w64-i686 nsis zip file cmake
+        g++-mingw-w64-i686 g++-mingw-w64-i686-posix binutils-mingw-w64-i686 nsis zip file cmake
     else
       echo "ERROR: missing tools (${missing[*]}) and no apt-get available." >&2
-      echo "Debian/Ubuntu: sudo apt-get install -y g++-mingw-w64-i686 binutils-mingw-w64-i686 nsis zip cmake" >&2
+      echo "Debian/Ubuntu: sudo apt-get install -y g++-mingw-w64-i686 g++-mingw-w64-i686-posix binutils-mingw-w64-i686 nsis zip cmake" >&2
       echo "macOS:         brew install mingw-w64 cmake nsis zip" >&2
       exit 1
     fi
@@ -73,6 +73,7 @@ audit_pe() {
 ensure_tools
 
 echo "=== Configure (MinGW-w64 i686 -> Windows 7 x86, Release)"
+rm -rf "$BUILD_DIR"
 cmake -S . -B "$BUILD_DIR" \
   -DCMAKE_TOOLCHAIN_FILE="$ROOT/cmake/mingw-i686-win7.cmake" \
   -DCMAKE_BUILD_TYPE=Release
