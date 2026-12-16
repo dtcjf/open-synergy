@@ -1,0 +1,141 @@
+# OpenSynergy
+
+一套键鼠控制多台不同操作系统的电脑——Synergy 核心子集的开源复刻实现。
+主机（server）接物理键盘鼠标，把输入事件经局域网发给被控机（client）注入；
+光标移出屏幕边缘自动切到相邻的被控机。
+
+## 支持平台
+
+| 平台 | 架构 | 说明 |
+| --- | --- | --- |
+| macOS 11+ | Apple Silicon (arm64) | 原生 `.app`，CGEventTap 捕获 / CGEvent 注入 |
+| Windows 7 SP1 | 32 位 (x86) | LL Hook 捕获 / SendInput 注入，静态 CRT 免运行库 |
+
+双向支持：macOS 和 Windows 都能当主机或被控机。
+
+## 功能（MVP）
+
+- 鼠标移动 / 点击 / 拖拽 / 滚轮、键盘全键（含修饰键组合）转发
+- 屏幕边缘自动切换（可视化布局编辑器拖拽屏幕框定相邻关系）
+- 手动 IP 添加被控机、断线自动重连、切换/断线时强制释放按键防卡键
+- 配置文件双端通用（INI 式文本）
+
+非目标（预留扩展位，二期）：剪贴板同步、文件拖拽、TLS 加密与配对、自动发现、多显示器主机。
+**MVP 是局域网明文协议，只能在可信的家庭/办公内网使用。**
+
+## 已知限制
+
+- 主机光标触到屏幕边缘像素即切换（操作系统把光标钳在边缘内，无法感知"再往外移"）
+- 非美式键盘布局、死键、IME 组合输入不支持（按键以 HID 用法码 + 扫描码传输）
+- Windows：UAC 安全桌面、更高完整性进程（UIPI）下注入被系统拒绝；Ctrl+Alt+Del 不可转发
+- macOS：锁定屏幕 / 登录窗口下不可控
+
+## 构建
+
+### macOS（Apple Silicon）
+
+```sh
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+cmake --build build -j
+./build/synergy-tests     # 单元 + 回环集成测试
+open build/OpenSynergy.app
+```
+
+打包：`scripts/package-macos.sh` 生成 `dist/OpenSynergy-macOS-arm64.zip`。
+
+### Windows 7 32 位（需在 Windows 机器/云端构建机上执行）
+
+必须使用 **Visual Studio 2019 (v142)**——VS2022 已放弃 Windows 7 目标。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1
+```
+
+脚本以 `-A Win32` 配置 x86、静态 CRT（`/MT`），在干净的 Win7 SP1 上免安装运行。
+本节的云端/Windows 构建机验证是 Windows 二进制的交付前置步骤。
+
+## 使用
+
+1. 两台机器都安装并打开 OpenSynergy（GUI）。
+2. 被控机：角色选 Client，填这台机器的名字（如 `WinPC`），点 Start。
+3. 主机：角色选 Server，填本机名，在布局画布把被控机屏幕框拖到本机屏幕的
+   左/右/上/下侧相邻位置，填入被控机名字与 IP，点 Add，再点 Start。
+4. 在主机上把光标推向该边缘即可切换；把光标从被控机推回对应边缘即可返回。
+
+macOS 权限：主机首次启动会请求"辅助功能"权限。请到
+系统设置 → 隐私与安全性 → 辅助功能 中启用 **OpenSynergy** 并重启该应用
+（权限按应用签名授予，CLI 裸二进制不适合做主机，请用 `.app`）。
+
+Windows：防火墙放行 OpenSynergy（入站 TCP 24800），被控机需能被主机直连。
+
+配置文件保存在 `~/.open-synergy.conf`，GUI 与 CLI 共用同一格式：
+
+```ini
+[app]
+role=server
+name=MyMac
+listen=0.0.0.0
+port=24800
+serverHost=192.168.1.20
+serverPort=24800
+backend=real
+
+[screen "MyMac"]
+x=0
+y=0
+w=1920
+h=1080
+ip=
+port=24800
+host=1
+
+[screen "WinPC"]
+x=1920
+y=0
+w=1920
+h=1080
+ip=192.168.1.20
+port=24800
+host=0
+```
+
+## CLI（无界面 / 脚本 / 测试）
+
+```sh
+# 主机（演示模式：null 后端 + 合成事件，无需权限即可双机房验证切换逻辑）
+open-synergy-cli --backend null --role server --name HostPC --port 24931 \
+  --client 'ClientA=1920,0,1920,1080@127.0.0.1' --demo
+
+# 被控机
+open-synergy-cli --backend null --role client --name ClientA \
+  --server-host 127.0.0.1 --port 24931
+```
+
+`--backend real`（默认）使用真实捕获/注入；`--help` 查看全部选项。
+
+## 架构
+
+```
+src/core/      协议编解码(12字节帧头) / TCP 网络 / 布局几何 / 配置 / 引擎 / HID 映射表
+src/platform/  平台抽象接口 IScreenInfo / IInputInjector / IInputCapture
+  macos/       CGEventTap + CGEvent 注入 + 权限检测
+  windows/     WH_KEYBOARD_LL/WH_MOUSE_LL + SendInput（仅 Win7 可用 API）
+src/app/       CLI、macOS AppKit GUI、Windows Win32 GUI、Info.plist
+tests/         协议/布局/键码映射/配置单测 + 双引擎回环集成测试
+```
+
+- 线协议以 USB HID 用法码为标准键码（macOS 虚拟键码、Windows 扫描码互不兼容），两端各维护映射表（`src/core/KeyMap.cpp`）。
+- 鼠标用绝对坐标（被控机屏幕像素空间），不受两端鼠标加速设置影响。
+- 引擎（`src/core/Engine.cpp`）是唯一持有切换状态机的一方：主机以主屏原点算虚拟桌面坐标，
+  进入被控机后把本地光标"停泊"在屏幕中心、用其位移增量推进被控机虚拟坐标，越界即切换；
+  被控机只是无状态注入端。
+
+## 测试
+
+```sh
+cmake --build build && ./build/synergy-tests   # macOS 本机
+ctest --test-dir build                          # 同样可用
+```
+
+覆盖：帧编解码（含分片喂入/坏数据）、布局相邻与越界判定、双端 HID 映射、
+配置往返、server/client 双引擎回环（切换、按键转发、返回释放）。

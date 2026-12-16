@@ -1,0 +1,85 @@
+#pragma once
+#include "Config.h"
+#include "Net.h"
+#include "Platform.h"
+#include <atomic>
+#include <map>
+#include <memory>
+#include <mutex>
+#include <set>
+#include <thread>
+#include <vector>
+
+namespace osyn {
+
+class Engine {
+ public:
+  explicit Engine(AppConfig cfg);
+  ~Engine();
+  Engine(const Engine&) = delete;
+  Engine& operator=(const Engine&) = delete;
+
+  bool start();
+  void stop();
+  bool running() const { return running_; }
+  int boundPort() const { return listener_ ? listener_->boundPort() : cfg_.port; }
+  bool connected() const;
+  std::string activeScreen() const;  // "" = this machine is the active (host) screen
+  AppConfig& config() { return cfg_; }
+  const AppConfig& config() const { return cfg_; }
+  NullInjector* nullInjector() { return dynamic_cast<NullInjector*>(injector_.get()); }
+
+  // Local input entry points (called by platform capture, and by tests/demo).
+  // Coordinates are host-screen pixels (top-left origin, y down).
+  // Return true when the event was consumed (forwarded, not applied locally).
+  bool localMouseMove(int x, int y);
+  bool localMouseButton(int button, bool down);
+  bool localMouseWheel(int dx, int dy);
+  bool localKey(uint16_t hid, bool down);
+
+ private:
+  struct ClientInfo { std::shared_ptr<TcpConnection> conn; std::string name; int64_t lastSeenMs = 0; };
+
+  void acceptLoop();
+  void clientRecvLoop(std::shared_ptr<TcpConnection> conn, std::string remoteName);
+  void serverRecvLoop(std::shared_ptr<TcpConnection> conn);            // client role
+  void connectLoop();                                                  // client role (reconnect)
+  void heartbeatLoop();
+  void onClientDisconnected(const std::string& name);
+  void dispatchClientFrame(const Frame& f);                            // client role: inject
+  bool sendTo(const std::string& screenName, MsgType t, const std::vector<uint8_t>& payload);
+  void broadcast(MsgType t, const std::vector<uint8_t>& payload);
+  void switchToClientLocked(const std::string& name, int virtualX, int virtualY, bool& needWarpPark);
+  void switchToHostLocked(int virtualX, int virtualY, int& warpX, int& warpY, bool& needWarp);
+  void releaseAllLocked();
+  std::pair<int,int> parkPointLocked() const;
+  void warpPark();
+
+  AppConfig cfg_;
+  std::unique_ptr<IScreenInfo> screen_;
+  std::unique_ptr<IInputInjector> injector_;
+  std::unique_ptr<IInputCapture> capture_;
+
+  std::atomic<bool> running_{false};
+  std::shared_ptr<TcpConnection> listener_;
+  std::shared_ptr<TcpConnection> serverConn_;  // client role
+  mutable std::mutex serverConnMu_;
+
+  std::thread acceptThread_, netThread_, heartbeatThread_;
+  std::vector<std::thread> clientThreads_;
+  std::mutex threadsMu_;
+
+  mutable std::mutex clientsMu_;
+  std::map<std::string, ClientInfo> clients_;  // server role, by screen name
+
+  mutable std::mutex stateMu_;
+  std::string active_;              // server role: "" = host, else client screen name
+  int virtualX_ = 0, virtualY_ = 0; // server role: cursor pos in layout coords
+  std::set<uint16_t> pressedKeys_;
+  std::set<int> pressedButtons_;
+  int64_t lastFrameMs_ = 0;         // client role: last frame received from server
+};
+
+int64_t nowMs();
+
+}  // namespace osyn

@@ -1,0 +1,7 @@
+build/
+build-win/
+build-win-cross/
+dist/
+.DS_Store
+*.conf
+!tests/*.conf
