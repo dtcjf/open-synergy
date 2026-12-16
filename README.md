@@ -54,6 +54,31 @@ powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1
 脚本以 `-A Win32` 配置 x86、静态 CRT（`/MT`），在干净的 Win7 SP1 上免安装运行。
 本节的云端/Windows 构建机验证是 Windows 二进制的交付前置步骤。
 
+### Windows 7 32 位安装包（GitHub Codespaces 交叉编译，推荐）
+
+Codespaces 是 Linux 环境、装不了 VS2019。仓库带 `.devcontainer/`，在
+GitHub 上打开本仓库的 Codespace（会自动装 MinGW-w64 与 NSIS），然后：
+
+```sh
+./scripts/build-windows-cross.sh
+```
+
+也可纯命令行：`gh codespace create -R dtcjf/open-synergy -b main` 后在其
+终端里跑同一脚本。脚本用 MinGW-w64 **i686 posix 线程变体**交叉编译
+（`cmake/mingw-i686-win7.cmake`，`_WIN32_WINNT=0x0601`、子系统版本 6.1、
+静态 libgcc/libstdc++/libwinpthread），再用 NSIS 打安装包到 `dist/`：
+
+- `dist/OpenSynergy-0.1.0-win7-x86-setup.exe`——NSIS 安装包（管理员安装、
+  开始菜单快捷方式、卸载项）
+- `dist/OpenSynergy-0.1.0-win32-portable.zip`——免安装版
+
+注意两点：(1) Debian/Ubuntu 的 MinGW 默认是 win32 线程模型（无
+`std::thread`），脚本会自动选 `-posix` 变体；(2) 必须用默认 CRT 为
+系统 `msvcrt.dll` 的工具链（Debian/Ubuntu），UCRT 工具链（api-ms-win-crt-*）
+在干净 Win7 上跑不了——脚本打包前会审计 PE 导入表（x86、子系统 6.1、无
+api-ms-win-*/VC++/libstdc++ 导入）并输出 SHA-256。PE 审计不是运行验证，
+正式发布前仍需在真实 Win7 SP1 机器上实测。
+
 ## 使用
 
 1. 两台机器都安装并打开 OpenSynergy（GUI）。
