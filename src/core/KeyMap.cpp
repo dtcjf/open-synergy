@@ -32,12 +32,21 @@ const Row kRows[] = {
   {hid::kF7,98,0x76,0x41,false},{hid::kF8,100,0x77,0x42,false},{hid::kF9,101,0x78,0x43,false},
   {hid::kF10,109,0x79,0x44,false},{hid::kF11,103,0x7A,0x57,false},{hid::kF12,111,0x7B,0x58,false},
   {hid::kPrintScreen,-1,0x2C,0x37,true},{hid::kScrollLock,-1,0x91,0x46,false},
-  {hid::kPause,-1,0x13,0x45,false},{hid::kInsert,-1,0x2D,0x52,true},
+  {hid::kPause,-1,0x13,-1,false},{hid::kInsert,-1,0x2D,0x52,true},
   {hid::kHome,115,0x24,0x47,true},{hid::kPageUp,116,0x21,0x49,true},
   {hid::kDelete,117,0x2E,0x53,true},{hid::kEnd,119,0x23,0x4F,true},
   {hid::kPageDown,121,0x22,0x51,true},
   {hid::kRight,124,0x27,0x4D,true},{hid::kLeft,123,0x25,0x4B,true},
   {hid::kDown,125,0x28,0x50,true},{hid::kUp,126,0x26,0x48,true},
+  {hid::kNumLock,71,0x90,0x45,false},{hid::kKpDivide,75,0x6F,0x35,true},
+  {hid::kKpMultiply,67,0x6A,0x37,false},{hid::kKpMinus,78,0x6D,0x4A,false},
+  {hid::kKpPlus,69,0x6B,0x4E,false},{hid::kKpEnter,76,-1,0x1C,true},
+  {hid::kKp1,83,0x61,0x4F,false},{hid::kKp2,84,0x62,0x50,false},
+  {hid::kKp3,85,0x63,0x51,false},{hid::kKp4,86,0x64,0x4B,false},
+  {hid::kKp5,87,0x65,0x4C,false},{hid::kKp6,88,0x66,0x4D,false},
+  {hid::kKp7,89,0x67,0x47,false},{hid::kKp8,91,0x68,0x48,false},
+  {hid::kKp9,92,0x69,0x49,false},{hid::kKp0,82,0x60,0x52,false},
+  {hid::kKpDot,65,0x6E,0x53,false},
   {hid::kLCtrl,59,0xA2,0x1D,false},{hid::kLShift,56,0xA0,0x2A,false},
   {hid::kLAlt,58,0xA4,0x38,false},{hid::kLGui,55,0x5B,0x5B,true},
   {hid::kRCtrl,62,0xA3,0x1D,true},{hid::kRShift,60,0xA1,0x36,false},
@@ -51,7 +60,14 @@ uint16_t modifierBit(uint16_t h) {
 }
 uint16_t hidFromMacVk(int vk) { for (auto& r : kRows) if (r.macVk == vk) return r.hid; return hid::kNone; }
 int macVkFromHid(uint16_t h) { for (auto& r : kRows) if (r.hid == h) return r.macVk; return -1; }
-uint16_t hidFromWinVk(int vk) { for (auto& r : kRows) if (r.winVk == vk) return r.hid; return hid::kNone; }
+uint16_t hidFromWinVk(int vk) {
+  for (auto& r : kRows) if (r.winVk == vk) return r.hid;
+  // Generic fallback modifier VKs (some virtual/RDP keyboards emit these)
+  if (vk == 0x10) return hid::kLShift;
+  if (vk == 0x11) return hid::kLCtrl;
+  if (vk == 0x12) return hid::kLAlt;
+  return hid::kNone;
+}
 int winVkFromHid(uint16_t h) { for (auto& r : kRows) if (r.hid == h) return r.winVk; return 0; }
 int winScanFromHid(uint16_t h, bool& ext) {
   for (auto& r : kRows) if (r.hid == h) { ext = r.ext; return r.scan; }

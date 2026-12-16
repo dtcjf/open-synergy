@@ -15,7 +15,14 @@ std::string trim(const std::string& s) {
 
 AppConfig defaultConfig() {
   AppConfig c;
-  c.screens.push_back(ScreenRect{"MyComputer", 0, 0, 1920, 1080, "", c.port, true});
+#ifdef __APPLE__
+  c.name = "MacPC";
+#elif defined(_WIN32)
+  c.name = "WinPC";
+#else
+  c.name = "MyComputer";
+#endif
+  c.screens.push_back(ScreenRect{c.name, 0, 0, 1920, 1080, "", c.port, true});
   return c;
 }
 
@@ -69,10 +76,21 @@ bool loadConfig(const std::string& path, AppConfig& out, std::string& err) {
       else if (k == "host") cur->isHost = (v == "1" || v == "true");
     }
   }
+  if (out.name.empty()) out.name = defaultConfig().name;
+  if (out.port <= 0 || out.port > 65535) out.port = 24800;
+  if (out.serverPort <= 0 || out.serverPort > 65535) out.serverPort = out.port;
   if (out.screens.empty()) out.screens.push_back(ScreenRect{out.name, 0, 0, 1920, 1080, "", out.port, true});
-  // Ensure exactly the named host screen exists
+  // Ensure exactly one named host screen exists and all screens have valid dimensions.
   bool hasHost = false;
-  for (auto& s : out.screens) if (s.isHost) hasHost = true;
+  for (auto& s : out.screens) {
+    if (s.w <= 0) s.w = 1920;
+    if (s.h <= 0) s.h = 1080;
+    if (s.port <= 0 || s.port > 65535) s.port = out.port;
+    if (s.isHost) {
+      if (!hasHost) hasHost = true;
+      else s.isHost = false;
+    }
+  }
   if (!hasHost) { out.screens[0].isHost = true; }
   for (auto& s : out.screens) if (s.isHost) s.name = out.name;
   return true;

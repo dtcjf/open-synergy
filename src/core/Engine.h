@@ -1,5 +1,6 @@
 #pragma once
 #include "Config.h"
+#include "Layout.h"
 #include "Net.h"
 #include "Platform.h"
 #include <atomic>
@@ -21,10 +22,17 @@ class Engine {
 
   bool start();
   void stop();
-  bool running() const { return running_; }
+  bool running() const { return running_.load(std::memory_order_acquire); }
+  bool captureActive() const { return captureOk_.load(std::memory_order_acquire); }
+  bool permissionOk() const { return permissionOk_.load(std::memory_order_acquire); }
+  bool isRemoteActive() const { return remoteActive_.load(std::memory_order_acquire); }
   int boundPort() const { return listener_ ? listener_->boundPort() : cfg_.port; }
   bool connected() const;
+  std::vector<std::string> connectedClients() const;
   std::string activeScreen() const;  // "" = this machine is the active (host) screen
+  std::pair<int, int> parkPoint() const;
+  std::vector<ScreenRect> screensSnapshot() const;
+  void updateScreens(const std::vector<ScreenRect>& screens);
   AppConfig& config() { return cfg_; }
   const AppConfig& config() const { return cfg_; }
   NullInjector* nullInjector() { return dynamic_cast<NullInjector*>(injector_.get()); }
@@ -33,27 +41,46 @@ class Engine {
   // Coordinates are host-screen pixels (top-left origin, y down).
   // Return true when the event was consumed (forwarded, not applied locally).
   bool localMouseMove(int x, int y);
+  // Relative mouse movement entry point used while controlling a remote client
+  // (macOS disassociated delta / Windows WH_MOUSE_LL relative delta).
+  bool localMouseDelta(int dx, int dy);
   bool localMouseButton(int button, bool down);
   bool localMouseWheel(int dx, int dy);
   bool localKey(uint16_t hid, bool down);
 
  private:
-  struct ClientInfo { std::shared_ptr<TcpConnection> conn; std::string name; int64_t lastSeenMs = 0; };
+  struct ClientInfo {
+    std::shared_ptr<TcpConnection> conn;
+    std::string name;
+    int64_t lastSeenMs = 0;
+  };
+  struct ClientWorker {
+    std::thread thread;
+    std::shared_ptr<std::atomic<bool>> done;
+    std::shared_ptr<TcpConnection> conn;
+  };
+  enum class TransitionKind { None, BeginRemote, EndRemote, WarpPark };
+  struct TransitionAction {
+    TransitionKind kind = TransitionKind::None;
+    int x = 0, y = 0;
+  };
 
   void acceptLoop();
-  void clientRecvLoop(std::shared_ptr<TcpConnection> conn, std::string remoteName);
-  void serverRecvLoop(std::shared_ptr<TcpConnection> conn);            // client role
-  void connectLoop();                                                  // client role (reconnect)
+  void reapFinishedClientThreads();
+  void clientRecvLoop(std::shared_ptr<TcpConnection> conn, std::shared_ptr<std::atomic<bool>> done);
+  void serverRecvLoop(std::shared_ptr<TcpConnection> conn);  // client role
+  void connectLoop();                                        // client role (reconnect)
   void heartbeatLoop();
-  void onClientDisconnected(const std::string& name);
-  void dispatchClientFrame(const Frame& f);                            // client role: inject
+  void onClientDisconnected(const std::string& name, const std::shared_ptr<TcpConnection>& conn);
+  bool dispatchClientFrame(const Frame& f);                  // client role: inject; false = Bye/close
   bool sendTo(const std::string& screenName, MsgType t, const std::vector<uint8_t>& payload);
   void broadcast(MsgType t, const std::vector<uint8_t>& payload);
-  void switchToClientLocked(const std::string& name, int virtualX, int virtualY, bool& needWarpPark);
-  void switchToHostLocked(int virtualX, int virtualY, int& warpX, int& warpY, bool& needWarp);
+  void switchToClientLocked(const std::string& name, int virtualX, int virtualY, TransitionAction& act);
+  void switchToHostLocked(Direction exitDir, int virtualX, int virtualY, TransitionAction& act);
+  bool applyRemoteDeltaLocked(int dx, int dy, bool warpEachMove, TransitionAction& act);
+  void executeTransition(const TransitionAction& act);
   void releaseAllLocked();
-  std::pair<int,int> parkPointLocked() const;
-  void warpPark();
+  std::pair<int, int> parkPointLocked() const;
 
   AppConfig cfg_;
   std::unique_ptr<IScreenInfo> screen_;
@@ -61,12 +88,15 @@ class Engine {
   std::unique_ptr<IInputCapture> capture_;
 
   std::atomic<bool> running_{false};
+  std::atomic<bool> captureOk_{false};
+  std::atomic<bool> permissionOk_{true};
+  std::atomic<bool> remoteActive_{false};
   std::shared_ptr<TcpConnection> listener_;
   std::shared_ptr<TcpConnection> serverConn_;  // client role
   mutable std::mutex serverConnMu_;
 
   std::thread acceptThread_, netThread_, heartbeatThread_;
-  std::vector<std::thread> clientThreads_;
+  std::vector<ClientWorker> clientWorkers_;
   std::mutex threadsMu_;
 
   mutable std::mutex clientsMu_;
@@ -78,6 +108,7 @@ class Engine {
   std::set<uint16_t> pressedKeys_;
   std::set<int> pressedButtons_;
   int64_t lastFrameMs_ = 0;         // client role: last frame received from server
+  int64_t lastReturnToHostMs_ = 0;  // server role: anti-bounce guard after returning to host
 };
 
 int64_t nowMs();

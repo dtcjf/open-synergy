@@ -41,7 +41,11 @@ void Writer::u8(uint8_t v) { b.push_back(v); }
 void Writer::u16(uint16_t v) { put16(b, v); }
 void Writer::u32(uint32_t v) { put32(b, v); }
 void Writer::i32(int32_t v) { put32(b, uint32_t(v)); }
-void Writer::str(const std::string& s) { u8(uint8_t(std::min<size_t>(s.size(), 255))); b.insert(b.end(), s.begin(), s.end()); }
+void Writer::str(const std::string& s) {
+  size_t n = std::min<size_t>(s.size(), 255);
+  u8(uint8_t(n));
+  b.insert(b.end(), s.begin(), s.begin() + ptrdiff_t(n));
+}
 
 bool Reader::u8(uint8_t& v) { if (off + 1 > len) return false; v = p[off++]; return true; }
 bool Reader::u16(uint16_t& v) { if (off + 2 > len) return false; v = get16(p + off); off += 2; return true; }
@@ -59,5 +63,9 @@ std::vector<uint8_t> payloadMove(int x, int y) { Writer wr; wr.i32(x); wr.i32(y)
 std::vector<uint8_t> payloadButton(int button, bool down) { Writer wr; wr.u8(uint8_t(button)); wr.u8(down ? 1 : 0); return wr.b; }
 std::vector<uint8_t> payloadWheel(int dx, int dy) { Writer wr; wr.i32(dx); wr.i32(dy); return wr.b; }
 std::vector<uint8_t> payloadKey(uint16_t hid, uint16_t mods, bool down) { Writer wr; wr.u16(hid); wr.u16(mods); wr.u8(down ? 1 : 0); return wr.b; }
+std::vector<uint8_t> payloadBye(const std::string& reason) {
+  if (reason.empty()) return {};
+  Writer wr; wr.str(reason); return wr.b;
+}
 
 }  // namespace osyn

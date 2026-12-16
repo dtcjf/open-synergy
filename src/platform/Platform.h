@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <memory>
 #include <set>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -24,7 +25,12 @@ struct IInputInjector {
   virtual void wheel(int dx, int dy) = 0;                // notches
   virtual void key(uint16_t hid, bool down) = 0;
   virtual void releaseAll() = 0;
-  virtual void warpLocal(int x, int y) { moveTo(x, y); } // server-side parking/return warp
+  virtual void warpLocal(int x, int y) { moveTo(x, y); }  // server-side parking/return warp
+  // Server-side remote capture transitions (e.g. macOS disassociates cursor while remote).
+  virtual void beginRemoteCapture(int parkX, int parkY) { warpLocal(parkX, parkY); }
+  virtual void endRemoteCapture(int returnX, int returnY) { warpLocal(returnX, returnY); }
+  // Verify OS permissions for injection (e.g. macOS Accessibility for client).
+  virtual bool checkPermission(std::string& reason) const { (void)reason; return true; }
 };
 
 struct IInputCapture {

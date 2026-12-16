@@ -21,6 +21,10 @@ constexpr uint16_t kF1 = 0x3A, kF2 = 0x3B, kF3 = 0x3C, kF4 = 0x3D, kF5 = 0x3E, k
 constexpr uint16_t kPrintScreen = 0x46, kScrollLock = 0x47, kPause = 0x48, kInsert = 0x49;
 constexpr uint16_t kHome = 0x4A, kPageUp = 0x4B, kDelete = 0x4C, kEnd = 0x4D, kPageDown = 0x4E;
 constexpr uint16_t kRight = 0x4F, kLeft = 0x50, kDown = 0x51, kUp = 0x52;
+constexpr uint16_t kNumLock = 0x53, kKpDivide = 0x54, kKpMultiply = 0x55, kKpMinus = 0x56,
+                   kKpPlus = 0x57, kKpEnter = 0x58, kKp1 = 0x59, kKp2 = 0x5A, kKp3 = 0x5B,
+                   kKp4 = 0x5C, kKp5 = 0x5D, kKp6 = 0x5E, kKp7 = 0x5F, kKp8 = 0x60,
+                   kKp9 = 0x61, kKp0 = 0x62, kKpDot = 0x63;
 constexpr uint16_t kLCtrl = 0xE0, kLShift = 0xE1, kLAlt = 0xE2, kLGui = 0xE3;
 constexpr uint16_t kRCtrl = 0xE4, kRShift = 0xE5, kRAlt = 0xE6, kRGui = 0xE7;
 // modifier bitmask bits (same order as HID E0..E7)

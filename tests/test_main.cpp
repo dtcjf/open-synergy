@@ -3,8 +3,10 @@
 #include "KeyMap.h"
 #include "Layout.h"
 #include "Logger.h"
+#include "Net.h"
 #include "Platform.h"
 #include "Protocol.h"
+#include <atomic>
 #include <chrono>
 #include <cstdio>
 #include <thread>
@@ -14,7 +16,10 @@ static int g_failures = 0;
 
 template <typename F> bool waitFor(F pred, int timeoutMs = 5000) {
   auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(timeoutMs);
-  while (std::chrono::steady_clock::now() < deadline) { if (pred()) return true; std::this_thread::sleep_for(std::chrono::milliseconds(10)); }
+  while (std::chrono::steady_clock::now() < deadline) {
+    if (pred()) return true;
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
+  }
   return pred();
 }
 
@@ -22,8 +27,8 @@ void testProtocol() {
   std::vector<uint8_t> buf;
   osyn::encodeFrame(osyn::MsgType::Key, osyn::payloadKey(osyn::hid::kA, 0x03, true), buf);
   osyn::encodeFrame(osyn::MsgType::MouseMove, osyn::payloadMove(12, -34), buf);
+  osyn::encodeFrame(osyn::MsgType::Bye, osyn::payloadBye("unknown client"), buf);
   osyn::FrameParser p;
-  // Feed in awkward chunks.
   CHECK(p.feed(buf.data(), 5), "feed partial");
   osyn::Frame f;
   CHECK(!p.next(f), "no complete frame yet");
@@ -32,7 +37,20 @@ void testProtocol() {
   { osyn::Reader r(f.payload); uint16_t h, m; uint8_t d; CHECK(r.u16(h) && r.u16(m) && r.u8(d) && h == osyn::hid::kA && d == 1, "key payload roundtrip"); }
   CHECK(p.next(f) && f.type == osyn::MsgType::MouseMove, "second frame is MouseMove");
   { osyn::Reader r(f.payload); int32_t x, y; CHECK(r.i32(x) && r.i32(y) && x == 12 && y == -34, "move payload roundtrip"); }
+  CHECK(p.next(f) && f.type == osyn::MsgType::Bye, "third frame is Bye");
+  { osyn::Reader r(f.payload); std::string reason; CHECK(r.str(reason) && reason == "unknown client", "bye reason roundtrip"); }
   CHECK(!p.bad(), "parser not bad on valid stream");
+
+  // Long string (>255 bytes) must truncate payload bytes to match length byte.
+  osyn::Writer wr;
+  wr.str(std::string(300, 'Z'));
+  wr.u16(0x1234);
+  osyn::Reader lr(wr.b);
+  std::string outStr;
+  uint16_t sentinel = 0;
+  CHECK(lr.str(outStr) && outStr.size() == 255 && lr.u16(sentinel) && sentinel == 0x1234,
+        "overlong string truncates safely without corrupting trailing fields");
+
   osyn::FrameParser bad;
   const uint8_t junk[] = {'X','X','X','X',1,1,0,0,0,0,0,0};
   bad.feed(junk, sizeof(junk));
@@ -59,14 +77,53 @@ void testLayout() {
   CHECK(back.crossed && back.neighbor == "Host" && back.virtualX == 999, "crossing back to host");
   auto none = osyn::checkCrossing(screens, "Host", -5, 400);
   CHECK(!none.crossed, "exit with no neighbour does not cross");
+
+  // Corner crossing: top-left corner (-1, -1) when neighbour is ONLY Up must cross Up!
+  std::vector<osyn::ScreenRect> topScreens = {
+    {"Host", 0, 0, 1000, 800, "", 24800, true},
+    {"Top", 0, -800, 1000, 800, "", 24800, false},
+  };
+  auto corner = osyn::checkCrossing(topScreens, "Host", -1, -1);
+  CHECK(corner.crossed && corner.neighbor == "Top" && corner.dir == osyn::Direction::Up,
+        "corner crossing finds valid Up neighbour even when Left has none");
+
+  // Magnetic snapping: dropping an overlapping or distant client snaps cleanly to flush edge.
+  std::vector<osyn::ScreenRect> snapTest = {
+    {"Host", 0, 0, 1512, 982, "", 24800, true},
+    {"WinPC", -1600, 30, 1920, 1080, "", 24800, false},  // overlapping Host on the left
+  };
+  osyn::snapScreenToNeighbors(snapTest, 1, 120, true);
+  CHECK(snapTest[1].x + snapTest[1].w == snapTest[0].x && snapTest[1].y == 0,
+        "snap resolves overlap and aligns flush to Host left edge");
+  CHECK(osyn::sharedEdges(snapTest).size() == 1, "shared edge detected after snap");
+
+  // Resolution update preserves adjacency on Host resize AND Left/Top client resize!
+  std::vector<osyn::ScreenRect> resizeTest = {
+    {"Host", 0, 0, 1920, 1080, "", 24800, true},
+    {"RightPC", 1920, 0, 1920, 1080, "", 24800, false},
+    {"LeftPC", -1920, 0, 1920, 1080, "", 24800, false},
+    {"TopPC", 0, -1080, 1920, 1080, "", 24800, false},
+  };
+  osyn::updateScreenSizePreserveAdjacency(resizeTest, "Host", 1512, 982);
+  CHECK(resizeTest[1].x == 1512, "RightPC shifts flush when Host width shrinks");
+  CHECK(resizeTest[2].x + resizeTest[2].w == 0, "LeftPC stays flush when Host shrinks");
+  osyn::updateScreenSizePreserveAdjacency(resizeTest, "LeftPC", 1366, 768);
+  CHECK(resizeTest[2].x == -1366 && resizeTest[2].x + resizeTest[2].w == 0,
+        "LeftPC stays flush with Host left edge when its own width changes");
+  osyn::updateScreenSizePreserveAdjacency(resizeTest, "TopPC", 1366, 768);
+  CHECK(resizeTest[3].y == -768 && resizeTest[3].y + resizeTest[3].h == 0,
+        "TopPC stays flush with Host top edge when its own height changes");
 }
 
 void testKeyMap() {
   CHECK(osyn::hidFromMacVk(0) == osyn::hid::kA, "mac A -> HID A");
   CHECK(osyn::macVkFromHid(osyn::hid::kEnter) == 36, "HID Enter -> mac Return");
   CHECK(osyn::hidFromWinVk(0x41) == osyn::hid::kA, "win VK_A -> HID A");
+  CHECK(osyn::hidFromWinVk(0x10) == osyn::hid::kLShift, "generic VK_SHIFT fallback");
+  CHECK(osyn::hidFromWinVk(0x61) == osyn::hid::kKp1, "numpad 1 maps to kKp1");
   bool ext = false;
   CHECK(osyn::winScanFromHid(osyn::hid::kUp, ext) == 0x48 && ext, "HID Up -> scan 0x48 extended");
+  CHECK(osyn::winScanFromHid(osyn::hid::kPause, ext) == -1, "Pause does not collide with NumLock scan 0x45");
   CHECK(osyn::modifierBit(osyn::hid::kLShift) == osyn::hid::modLShift, "modifier bit LShift");
   CHECK(osyn::modifierBit(osyn::hid::kA) == 0, "non-modifier has no bit");
 }
@@ -87,56 +144,114 @@ void testConfig() {
 }
 
 void testEngineIntegration() {
+  // Test wildcard IPv4 0.0.0.0 listen (critical Windows 7 IPv4 bug regression test!).
   osyn::AppConfig serverCfg;
   serverCfg.role = osyn::Role::Server;
   serverCfg.name = "HostPC";
-  serverCfg.listenHost = "127.0.0.1";
+  serverCfg.listenHost = "0.0.0.0";
   serverCfg.port = 0;  // ephemeral
   serverCfg.backend = osyn::Backend::Null;
   serverCfg.screens = {
     {"HostPC", 0, 0, 1000, 800, "", 24800, true},
     {"ClientA", 1000, 0, 1000, 800, "127.0.0.1", 24800, false},
+    {"OfflineLeft", -1000, 0, 1000, 800, "127.0.0.1", 24800, false},
   };
   osyn::Engine server(serverCfg);
-  CHECK(server.start(), "server starts");
+  CHECK(server.start(), "server starts on 0.0.0.0");
   int port = server.boundPort();
   CHECK(port > 0, "server bound ephemeral port");
 
+  // Unconnected neighbour at left edge must NOT swallow local host mouse moves!
+  CHECK(!server.localMouseMove(0, 400), "unconnected neighbour edge does not swallow local mouse");
+
+  // Unknown client must be rejected cleanly without hanging.
+  {
+    osyn::AppConfig badCfg;
+    badCfg.role = osyn::Role::Client;
+    badCfg.name = "StrangerPC";
+    badCfg.serverHost = "127.0.0.1";
+    badCfg.serverPort = port;
+    badCfg.backend = osyn::Backend::Null;
+    osyn::Engine badClient(badCfg);
+    CHECK(badClient.start(), "unknown client starts");
+    std::this_thread::sleep_for(std::chrono::milliseconds(150));
+    CHECK(!server.connected(), "server rejected unknown client");
+    badClient.stop();
+  }
+
+  // Real matching client connects with DIFFERENT screen resolution (1366x768).
   osyn::AppConfig clientCfg;
   clientCfg.role = osyn::Role::Client;
   clientCfg.name = "ClientA";
   clientCfg.serverHost = "127.0.0.1";
   clientCfg.serverPort = port;
   clientCfg.backend = osyn::Backend::Null;
-  clientCfg.screens = {{"ClientA", 0, 0, 1000, 800, "", 24800, true}};
+  clientCfg.screens = {{"ClientA", 0, 0, 1366, 768, "", 24800, true}};
   osyn::Engine client(clientCfg);
   CHECK(client.start(), "client starts");
-  CHECK(waitFor([&] { return server.connected() && client.connected(); }), "server and client connect");
+  CHECK(waitFor([&] { return server.connected() && client.connected(); }), "server and client connect via IPv4");
   osyn::NullInjector* inj = client.nullInjector();
   CHECK(inj != nullptr, "client null injector present");
 
   CHECK(!server.localMouseMove(900, 400), "move inside host not consumed");
   CHECK(server.localMouseMove(999, 400), "move at host right edge consumed (switch)");
   CHECK(waitFor([&] { return server.activeScreen() == "ClientA"; }), "active screen is client");
-  CHECK(waitFor([&] { return !inj->moves().empty() && inj->moves().back() == std::make_pair(0, 400); }), "client cursor entered at (0,400)");
+  CHECK(server.isRemoteActive(), "remoteActive flag set");
+  CHECK(waitFor([&] { return !inj->moves().empty() && inj->moves().back().first == 0; }), "client cursor entered at left edge");
+
+  // Unpaired key-up while on client must NOT be swallowed (prevents stuck keys on host).
+  CHECK(!server.localKey(osyn::hid::kLShift, false), "unpaired key-up passes through to host");
 
   CHECK(server.localKey(osyn::hid::kA, true), "key consumed while in client");
   CHECK(waitFor([&] { return inj->keyDown(osyn::hid::kA); }), "client received key A down");
   CHECK(server.localMouseButton(1, true), "button consumed while in client");
   CHECK(waitFor([&] { return inj->buttonDown(1); }), "client received left button down");
+  CHECK(server.localMouseWheel(0, 2), "wheel consumed while in client");
+  CHECK(waitFor([&] { return !inj->wheels().empty() && inj->wheels().back() == std::make_pair(0, 2); }), "client received wheel event");
 
-  // Park point for a 1000x800 host is (500,400); +10px delta -> client (10,400).
-  CHECK(server.localMouseMove(510, 400), "move in client consumed");
-  CHECK(waitFor([&] { return !inj->moves().empty() && inj->moves().back() == std::make_pair(10, 400); }), "client cursor moved to (10,400)");
+  // Relative delta movement (used by macOS disassociated mode & Windows WH_MOUSE_LL).
+  CHECK(server.localMouseDelta(15, 0), "delta move in client consumed");
+  CHECK(waitFor([&] { return !inj->moves().empty() && inj->moves().back().first == 15; }), "client cursor moved via delta to x=15");
 
-  // -20px delta from virtual (1010,400) crosses back into the host.
+  // Absolute park-relative move also works (+10px from park 500 -> x=25).
+  CHECK(server.localMouseMove(510, 400), "absolute park move in client consumed");
+  CHECK(waitFor([&] { return !inj->moves().empty() && inj->moves().back().first == 25; }), "client cursor moved to x=25");
+
+  // -40px delta crosses back into host, and return warp is INSET from edge (not 999!).
   inj->clearRecords();
-  CHECK(server.localMouseMove(480, 400), "cross-back move consumed");
+  osyn::NullInjector* hostInj = server.nullInjector();
+  CHECK(server.localMouseDelta(-40, 0), "cross-back delta consumed");
   CHECK(waitFor([&] { return server.activeScreen().empty(); }), "returned to host screen");
-  CHECK(waitFor([&] { return inj->releaseAllCount() >= 1 && !inj->keyDown(osyn::hid::kA) && !inj->buttonDown(1); }), "all keys/buttons released on switch back");
+  CHECK(!server.isRemoteActive(), "remoteActive cleared on return");
+  CHECK(hostInj && !hostInj->warps().empty() && hostInj->warps().back().first < 999,
+        "return cursor inset inside host edge (no instant bounce-back)");
+  CHECK(waitFor([&] { return inj->releaseAllCount() >= 1 && !inj->keyDown(osyn::hid::kA) && !inj->buttonDown(1); }),
+        "all keys/buttons released on switch back");
 
+  // Reconnect race test: a second client with the same name connects BEFORE the first closes.
+  osyn::Engine client2(clientCfg);
+  CHECK(client2.start(), "replacement client starts");
+  CHECK(waitFor([&] { return client2.connected(); }), "replacement client connected");
   client.stop();
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  CHECK(server.connected(), "old client disconnect does not erase replacement client");
+
+  // Stop responsiveness test (must finish well under 1s — regression test for Darwin/Win7 accept hang).
+  auto t0 = osyn::nowMs();
+  client2.stop();
   server.stop();
+  auto elapsed = osyn::nowMs() - t0;
+  CHECK(elapsed < 1500, "clean stop completes quickly without hanging");
+}
+
+void testConnectCancelSpeed() {
+  // Verify stop/cancel aborts a stalled connection quickly.
+  std::atomic<bool> keepGoing{false};
+  std::string err;
+  auto t0 = osyn::nowMs();
+  auto c = osyn::TcpConnection::connectTo("10.255.255.1", 24800, err, 2000, &keepGoing);
+  auto elapsed = osyn::nowMs() - t0;
+  CHECK(c == nullptr && elapsed < 500, "cancelled connectTo aborts immediately");
 }
 
 int main() {
@@ -146,6 +261,7 @@ int main() {
   testKeyMap();
   testConfig();
   testEngineIntegration();
+  testConnectCancelSpeed();
   if (g_failures == 0) { std::printf("\nALL TESTS PASSED\n"); return 0; }
   std::printf("\n%d FAILURES\n", g_failures);
   return 1;

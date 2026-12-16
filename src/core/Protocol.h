@@ -61,5 +61,6 @@ std::vector<uint8_t> payloadMove(int x, int y);
 std::vector<uint8_t> payloadButton(int button, bool down);
 std::vector<uint8_t> payloadWheel(int dx, int dy);
 std::vector<uint8_t> payloadKey(uint16_t hid, uint16_t mods, bool down);
+std::vector<uint8_t> payloadBye(const std::string& reason = "");
 
 }  // namespace osyn

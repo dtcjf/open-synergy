@@ -2,6 +2,9 @@
 #include "Engine.h"
 #include "Logger.h"
 #include "KeyMap.h"
+#ifdef _WIN32
+#include <windows.h>
+#endif
 #include <cstdlib>
 #include <atomic>
 #include <chrono>
@@ -63,11 +66,14 @@ bool parseClient(const char* text, osyn::ScreenRect& out) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+  SetProcessDPIAware();
+#endif
   std::string configPath = "open-synergy.conf";
   bool demo = false;
   std::vector<osyn::ScreenRect> extraClients;
   osyn::AppConfig cfg = osyn::defaultConfig();
-  bool haveConfig = false;
+  bool hasRole = false, hasName = false, hasPort = false, hasServer = false, hasListen = false, hasBackend = false;
 
   for (int i = 1; i < argc; ++i) {
     std::string a = argv[i];
@@ -77,39 +83,20 @@ int main(int argc, char** argv) {
     };
     if (a == "--help" || a == "-h") { printHelp(); return 0; }
     else if (a == "--config") configPath = next("--config");
-    else if (a == "--role") cfg.role = osyn::roleFromString(next("--role"));
-    else if (a == "--name") cfg.name = next("--name");
-    else if (a == "--port") cfg.port = cfg.serverPort = std::atoi(next("--port"));
-    else if (a == "--server-host") cfg.serverHost = next("--server-host");
-    else if (a == "--listen-host") cfg.listenHost = next("--listen-host");
-    else if (a == "--backend") cfg.backend = (std::string(next("--backend")) == "null") ? osyn::Backend::Null : osyn::Backend::Real;
+    else if (a == "--role") { cfg.role = osyn::roleFromString(next("--role")); hasRole = true; }
+    else if (a == "--name") { cfg.name = next("--name"); hasName = true; }
+    else if (a == "--port") { cfg.port = cfg.serverPort = std::atoi(next("--port")); hasPort = true; }
+    else if (a == "--server-host") { cfg.serverHost = next("--server-host"); hasServer = true; }
+    else if (a == "--listen-host") { cfg.listenHost = next("--listen-host"); hasListen = true; }
+    else if (a == "--backend") { cfg.backend = (std::string(next("--backend")) == "null") ? osyn::Backend::Null : osyn::Backend::Real; hasBackend = true; }
     else if (a == "--client") { osyn::ScreenRect s; if (!parseClient(next("--client"), s)) { std::fprintf(stderr, "bad --client format\n"); return 2; } extraClients.push_back(s); }
     else if (a == "--demo") demo = true;
     else { std::fprintf(stderr, "unknown option: %s\n", a.c_str()); printHelp(); return 2; }
   }
 
-  // Load config if present; CLI overrides win because they were applied above
-  // to a default base only when the file is missing. When the file exists we
-  // reload it and then re-apply simple overrides is overkill — load first if
-  // --role etc were not specified is handled by documenting precedence:
-  // file values are the base; explicit flags encountered before load are lost,
-  // so instead: if file exists, load it, then nothing else to do.
   {
     osyn::AppConfig loaded; std::string err;
     if (osyn::loadConfig(configPath, loaded, err)) {
-      // Re-apply the flag-driven cfg fields that differ from defaults is
-      // ambiguous; simplest correct rule: file wins unless a flag was given.
-      // We track that by checking argc for the flag names.
-      bool hasRole = false, hasName = false, hasPort = false, hasServer = false, hasListen = false, hasBackend = false;
-      for (int i = 1; i < argc; ++i) {
-        std::string a = argv[i];
-        if (a == "--role") hasRole = true;
-        else if (a == "--name") hasName = true;
-        else if (a == "--port") hasPort = true;
-        else if (a == "--server-host") hasServer = true;
-        else if (a == "--listen-host") hasListen = true;
-        else if (a == "--backend") hasBackend = true;
-      }
       if (hasRole) loaded.role = cfg.role;
       if (hasName) loaded.name = cfg.name;
       if (hasPort) { loaded.port = cfg.port; loaded.serverPort = cfg.serverPort; }
@@ -117,8 +104,8 @@ int main(int argc, char** argv) {
       if (hasListen) loaded.listenHost = cfg.listenHost;
       if (hasBackend) loaded.backend = cfg.backend;
       cfg = loaded;
-      haveConfig = true;
     } else {
+      for (auto& s : cfg.screens) if (s.isHost) s.name = cfg.name;
       std::string err2;
       osyn::saveConfig(configPath, cfg, err2);
       OSYN_LOGI("wrote default config to " + configPath);
@@ -131,7 +118,6 @@ int main(int argc, char** argv) {
     for (auto& s : cfg.screens) if (!s.isHost && s.name == c.name) { s = c; replaced = true; }
     if (!replaced) cfg.screens.push_back(c);
   }
-  (void)haveConfig;
 
   std::signal(SIGINT, onSignal);
   std::signal(SIGTERM, onSignal);
