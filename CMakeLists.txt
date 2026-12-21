@@ -10,13 +10,21 @@ if(APPLE)
   set(CMAKE_OSX_ARCHITECTURES "arm64" CACHE STRING "" FORCE)
   set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "" FORCE)
 elseif(WIN32)
-  # Windows 7 SP1 x86. Build with Visual Studio 2019 (v142): VS2022 dropped Win7 targets.
-  # Cross-build from Linux/macOS with MinGW-w64 (see cmake/mingw-i686-win7.cmake
-  # and scripts/build-windows-cross.sh) is also supported: i686, _WIN32_WINNT=0x0601,
-  # subsystem version 6.1, statically linked libgcc/libstdc++ (CRT stays the
-  # system msvcrt.dll that ships with Windows 7), so no redistributable is needed.
-  if(NOT CMAKE_SIZEOF_VOID_P EQUAL 4)
-    message(WARNING "Windows target must be 32-bit (x86) for Windows 7 support. Configure with -A Win32")
+  # Windows targets share the same sources and Win7-era API surface:
+  #   - x86 (Win32): Windows 7 SP1. Build with Visual Studio 2019 (v142) (VS2022
+  #     dropped Win7 targets) or cross-build from Linux/macOS with MinGW-w64
+  #     i686 (cmake/mingw-i686-win7.cmake, scripts/build-windows-cross.sh):
+  #     subsystem version 6.1, static libgcc/libstdc++, CRT stays the system
+  #     msvcrt.dll that ships with Windows 7.
+  #   - x64 (x86_64): Windows 10/11. Cross-build with MinGW-w64 x86_64
+  #     (cmake/mingw-x86_64-win10.cmake, scripts/build-windows-cross-x64.sh) or
+  #     MSVC x64. UCRT (inbox on Win10/11) is fine here.
+  # _WIN32_WINNT=0x0601 only gates newer APIs at compile time; Windows 10/11
+  # accept subsystem 6.1, so the same definitions run on both targets.
+  if(CMAKE_SIZEOF_VOID_P EQUAL 4)
+    message(STATUS "Windows target: x86 (Windows 7 SP1 compatible)")
+  else()
+    message(STATUS "Windows target: x64 (Windows 10/11)")
   endif()
   add_compile_definitions(WINVER=0x0601 _WIN32_WINNT=0x0601 NOMINMAX WIN32_LEAN_AND_MEAN)
   if(MSVC)
@@ -77,7 +85,7 @@ elseif(WIN32)
   )
   target_link_libraries(synergy_platform PUBLIC synergy_core user32 gdi32 shell32 ole32 advapi32)
 else()
-  message(FATAL_ERROR "Only macOS (Apple Silicon) and Windows 7 x86 are supported targets")
+  message(FATAL_ERROR "Only macOS (Apple Silicon) and Windows (x86/x64) are supported targets")
 endif()
 
 # ---- CLI executable (headless; primary path for scripting/tests) ----

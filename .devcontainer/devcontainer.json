@@ -1,9 +1,9 @@
 {
-  "name": "OpenSynergy — Windows 7 x86 cross-build (MinGW-w64 + NSIS)",
+  "name": "OpenSynergy — Windows x86/x64 cross-build (MinGW-w64 + NSIS)",
   "image": "mcr.microsoft.com/devcontainers/base:bookworm",
   "features": {
     "ghcr.io/devcontainers/features/sshd:1": { "version": "latest" }
   },
-  "postCreateCommand": "sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends g++-mingw-w64-i686 g++-mingw-w64-i686-posix binutils-mingw-w64-i686 cmake nsis zip file",
+  "postCreateCommand": "sudo apt-get update && sudo DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends g++-mingw-w64-i686 g++-mingw-w64-i686-posix binutils-mingw-w64-i686 g++-mingw-w64-x86-64 g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64 cmake nsis zip file",
   "workspaceFolder": "/workspaces/open-synergy"
 }

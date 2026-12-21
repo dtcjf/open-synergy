@@ -6,3 +6,4 @@ dist/
 *.conf
 !tests/*.conf
 .cs-*
+build-win-cross-x64/

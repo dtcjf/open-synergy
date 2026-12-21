@@ -1,136 +1,243 @@
 # OpenSynergy
 
-一套键鼠控制多台不同操作系统的电脑——Synergy 核心子集的开源复刻实现。
-主机（server）接物理键盘鼠标，把输入事件经局域网发给被控机（client）注入；
-光标移出屏幕边缘自动切到相邻的被控机。
+[English](README.md) | [简体中文](README.zh-CN.md)
 
-## 支持平台
+[![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-| 平台 | 架构 | 说明 |
+OpenSynergy is a lightweight, open-source keyboard and mouse sharing tool (software KVM) for local networks. Connect a physical keyboard and mouse to one host computer and control multiple macOS and Windows computers with it: move the pointer to a shared screen edge and focus switches to the adjacent computer.
+
+It is an independent, from-scratch C++17 implementation of a Synergy-style core feature set, with no third-party dependencies. Current version: **0.1.0 (MVP)**.
+
+## Contents
+
+- [Features](#features)
+- [Supported platforms](#supported-platforms)
+- [Building from source](#building-from-source)
+- [Installation](#installation)
+- [Usage](#usage)
+- [Configuration file](#configuration-file)
+- [Architecture](#architecture)
+- [Testing](#testing)
+- [Known limitations](#known-limitations)
+- [Security notes](#security-notes)
+- [Roadmap](#roadmap)
+- [Disclaimer](#disclaimer)
+- [License](#license)
+
+## Features
+
+- **Keyboard and mouse sharing** — forwards mouse movement, clicks, drags and scrolling, plus all keyboard keys including modifier combinations.
+- **Edge switching with a visual layout editor** — arrange screen blocks around the host on a canvas; drag to snap them together or use quick-place buttons; crossable edges are highlighted in bright green. Layout and machine-list changes take effect immediately while sharing is running.
+- **Machine management** — add clients by name and IP; clients reconnect automatically with exponential backoff after network loss or a host restart; all pressed keys are released when switching or disconnecting to prevent stuck keys.
+- **Clipboard sync** — plain text (with newline conversion), images (PNG), and files/folders copied in Finder or Explorer; enabled by default; 100 MB per-transfer limit (configurable, up to 1024 MB).
+- **Bidirectional roles** — macOS and Windows machines can each act as the host (Server) or a controlled client (Client).
+- **Windows lock-screen support** — an optional `LocalSystem` background service keeps the Windows machine controllable at the lock screen, the login screen and UAC prompts.
+- **GUI and CLI** — native GUI (AppKit on macOS, Win32 on Windows) and a headless `open-synergy-cli` sharing the same INI configuration format. A `null` input backend allows network and screen-switching tests without any input permissions.
+
+## Supported platforms
+
+| Platform | Architecture | Notes |
 | --- | --- | --- |
-| macOS 11+ | Apple Silicon (arm64) | 原生 `.app`，CGEventTap 捕获 / CGEvent 注入 |
-| Windows 7 SP1 | 32 位 (x86) | LL Hook 捕获 / SendInput 注入，静态 CRT 免运行库 |
+| macOS 11+ | Apple Silicon (arm64) | Native `.app`; captures input with `CGEventTap` and injects with `CGEvent`; requires Accessibility permission |
+| Windows 7 SP1 | 32-bit (x86) | Low-level hooks (`WH_KEYBOARD_LL` / `WH_MOUSE_LL`) capture, `SendInput` injects; static CRT, no runtime redistributable needed |
+| Windows 10 / 11 | 64-bit (x64) | Same code base; UCRT ships with the OS |
 
-双向支持：macOS 和 Windows 都能当主机或被控机。
+Both macOS and Windows support both roles (host and client).
 
-## 功能（MVP）
+## Building from source
 
-- 鼠标移动 / 点击 / 拖拽 / 滚轮、键盘全键（含修饰键组合）转发
-- 屏幕边缘自动切换（可视化布局编辑器拖拽屏幕框定相邻关系）
-- 手动 IP 添加被控机、断线自动重连、切换/断线时强制释放按键防卡键
-- 剪贴板同步：文字、图片（截图）、文件/文件夹（详见下文）
-- 配置文件双端通用（INI 式文本）
+Requirements: CMake 3.20+, a C++17 compiler and the platform SDK. Only macOS (Apple Silicon) and Windows (x86/x64) are supported targets.
 
-非目标（预留扩展位，二期）：文件拖拽、TLS 加密与配对、自动发现、多显示器主机。
-**MVP 是局域网明文协议，只能在可信的家庭/办公内网使用。**
+CMake options:
 
-## 已知限制
+| Option | Default | Description |
+| --- | --- | --- |
+| `OPEN_SYNC_BUILD_GUI` | `ON` | Build the native GUI application |
+| `OPEN_SYNC_BUILD_TESTS` | `ON` | Build the `synergy-tests` test executable |
 
-- 主机光标触到屏幕边缘像素即切换（操作系统把光标钳在边缘内，无法感知"再往外移"）
-- 非美式键盘布局、死键、IME 组合输入不支持（按键以 HID 用法码 + 扫描码传输）
-- Windows：普通前台模式下，UAC 安全桌面、锁屏/登录界面及更高完整性进程（UIPI）下注入被系统拒绝；**在 Windows 端点击「启用锁屏服务」（或运行 `open-synergy-cli.exe --install-service --config <conf>`）安装 `LocalSystem` 后台服务后，即可在锁屏、登录界面及 UAC 弹窗下正常控制**。Ctrl+Alt+Del 仍受 Windows 安全策略限制。
-- macOS：锁定屏幕 / 登录窗口下不可控
+### macOS (Apple Silicon)
 
-## 构建
-
-### macOS（Apple Silicon）
+Requires Xcode Command Line Tools (`xcode-select --install`).
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-./build/synergy-tests     # 单元 + 回环集成测试
+./build/synergy-tests        # unit + loopback integration tests
 open build/OpenSynergy.app
 ```
 
-打包：`scripts/package-macos.sh` 生成 `dist/OpenSynergy-macOS-arm64.zip`。
+Build outputs: `build/OpenSynergy.app` (GUI), `build/open-synergy-cli` (CLI) and `build/synergy-tests`.
 
-### Windows 7 32 位（需在 Windows 机器/云端构建机上执行）
+To build the release bundle and zip:
 
-必须使用 **Visual Studio 2019 (v142)**——VS2022 已放弃 Windows 7 目标。
+```sh
+scripts/package-macos.sh
+```
+
+The script builds, runs the tests, ad-hoc signs `build/OpenSynergy.app`, and writes `dist/OpenSynergy.app` and `dist/OpenSynergy-macOS-arm64.zip`.
+
+### Windows 7 SP1 x86 (native MSVC build)
+
+Requires **Visual Studio 2019 (v142)** with the "Desktop development with C++" workload, and CMake 3.20+. VS2022 dropped Windows 7 targets and must not be used for this build. From PowerShell:
 
 ```powershell
 powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1
 ```
 
-脚本以 `-A Win32` 配置 x86、静态 CRT（`/MT`），在干净的 Win7 SP1 上免安装运行。
-本节的云端/Windows 构建机验证是 Windows 二进制的交付前置步骤。
+The script configures `-A Win32` with the static CRT (`/MT`), builds into `build-win/` and runs the tests (`ctest`). The x86 executables (`OpenSynergy.exe`, `open-synergy-cli.exe`) are built into `build-win/` with the static CRT, so they run on a clean Windows 7 SP1 machine without the VC++ redistributable. Always verify the produced binaries on a real Windows 7 SP1 machine before release.
 
-### Windows 7 32 位安装包（GitHub Codespaces 交叉编译，推荐）
+### Cross-compiling Windows packages (MinGW-w64 + NSIS)
 
-Codespaces 是 Linux 环境、装不了 VS2019。仓库带 `.devcontainer/`，在
-GitHub 上打开本仓库的 Codespace（会自动装 MinGW-w64 与 NSIS），然后：
+Windows installers and portable zips can be cross-built on Linux (Debian/Ubuntu or GitHub Codespaces) or macOS with MinGW-w64 and NSIS. This is the recommended way to produce release packages.
+
+Prerequisites (Debian/Ubuntu):
 
 ```sh
-./scripts/build-windows-cross.sh
+sudo apt-get install -y \
+  g++-mingw-w64-i686 g++-mingw-w64-i686-posix binutils-mingw-w64-i686 \
+  g++-mingw-w64-x86-64 g++-mingw-w64-x86-64-posix binutils-mingw-w64-x86-64 \
+  cmake nsis zip file
 ```
 
-也可纯命令行：`gh codespace create -R dtcjf/open-synergy -b main` 后在其
-终端里跑同一脚本。脚本用 MinGW-w64 **i686 posix 线程变体**交叉编译
-（`cmake/mingw-i686-win7.cmake`，`_WIN32_WINNT=0x0601`、子系统版本 6.1、
-静态 libgcc/libstdc++/libwinpthread），再用 NSIS 打安装包到 `dist/`：
+On macOS: `brew install mingw-w64 cmake nsis zip`. On Debian/Ubuntu the build scripts install missing packages automatically via `apt-get`.
 
-- `dist/OpenSynergy-0.1.0-win7-x86-setup.exe`——NSIS 安装包（管理员安装、
-  开始菜单快捷方式、卸载项）
-- `dist/OpenSynergy-0.1.0-win32-portable.zip`——免安装版
+**GitHub Codespaces:** the repository includes `.devcontainer/`, which preinstalls the i686/x86_64 MinGW-w64 (posix thread model) toolchains and NSIS. Open a Codespace for this repository (or `gh codespace create -R dtcjf/open-synergy -b main`) and run from the repository root:
 
-注意两点：(1) Debian/Ubuntu 的 MinGW 默认是 win32 线程模型（无
-`std::thread`），脚本会自动选 `-posix` 变体；(2) 必须用默认 CRT 为
-系统 `msvcrt.dll` 的工具链（Debian/Ubuntu），UCRT 工具链（api-ms-win-crt-*）
-在干净 Win7 上跑不了——脚本打包前会审计 PE 导入表（x86、子系统 6.1、无
-api-ms-win-*/VC++/libstdc++ 导入）并输出 SHA-256。PE 审计不是运行验证，
-正式发布前仍需在真实 Win7 SP1 机器上实测。
+```sh
+./scripts/build-windows-cross.sh       # Windows 7 SP1 x86
+./scripts/build-windows-cross-x64.sh   # Windows 10/11 x64
+```
 
-## 使用
+What the scripts do:
 
-1. 两台机器都安装并打开 OpenSynergy（GUI），窗口顶部会自动显示「本机局域网 IP」（可一键复制），点击右上角「使用说明」可随时查看完整功能与排查指引。
-2. 主机：角色选「主机 (Server)」，确认「本机名称」（如 `MacPC`），在「屏幕布局与被控机管理」中填入被控机名称（需与被控机端的「本机名称」一致，如 `WinPC`），点「添加 / 更新」，在画布拖动屏幕框或使用「放主机左/右/上/下」快捷定位（松手自动磁吸对齐，相邻边缘高亮亮绿粗边），点「启动共享」。
-3. 被控机：角色选「被控机 (Client)」，确认「本机名称」与主机中添加的名称一致，「主机 IP」填入主机的局域网 IP，点「启动共享」。
-4. 在主机上把光标推向亮绿粗边对应的屏幕边缘即可切换；把光标从被控机推回对应边缘即可返回。
+- **`build-windows-cross.sh` (Win7 x86)** configures with `cmake/mingw-i686-win7.cmake` (`_WIN32_WINNT=0x0601`, subsystem version 6.1, static `libgcc`/`libstdc++`/`libwinpthread`, system `msvcrt.dll` CRT). Before packaging it audits the PE headers: x86 machine, subsystem 6.1, and no `api-ms-win-*` / VC++ / libstdc++ / libwinpthread imports. Outputs:
+  - `dist/OpenSynergy-0.1.0-win7-x86-setup.exe` — NSIS installer (admin install, Start Menu shortcuts, uninstall entry)
+  - `dist/OpenSynergy-0.1.0-win32-portable.zip` — portable build
+- **`build-windows-cross-x64.sh` (Win10/11 x64)** configures with `cmake/mingw-x86_64-win10.cmake`, static `libgcc`/`libstdc++`/`libwinpthread`, subsystem version 6.1. PE audit: x86_64, subsystem 6.1, no `VCRUNTIME` / `MSVCP` / libstdc++ / libwinpthread imports (UCRT `api-ms-win-crt-*` imports are allowed; Windows 10/11 ship them). Outputs:
+  - `dist/OpenSynergy-0.1.0-win10-x64-setup.exe` — NSIS installer (installs to `Program Files\OpenSynergy`, 64-bit registry view; silently removes an old 32-bit Win7 install first)
+  - `dist/OpenSynergy-0.1.0-win64-portable.zip` — portable build
+- Both scripts accept `VERSION=<version>` (default `0.1.0`) and `SKIP_PACKAGE=1` (skip NSIS/zip) and print SHA-256 checksums of the packages.
 
-macOS 权限：**无论是主机（Server）还是被控机（Client）**，首次启动都会请求"辅助功能"权限（捕获与注入事件均需要）。请到
-系统设置 → 隐私与安全性 → 辅助功能 中启用 **OpenSynergy** 并重启该应用
-（权限按应用签名授予，CLI 裸二进制不适合直接运行实机模式，请用 `.app`；重新编译覆盖 `.app` 后如权限失效，请在辅助功能列表中移除再重新勾选）。
+Manual cross-configure if you prefer not to use the wrapper scripts:
 
-Windows：防火墙放行 OpenSynergy（主机需放行入站 TCP 24800），被控机需能直连主机 IP。
+```sh
+cmake -S . -B build-win-cross -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-i686-win7.cmake -DCMAKE_BUILD_TYPE=Release
+cmake --build build-win-cross -j
+cmake -S . -B build-win-cross-x64 -DCMAKE_TOOLCHAIN_FILE=cmake/mingw-x86_64-win10.cmake -DCMAKE_BUILD_TYPE=Release
+cmake --build build-win-cross-x64 -j
+```
 
-### 剪贴板同步
+The PE audits are not runtime tests — verify both packages on real Windows 7 SP1 x86 and Windows 10/11 x64 machines before releasing.
 
-两端都勾选「同步剪贴板（文字/图片/文件）」（默认开启，配置项 `clipboard=1`）后：
+## Installation
 
-- 光标从主机切入被控机时，主机剪贴板自动同步到该被控机；被控机获得焦点期间主机上新复制的内容也会即时推送。
-- 从被控机切回（或切到另一台被控机）时，在被控机上复制的内容同步到主机，并转发给当前受控的被控机。
-- 支持：纯文本（自动转换换行符）、图片（PNG 交换；Windows 侧写入 CF_DIB + PNG）、在访达/资源管理器中复制的文件与文件夹。
-  收到的文件先写入目标机系统临时目录下的 `OpenSynergy-Clipboard/`（只保留最近两次），再以文件形式放入剪贴板，直接「粘贴」即可。
-- 单次同步上限默认 100MB（`clipboardMaxMB`，最大 1024），超限内容不同步并在日志中提示。传输走低优先级分块，不影响键鼠延迟。
-- macOS 读取「桌面/文稿/下载」中的文件时系统可能弹出文件访问授权，请允许。
+### macOS
 
-### Windows 锁屏 / UAC 支持（后台服务）
+1. Unzip `OpenSynergy-macOS-arm64.zip` (produced by `scripts/package-macos.sh`) and move `OpenSynergy.app` to `/Applications`.
+2. The bundle is ad-hoc signed and not notarized. If Gatekeeper blocks the first launch, right-click the app and choose **Open**, or allow it under **System Settings → Privacy & Security**.
+3. Grant the Accessibility permission (see [Quick start](#quick-start-gui)).
 
-Windows 将锁屏、开机登录界面与 UAC 弹窗隔离在 `WinSta0\Winlogon` 安全桌面中，普通进程（即便是管理员）无法向其注入键鼠事件。
-要像 Synergy 一样在锁屏状态下继续控制 Windows：
+### Windows
 
-1. 在 Windows 端打开 OpenSynergy，配置好角色、名称、端口、主机 IP 并点击「保存配置」。
-2. 点击顶部「**启用锁屏服务**」（在 UAC 弹窗中点击「是」）。
-   - 安装的 Windows 服务名：`OpenSynergy`（`LocalSystem`、开机自启）。
-   - 服务运行在 Session 0，会自动将工作进程 `open-synergy-cli.exe --service-worker` 以 `SYSTEM` 身份启动到当前活跃交互会话（`WTSGetActiveConsoleSessionId`）。
-   - 输入注入与捕获钩子线程通过 `OpenInputDesktop` + `SetThreadDesktop` 自动跟随 `Default ↔ Winlogon` 桌面切换；剪贴板同步在锁屏桌面自动跳过以防泄露。
-   - 配置文件会复制到 `%ProgramData%\OpenSynergy\open-synergy.conf`（支持中文用户名及开机未登录状态），运行日志写入 `%ProgramData%\OpenSynergy\service.log`。
-3. 命令行同样支持（管理员权限）：
+- **Installer:** run `OpenSynergy-<version>-win7-x86-setup.exe` (Windows 7) or `OpenSynergy-<version>-win10-x64-setup.exe` (Windows 10/11) as administrator. It installs to `Program Files`, adds Start Menu shortcuts and an entry in Apps & Features. The x64 installer first removes an existing 32-bit Win7 installation. Uninstalling stops and removes the lock-screen service.
+- **Portable:** unzip `OpenSynergy-<version>-win32-portable.zip` or `OpenSynergy-<version>-win64-portable.zip` and run `OpenSynergy.exe` (the CLI `open-synergy-cli.exe` is included in the same folder).
+
+## Usage
+
+### Quick start (GUI)
+
+The GUI is currently in Chinese; menu names below are given in Chinese with an English explanation.
+
+Before the first run:
+
+- **macOS (both host and client):** OpenSynergy needs the Accessibility permission for both capturing and injecting input. Open **System Settings → Privacy & Security → Accessibility**, enable **OpenSynergy**, then quit and relaunch the app. The main window shows a permission banner with **请求授权** and **打开系统设置** buttons; the same actions are in the **服务** menu. After rebuilding or overwriting the `.app`, remove it from the Accessibility list and add it again.
+- **Windows:** allow OpenSynergy through Windows Firewall (the host must accept inbound TCP port 24800; clients must be able to reach the host IP). If the capture hook fails to start, or you need to control elevated/administrator windows, run OpenSynergy as administrator.
+
+Configure the host:
+
+1. Start OpenSynergy on both computers. The main window shows **本机局域网 IP** (local LAN IP); the **复制 IP** button copies it.
+2. On the host: **连接配置 → 服务端配置 (主机模式)...** — set role **主机 (Server)**, **本机名称** (e.g. `MacPC`), port `24800` (default) and click **保存配置**.
+3. On the host: **主机管理 → 控制机器列表...** — enter the client's name (it must exactly match the client's **本机名称**, case-sensitive) and click **添加/更新**.
+4. On the host: **主机管理 → 屏幕布局...** — drag the client's screen block next to the host screen (blocks snap on release and never overlap), or select the client and use the **放主机左/右/上/下** quick-placement buttons. A bright-green thick edge marks a crossable edge. Changes apply immediately while sharing is running; the host block is marked `★`.
+5. On the host: click **启动共享** on the main window (or **服务 → 启动共享**).
+
+Configure the client:
+
+6. On the client: **连接配置 → 客户端配置 (被控机模式)...** — set role **被控机 (Client)**, **本机名称** identical to the name added on the host, **主机 IP** = the host's LAN IP and the same port; click **保存配置**, then **启动共享**. The client dials the host and reconnects automatically if the connection drops; its real screen resolution is reported on handshake and the host layout is resized to match.
+
+Using it:
+
+7. Move the host pointer against a bright-green edge to enter the client; move it back through the corresponding edge to return. While a client is controlled, the host pointer is parked at the center of the host's primary screen and hidden.
+
+### Clipboard sync
+
+Enable **同步剪贴板（文字/图片/文件）** (menu **连接配置 → 同步剪贴板（文字/图片/文件）**, or `clipboard=1` in the config file) on **both** ends. It is on by default.
+
+- When the pointer enters a client, the host clipboard is synced to that client; while the client has focus, new content copied on the host is pushed immediately.
+- When switching back to the host (or to another client), content copied on the client is synced to the host and forwarded to the currently controlled client.
+- Supported formats: plain text (newlines converted automatically), images (PNG is exchanged; Windows writes `CF_DIB` + PNG), and files/folders copied in Finder or Explorer. Received files are first written to the system temp directory under `OpenSynergy-Clipboard/` (only the two most recent transfers are kept), then placed on the clipboard as files — paste directly.
+- The per-sync size limit defaults to 100 MB (`clipboardMaxMB`, maximum 1024). Oversized content is not synced and a message is written to the log. Transfers use low-priority chunks so they do not affect keyboard/mouse latency.
+- macOS may ask for file-access permission when reading files from Desktop, Documents or Downloads; allow it.
+
+### Windows lock screen / UAC support (background service)
+
+Windows isolates the lock screen, the login screen and UAC prompts in the `WinSta0\Winlogon` secure desktop, where a normal process (even an administrator) cannot inject input. To keep controlling a Windows machine at the lock screen:
+
+1. Open OpenSynergy on Windows, configure role, name, port and host IP, and click **保存配置**.
+2. Choose **服务 → 启用锁屏后台服务** and accept the UAC prompt (the configuration window also has a service button).
+   - The installed Windows service is named `OpenSynergy` (`LocalSystem`, starts automatically at boot).
+   - The service runs in Session 0 and launches `open-synergy-cli.exe --service-worker` as `SYSTEM` in the active interactive console session (`WTSGetActiveConsoleSessionId`).
+   - Input capture and injection threads follow the desktop switch between `Default` and `Winlogon` via `OpenInputDesktop` + `SetThreadDesktop`. Clipboard sync is skipped on the lock-screen desktop to avoid leaking clipboard content.
+   - The configuration file is copied to `%ProgramData%\OpenSynergy\open-synergy.conf` (so it works with non-ASCII usernames and before anyone logs in); service logs are written to `%ProgramData%\OpenSynergy\service.log`.
+3. After changing the configuration, stop and restart the service (**服务 → 停止锁屏后台服务**, then **启动锁屏后台服务**) so the new settings take effect.
+4. The same operations are available from an elevated command prompt:
+
    ```cmd
    open-synergy-cli.exe --install-service --config C:\path\to\.open-synergy.conf
    open-synergy-cli.exe --stop-service
    open-synergy-cli.exe --start-service
    open-synergy-cli.exe --uninstall-service
+   open-synergy-cli.exe --restart-service
    ```
-4. 卸载软件时会自动停止并移除该服务。
 
-### 光标说明
+5. Uninstalling OpenSynergy stops and removes the service automatically.
 
-控制被控机期间，主机光标被停泊在主屏中心并隐藏（macOS 使用 `SetsCursorInBackground` + `CGDisplayHideCursor` 隐藏光标、
-以每事件硬件增量 `kCGMouseEventDeltaX/Y` 精确转发位移，并在后台漂移超限时自动回中与剔除回中跳变；Windows 低级钩子吞掉移动并钉回中心，
-其他软件注入的鼠标移动同样会被拦截转发）。
+`Ctrl+Alt+Del` remains restricted by Windows security policy.
 
-配置文件保存在 `~/.open-synergy.conf`，GUI 与 CLI 共用同一格式：
+### CLI
+
+`open-synergy-cli` is the headless executable (built as `build/open-synergy-cli` on macOS, `open-synergy-cli.exe` on Windows). It is useful for scripting, debugging and permission-free testing.
+
+```sh
+# Host in demo mode (null backend + synthetic events, no input permissions needed)
+open-synergy-cli --backend null --role server --name HostPC --port 24931 \
+  --client 'ClientA=1920,0,1920,1080@127.0.0.1' --demo
+
+# Client
+open-synergy-cli --backend null --role client --name ClientA \
+  --server-host 127.0.0.1 --port 24931
+```
+
+| Option | Description |
+| --- | --- |
+| `--config <path>` | Config file (default: `open-synergy.conf` in the current directory; created if missing) |
+| `--role server\|client` | Override the configured role |
+| `--name <name>` | This machine's screen name |
+| `--port <n>` | Listen port (server) / server port (client) |
+| `--server-host <ip>` | Host address (client role) |
+| `--listen-host <ip>` | Listen address (server role; default `0.0.0.0`) |
+| `--backend real\|null` | Input backend (`null` = no real capture/injection, for testing) |
+| `--no-clipboard` | Disable clipboard sync (text / images / files) |
+| `--client <name>=<x>,<y>,<w>,<h>@<ip>[:<port>]` | Add or update a client screen in the layout |
+| `--demo` | Synthesize mouse/keyboard events (null-backend integration demo) |
+| `--install-service` / `--uninstall-service` / `--start-service` / `--stop-service` / `--restart-service` | Windows only: manage the lock-screen background service (elevated) |
+| `--help` | Show all options |
+
+`--backend real` is the default and uses real capture/injection. Note that the GUI always saves to `~/.open-synergy.conf`, while the CLI defaults to `./open-synergy.conf`; pass `--config ~/.open-synergy.conf` to reuse the GUI configuration.
+
+## Configuration file
+
+The GUI and CLI share the same INI-style format. The GUI stores it at `~/.open-synergy.conf` (`%USERPROFILE%\.open-synergy.conf` on Windows); the CLI uses the path given to `--config`.
 
 ```ini
 [app]
@@ -163,44 +270,72 @@ port=24800
 host=0
 ```
 
-## CLI（无界面 / 脚本 / 测试）
+| Key | Meaning |
+| --- | --- |
+| `role` | `server` (host) or `client` (controlled machine) |
+| `name` | Local screen name; case-sensitive, must match the name in the host's machine list |
+| `listen` | Listen address for the host (default `0.0.0.0`) |
+| `port` | Host listen port / default screen port (default `24800`) |
+| `serverHost`, `serverPort` | Host address and port used by a client |
+| `backend` | `real` (default) or `null` (virtual test backend) |
+| `clipboard` | `1` enables clipboard sync (default), `0` disables it |
+| `clipboardMaxMB` | Per-transfer clipboard size limit in MB (default `100`, max `1024`) |
+| `[screen "<name>"]` | One screen rectangle: `x`, `y`, `w`, `h` (pixel rectangle in the virtual desktop), `ip` (informational note), `port`, and `host=1` for the single host screen or `host=0` for clients |
+
+## Architecture
+
+```
+src/core/       Protocol codec (12-byte frame header) / TCP networking / layout geometry /
+                config / engine / HID key map / clipboard model and sync
+src/platform/   Platform abstraction interfaces: IScreenInfo / IInputInjector / IInputCapture / IClipboard
+  macos/        CGEventTap capture, CGEvent injection, permission checks, NSPasteboard
+  windows/      WH_KEYBOARD_LL / WH_MOUSE_LL hooks, SendInput, clipboard, Windows service
+src/app/        CLI, macOS AppKit GUI, Windows Win32 GUI, Info.plist
+tests/          Protocol/layout/key-map/config unit tests + two-engine loopback integration tests
+cmake/          MinGW-w64 cross toolchain files (Win7 i686, Win10/11 x86_64)
+scripts/        Build and packaging scripts
+packaging/      NSIS installer script
+.devcontainer/  Codespaces environment for the Windows cross-build
+```
+
+- The wire protocol uses USB HID usage codes as the canonical key codes (macOS virtual key codes and Windows scan codes are not compatible), so each side maintains its own mapping table (`src/core/KeyMap.cpp`).
+- The mouse uses absolute coordinates in the client screen's pixel space, independent of pointer acceleration settings on either machine.
+- The engine (`src/core/Engine.cpp`) is the single owner of the switching state machine: the host computes virtual-desktop coordinates from its primary screen origin; after entering a client it parks the local pointer at the screen center and advances the client's virtual coordinates using pointer deltas; leaving the layout switches back. The client is a stateless injection endpoint.
+
+## Testing
 
 ```sh
-# 主机（演示模式：null 后端 + 合成事件，无需权限即可双机房验证切换逻辑）
-open-synergy-cli --backend null --role server --name HostPC --port 24931 \
-  --client 'ClientA=1920,0,1920,1080@127.0.0.1' --demo
-
-# 被控机
-open-synergy-cli --backend null --role client --name ClientA \
-  --server-host 127.0.0.1 --port 24931
+cmake --build build && ./build/synergy-tests   # macOS
+ctest --test-dir build                         # same tests via CTest
 ```
 
-`--backend real`（默认）使用真实捕获/注入；`--no-clipboard` 关闭剪贴板同步；`--help` 查看全部选项。
+For the MSVC build: `ctest --test-dir build-win -C Release --output-on-failure`. Cross-build outputs include `build-win-cross/synergy-tests.exe` and `build-win-cross-x64/synergy-tests.exe`.
 
-## 架构
+Coverage includes: frame encoding/decoding (fragmented feeds and bad data), layout adjacency and out-of-bounds checks, HID mapping on both platforms, config round-trip, two-engine server/client loopback (switching, key forwarding, release on return), clipboard serialization / chunk reassembly / path sanitization / file staging, and two-engine clipboard sync (push on entering a client, upload on return, no echo loops).
 
-```
-src/core/      协议编解码(12字节帧头) / TCP 网络 / 布局几何 / 配置 / 引擎 / HID 映射表 / 剪贴板模型与同步
-src/platform/  平台抽象接口 IScreenInfo / IInputInjector / IInputCapture / IClipboard
-  macos/       CGEventTap + CGEvent 注入 + 权限检测 + NSPasteboard
-  windows/     WH_KEYBOARD_LL/WH_MOUSE_LL + SendInput + 剪贴板（仅 Win7 可用 API，GDI+ 动态加载）
-src/app/       CLI、macOS AppKit GUI、Windows Win32 GUI、Info.plist
-tests/         协议/布局/键码映射/配置单测 + 双引擎回环集成测试
-```
+## Known limitations
 
-- 线协议以 USB HID 用法码为标准键码（macOS 虚拟键码、Windows 扫描码互不兼容），两端各维护映射表（`src/core/KeyMap.cpp`）。
-- 鼠标用绝对坐标（被控机屏幕像素空间），不受两端鼠标加速设置影响。
-- 引擎（`src/core/Engine.cpp`）是唯一持有切换状态机的一方：主机以主屏原点算虚拟桌面坐标，
-  进入被控机后把本地光标"停泊"在屏幕中心、用其位移增量推进被控机虚拟坐标，越界即切换；
-  被控机只是无状态注入端。
+- On the host, switching triggers as soon as the pointer touches the edge pixel (the OS clamps the pointer inside the screen, so "moving further out" cannot be detected).
+- Non-US keyboard layouts, dead keys and IME composition are not supported (keys are transferred as HID usage codes + scan codes).
+- **Windows:** in normal foreground mode, injection is rejected by the system on the UAC secure desktop, the lock/login screen and higher-integrity processes (UIPI). Installing the `LocalSystem` lock-screen service (see above) enables control at the lock screen, login screen and UAC prompts; `Ctrl+Alt+Del` remains restricted. If the capture hook fails or you need to control elevated windows, run as administrator.
+- **macOS:** the lock screen / login window cannot be controlled.
+- Clipboard content larger than the configured limit is not synced.
+- Multi-monitor hosts are not supported yet.
 
-## 测试
+## Security notes
 
-```sh
-cmake --build build && ./build/synergy-tests   # macOS 本机
-ctest --test-dir build                          # 同样可用
-```
+The 0.1.0 MVP uses a **plaintext TCP protocol** on the LAN. Use it only on trusted home or office networks and never expose the port (default 24800) to the public internet. There is no TLS encryption, pairing or authentication yet. Clipboard transfer covers text, images and files; it is skipped on the Windows secure desktop.
 
-覆盖：帧编解码（含分片喂入/坏数据）、布局相邻与越界判定、双端 HID 映射、
-配置往返、server/client 双引擎回环（切换、按键转发、返回释放）、剪贴板序列化/分块重组/路径净化/
-文件落盘，以及双引擎剪贴板同步（切入下发、切回上传、不回环）。
+## Roadmap
+
+Planned for later versions, not yet implemented: file drag-and-drop between machines, TLS encryption and pairing, automatic discovery, and multi-monitor host support.
+
+## Disclaimer
+
+OpenSynergy is an independent open-source project. It is not affiliated with, endorsed by, or connected to Symless Ltd or the Synergy project; "Synergy" is a trademark of Symless Ltd. OpenSynergy is a from-scratch implementation inspired by the same use case, uses its own wire protocol, and cannot interoperate with Synergy, Barrier or Deskflow.
+
+## License
+
+OpenSynergy is licensed under the **GNU General Public License v3.0 (GPL-3.0)**. See [LICENSE](LICENSE) for the full license text.
+
+Copyright (C) 2026 dtcjf.
