@@ -1,6 +1,8 @@
 // OpenSynergy macOS GUI (AppKit, no external frameworks, MRC).
-// Features: clear Server/Client workspaces, live LAN IP & Accessibility checks,
-// interactive snapping layout canvas with quick placement, inline explanations, and Help window.
+// Redesigned menu-driven UI:
+// - Main window displays ONLY connection status (with optional macOS permission banner) and runtime logs.
+// - Server/Client config, Screen Layout, Controlled Machines List, and Help
+//   are organized into categorized menus and dedicated resizable windows.
 #import <Cocoa/Cocoa.h>
 #import <ApplicationServices/ApplicationServices.h>
 #include "Config.h"
@@ -89,7 +91,6 @@ static std::string trimNS(NSString* s) {
       maxX = std::max(maxX, double(s.x + s.w));
       maxY = std::max(maxY, double(s.y + s.h));
     }
-    // Leave visual room on the right for the empty-state guide ghost box when only host exists.
     if (screensPtr->size() == 1) {
       const auto& h = (*screensPtr)[0];
       maxX = std::max(maxX, double(h.x + h.w + std::max(1000, h.w)));
@@ -123,7 +124,6 @@ static std::string trimNS(NSString* s) {
   double legH = [self legendHeight];
   NSRect canvasRect = NSMakeRect(0, 0, b.size.width, std::max(0.0, b.size.height - legH));
 
-  // Rounded dark canvas background.
   NSBezierPath* outerClip = [NSBezierPath bezierPathWithRoundedRect:b xRadius:6 yRadius:6];
   [NSGraphicsContext saveGraphicsState];
   [outerClip addClip];
@@ -131,7 +131,6 @@ static std::string trimNS(NSString* s) {
   [[NSColor colorWithCalibratedRed:0.12 green:0.14 blue:0.17 alpha:1.0] setFill];
   NSRectFill(b);
 
-  // Subtle background reference grid so dragging feels anchored.
   [[NSColor colorWithCalibratedWhite:1.0 alpha:0.045] setStroke];
   NSBezierPath* grid = [NSBezierPath bezierPath];
   grid.lineWidth = 1.0;
@@ -154,7 +153,6 @@ static std::string trimNS(NSString* s) {
     }
     const double pad = 14.0;
 
-    // Ghost onboarding guide box when no client screen has been added yet.
     if (screensPtr->size() == 1) {
       const auto& h = (*screensPtr)[0];
       NSRect ghost = NSMakeRect(pad + (h.x + h.w + 40 - ox) * scale,
@@ -177,7 +175,7 @@ static std::string trimNS(NSString* s) {
         NSForegroundColorAttributeName: [NSColor colorWithCalibratedWhite:0.80 alpha:0.85],
         NSParagraphStyleAttributeName: ps
       };
-      NSString* tip = @"在下方添加被控机\n可拖至主机左/右/上/下侧";
+      NSString* tip = @"在「控制机器列表」中添加被控机\n可拖至主机左/右/上/下侧";
       NSSize tsz = [tip sizeWithAttributes:gAttrs];
       NSRect tr = NSMakeRect(ghost.origin.x + 6,
                              ghost.origin.y + std::max(4.0, (ghost.size.height - tsz.height) * 0.5),
@@ -258,7 +256,6 @@ static std::string trimNS(NSString* s) {
       [NSGraphicsContext restoreGraphicsState];
     }
 
-    // Highlight touching shared edges in bright green + crossing indicator badge.
     auto edges = osyn::sharedEdges(*screensPtr);
     if (!edges.empty()) {
       for (auto& e : edges) {
@@ -274,7 +271,6 @@ static std::string trimNS(NSString* s) {
         line.lineWidth = 3.5;
         [line moveToPoint:p1]; [line lineToPoint:p2]; [line stroke];
 
-        // Midpoint crossing icon badge.
         NSPoint mid = NSMakePoint((p1.x + p2.x) * 0.5, (p1.y + p2.y) * 0.5);
         BOOL vertical = (std::abs(p1.x - p2.x) < 1.0);
         NSString* sym = vertical ? @"⇄" : @"⇅";
@@ -292,7 +288,6 @@ static std::string trimNS(NSString* s) {
     }
   }
 
-  // Bottom built-in legend bar.
   NSRect legRect = NSMakeRect(0, b.size.height - legH, b.size.width, legH);
   [[NSColor colorWithCalibratedRed:0.09 green:0.10 blue:0.13 alpha:0.94] setFill];
   NSRectFill(legRect);
@@ -329,7 +324,6 @@ static std::string trimNS(NSString* s) {
 
   [NSGraphicsContext restoreGraphicsState];
 
-  // Outer crisp border.
   [[NSColor colorWithCalibratedWhite:0.35 alpha:0.6] setStroke];
   outerClip.lineWidth = 1.0;
   [outerClip stroke];
@@ -391,79 +385,36 @@ static NSString* g_configPath = nil;
   osyn::AppConfig cfg;
   osyn::Engine* engine;
   NSTimer* statusTimer;
+  std::set<std::string> connectedNames;
+  std::string activeScreenName;
+  int selectedScreenIndex;
   std::string primaryLanIp;
   std::string allLanIps;
   int localScreenW;
   int localScreenH;
   BOOL lastPermOk;
 
-  NSWindow* mainWindow;
-  NSWindow* helpWindow;
-  FlippedView* rootView;
+  // Menus
+  NSMenuItem* menuStartItem;
+  NSMenuItem* menuClipSyncItem;
+  NSMenuItem* menuCopyIpItem;
 
-  // Header card
+  // Main Window (Connection Status + Logs ONLY)
+  NSWindow* mainWindow;
+  FlippedView* mainRoot;
   NSBox* headerBox;
   NSTextField* statusDotLabel;
   NSTextField* statusLabel;
-  NSTextField* ipInfoLabel;
-  NSButton* copyIpButton;
-  NSButton* refreshIpButton;
-  NSTextField* permSummaryLabel;
+  NSTextField* infoSummaryLabel;
+  NSTextField* subInfoLabel;
   NSButton* startButton;
-  NSButton* saveButton;
-  NSButton* helpButton;
+  NSButton* copyIpButton;
 
-  // Accessibility warning banner (macOS)
   NSBox* permBannerBox;
   NSTextField* permBannerLabel;
   NSButton* permRequestBtn;
   NSButton* permSettingsBtn;
 
-  // Section 1: Role & connection config
-  NSBox* configBox;
-  NSTextField* configTitleLabel;
-  NSSegmentedControl* roleSegment;
-  NSTextField* roleDescLabel;
-  NSTextField* nameCaptionLabel;
-  NSTextField* nameField;
-  NSTextField* portLabel;
-  NSTextField* portField;
-  NSTextField* serverLabel;
-  NSTextField* serverHostField;
-  NSTextField* backendLabel;
-  NSPopUpButton* backendPopup;
-
-  // Section 2A: Server workspace
-  NSBox* serverBox;
-  NSTextField* serverTitleLabel;
-  NSTextField* serverSummaryLabel;
-  NSTextField* layoutHintLabel;
-  LayoutView* layoutView;
-  NSTextField* addClientLabel;
-  NSTextField* newNameField;
-  NSTextField* newIpField;
-  NSButton* addButton;
-  NSTextField* quickPlaceLabel;
-  NSButton* placeLeftBtn;
-  NSButton* placeRightBtn;
-  NSButton* placeTopBtn;
-  NSButton* placeBottomBtn;
-  NSButton* removeButton;
-  NSScrollView* tableScroll;
-  NSTableView* tableView;
-
-  // Section 2B: Client workspace
-  NSBox* clientBox;
-  NSTextField* clientTitleLabel;
-  NSBox* clientInfoCard;
-  NSTextField* clientTargetLabel;
-  NSTextField* clientIdentityLabel;
-  NSTextField* clientScreenLabel;
-  NSTextField* clientConnLabel;
-  NSScrollView* clientGuideScroll;
-  NSTextView* clientGuideView;
-
-  // Section 3: Runtime log
   NSBox* logBox;
   NSTextField* logTitleLabel;
   NSTextField* logHintLabel;
@@ -471,18 +422,82 @@ static NSString* g_configPath = nil;
   NSButton* clearLogButton;
   NSScrollView* logScroll;
   NSTextView* logView;
+
+  // Config Sub-window (Server / Client)
+  NSWindow* configWindow;
+  FlippedView* configRoot;
+  NSBox* cfgRoleBox;
+  NSTextField* cfgRoleTitle;
+  NSSegmentedControl* roleSegment;
+  NSTextField* roleDescLabel;
+  NSTextField* nameCaptionLabel;
+  NSTextField* nameField;
+  NSTextField* portLabel;
+  NSTextField* portField;
+  NSTextField* backendLabel;
+  NSPopUpButton* backendPopup;
+  NSButton* clipSyncCheck;
+
+  NSBox* cfgServerBox;
+  NSTextField* cfgServerTitle;
+  NSTextField* cfgIpInfoLabel;
+  NSButton* cfgCopyIpBtn;
+  NSButton* cfgRefreshIpBtn;
+  NSButton* cfgOpenLayoutBtn;
+  NSButton* cfgOpenMachinesBtn;
+
+  NSBox* cfgClientBox;
+  NSTextField* cfgClientTitle;
+  NSTextField* serverLabel;
+  NSTextField* serverHostField;
+  NSTextField* clientTargetLabel;
+  NSTextField* clientIdentityLabel;
+  NSTextField* clientScreenLabel;
+  NSTextField* clientConnLabel;
+
+  NSButton* cfgSaveBtn;
+  NSButton* cfgCloseBtn;
+
+  // Screen Layout Sub-window
+  NSWindow* layoutWindow;
+  FlippedView* layoutRoot;
+  NSTextField* layoutSummaryLabel;
+  NSTextField* layoutHintLabel;
+  LayoutView* layoutView;
+  NSTextField* quickPlaceLabel;
+  NSButton* placeLeftBtn;
+  NSButton* placeRightBtn;
+  NSButton* placeTopBtn;
+  NSButton* placeBottomBtn;
+  NSButton* layoutMachinesBtn;
+  NSButton* layoutSaveBtn;
+
+  // Controlled Machines List Sub-window
+  NSWindow* machinesWindow;
+  FlippedView* machinesRoot;
+  NSBox* machAddBox;
+  NSTextField* addClientLabel;
+  NSTextField* newNameField;
+  NSTextField* newIpField;
+  NSButton* addButton;
+  NSScrollView* tableScroll;
+  NSTableView* tableView;
+  NSButton* removeButton;
+  NSButton* machLayoutBtn;
+  NSButton* machSaveBtn;
+  NSButton* machCloseBtn;
+
+  // Help Sub-window
+  NSWindow* helpWindow;
 }
 - (void)appendLog:(NSString*)line;
 - (void)layoutDidChange;
 - (void)layoutSelectionChanged:(NSNumber*)indexNum;
-- (void)refreshUIFromConfig;
-- (void)applyUIToConfig;
-- (void)updateRoleAndStateControls;
-- (void)updateStatusTick:(NSTimer*)timer;
-- (void)refreshLanIps:(BOOL)logResult;
-- (void)updateClientSummaryCard;
-- (void)updateServerActionButtons;
-- (void)relayout;
+- (void)refreshAllViews;
+- (void)relayoutMain;
+- (void)relayoutConfig;
+- (void)relayoutLayoutWin;
+- (void)relayoutMachinesWin;
 @end
 
 @implementation MacController
@@ -522,6 +537,76 @@ static NSString* g_configPath = nil;
   statusLabel.stringValue = text;
 }
 
+- (void)sanitizeConfig {
+  if (cfg.name.empty()) cfg.name = "MacPC";
+  if (cfg.port <= 0 || cfg.port > 65535) cfg.port = 24800;
+  cfg.serverPort = cfg.port;
+  if (cfg.serverHost.empty()) cfg.serverHost = "127.0.0.1";
+  if (osyn::ScreenRect* h = cfg.hostScreen()) h->name = cfg.name;
+}
+
+- (void)applyConfigWindowToModel {
+  if (!configWindow || engine != nullptr) return;
+  cfg.role = (roleSegment.selectedSegment == 1) ? osyn::Role::Client : osyn::Role::Server;
+  std::string nm = trimNS(nameField.stringValue);
+  if (!nm.empty()) cfg.name = nm;
+  int p = [portField.stringValue intValue];
+  if (p > 0 && p <= 65535) {
+    cfg.port = p;
+    cfg.serverPort = p;
+  }
+  std::string host = trimNS(serverHostField.stringValue);
+  if (!host.empty()) cfg.serverHost = host;
+  cfg.backend = ([backendPopup indexOfSelectedItem] == 1) ? osyn::Backend::Null : osyn::Backend::Real;
+  cfg.clipboardSync = (clipSyncCheck.state == NSControlStateValueOn);
+  if (osyn::ScreenRect* h = cfg.hostScreen()) h->name = cfg.name;
+}
+
+- (void)syncMenus {
+  if (menuStartItem) {
+    menuStartItem.title = engine ? @"停止共享" : @"启动共享";
+  }
+  if (menuClipSyncItem) {
+    menuClipSyncItem.state = cfg.clipboardSync ? NSControlStateValueOn : NSControlStateValueOff;
+    menuClipSyncItem.enabled = (engine == nullptr);
+  }
+  if (menuCopyIpItem) {
+    menuCopyIpItem.enabled = !primaryLanIp.empty();
+  }
+}
+
+- (void)updateMainSummary {
+  NSString* ipDisp = allLanIps.empty() ? @"未检测到" : nsStr(allLanIps);
+  if (cfg.role == osyn::Role::Server) {
+    infoSummaryLabel.stringValue = [NSString stringWithFormat:@"当前模式：主机 (Server)  |  本机名称：%@  |  端口：%d  |  本机 IP：%@",
+                                    nsStr(cfg.name), cfg.port, ipDisp];
+  } else {
+    NSString* hostDisp = cfg.serverHost.empty() ? @"未填写" : nsStr(cfg.serverHost);
+    infoSummaryLabel.stringValue = [NSString stringWithFormat:@"当前模式：被控机 (Client)  |  本机名称：%@  |  目标主机：%@:%d  |  本机 IP：%@",
+                                    nsStr(cfg.name), hostDisp, cfg.serverPort, ipDisp];
+  }
+  copyIpButton.enabled = !primaryLanIp.empty();
+
+  BOOL granted = [self checkAccessibilityGranted];
+  NSString* permStr = (cfg.backend == osyn::Backend::Null)
+      ? @"虚拟测试模式"
+      : (granted ? @"辅助功能：已授权 ✓" : @"辅助功能：未授权 ⚠");
+  NSString* clipStr = cfg.clipboardSync ? @"剪贴板同步：开" : @"剪贴板同步：关";
+  subInfoLabel.stringValue = [NSString stringWithFormat:@"%@  |  %@  |  通过顶部菜单「连接配置」「主机管理」「帮助」管理全部功能",
+                              permStr, clipStr];
+}
+
+- (void)updatePermissionUI {
+  BOOL realBackend = (cfg.backend == osyn::Backend::Real);
+  BOOL granted = [self checkAccessibilityGranted];
+  BOOL showBanner = realBackend && !granted;
+  BOOL bannerChanged = (permBannerBox.hidden == showBanner);
+  permBannerBox.hidden = !showBanner;
+  lastPermOk = granted;
+  [self updateMainSummary];
+  if (bannerChanged) [self relayoutMain];
+}
+
 - (void)refreshLanIps:(BOOL)logResult {
   auto ips = osyn::localIPv4Addresses();
   primaryLanIp = ips.empty() ? "" : ips[0];
@@ -530,80 +615,28 @@ static NSString* g_configPath = nil;
     if (i) allLanIps += " / ";
     allLanIps += ips[i];
   }
-  if (allLanIps.empty()) {
-    ipInfoLabel.stringValue = @"本机局域网 IP：未检测到（请确认已连接局域网）";
-    ipInfoLabel.toolTip = @"未检测到非回环 IPv4 局域网地址，请检查 Wi-Fi 或网线连接后点「刷新」。";
-    copyIpButton.enabled = NO;
-  } else {
-    ipInfoLabel.stringValue = [NSString stringWithFormat:@"本机局域网 IP：%@", nsStr(allLanIps)];
-    ipInfoLabel.toolTip = [NSString stringWithFormat:@"本机局域网 IP：%@\n主机模式下请将此 IP 填入被控机的「主机 IP」栏。", nsStr(allLanIps)];
-    copyIpButton.enabled = YES;
+  if (cfgIpInfoLabel) {
+    cfgIpInfoLabel.stringValue = allLanIps.empty()
+        ? @"本机局域网 IP：未检测到（请确认已连接局域网）"
+        : [NSString stringWithFormat:@"本机局域网 IP：%@", nsStr(allLanIps)];
   }
+  if (cfgCopyIpBtn) cfgCopyIpBtn.enabled = !primaryLanIp.empty();
+  [self updateMainSummary];
+  [self syncMenus];
   if (logResult) {
     [self appendLog:[NSString stringWithFormat:@"已刷新本机局域网 IP：%@",
                      allLanIps.empty() ? @"未检测到" : nsStr(allLanIps)]];
   }
 }
 
-- (void)updatePermissionUI {
-  BOOL realBackend = ([backendPopup indexOfSelectedItem] == 0);
-  BOOL granted = [self checkAccessibilityGranted];
-  BOOL showBanner = realBackend && !granted;
-  if (granted) {
-    permSummaryLabel.stringValue = @"辅助功能权限：已授权 ✓";
-    permSummaryLabel.textColor = [NSColor systemGreenColor];
-  } else if (!realBackend) {
-    permSummaryLabel.stringValue = @"虚拟测试模式（免系统权限）";
-    permSummaryLabel.textColor = [NSColor secondaryLabelColor];
-  } else {
-    permSummaryLabel.stringValue = @"辅助功能权限：未授权 ⚠";
-    permSummaryLabel.textColor = [NSColor systemOrangeColor];
-  }
-  BOOL bannerChanged = (permBannerBox.hidden == showBanner);
-  permBannerBox.hidden = !showBanner;
-  lastPermOk = granted;
-  if (bannerChanged) [self relayout];
-}
-
-- (void)updateServerSummary {
-  size_t total = cfg.screens.size();
-  size_t online = layoutView ? layoutView->connectedNames.size() : 0;
-  NSString* focus = @"未启动";
-  if (engine && cfg.role == osyn::Role::Server) {
-    std::string act = engine->activeScreen();
-    focus = act.empty() ? [NSString stringWithFormat:@"本机 (%@)", nsStr(cfg.name)] : nsStr(act);
-  }
-  serverSummaryLabel.stringValue = [NSString stringWithFormat:@"共 %zu 台屏幕 · 在线被控机 %zu 台 · 当前焦点：%@",
-                                    total, online, focus];
-}
-
-- (void)updateServerActionButtons {
-  BOOL isServer = (roleSegment.selectedSegment == 0);
-  int sel = layoutView ? layoutView->selectedIndex : -1;
-  BOOL validClientSelected = isServer && sel >= 0 && sel < int(cfg.screens.size()) &&
-                             !cfg.screens[size_t(sel)].isHost;
-  placeLeftBtn.enabled = validClientSelected;
-  placeRightBtn.enabled = validClientSelected;
-  placeTopBtn.enabled = validClientSelected;
-  placeBottomBtn.enabled = validClientSelected;
-  removeButton.enabled = validClientSelected;
-}
-
-- (void)updateClientSummaryCard {
-  std::string host = trimNS(serverHostField.stringValue);
-  if (host.empty()) host = "未填写";
-  int port = [portField.stringValue intValue];
-  if (port <= 0 || port > 65535) port = 24800;
-  std::string myName = trimNS(nameField.stringValue);
-  if (myName.empty()) myName = "MacPC";
-
-  clientTargetLabel.stringValue = [NSString stringWithFormat:@"目标主机地址：%@ : %d", nsStr(host), port];
-  clientIdentityLabel.stringValue = [NSString stringWithFormat:@"本机识别名称：%@（须与主机屏幕列表中填写的名称完全一致）",
-                                     nsStr(myName)];
-  clientScreenLabel.stringValue = [NSString stringWithFormat:@"本机屏幕分辨率：%d × %d（连接后自动上报给主机同步画布尺寸）",
-                                   localScreenW, localScreenH];
+- (void)updateClientSummaryInConfig {
+  if (!configWindow) return;
+  NSString* host = cfg.serverHost.empty() ? @"未填写" : nsStr(cfg.serverHost);
+  clientTargetLabel.stringValue = [NSString stringWithFormat:@"目标主机地址：%@ : %d", host, cfg.serverPort];
+  clientIdentityLabel.stringValue = [NSString stringWithFormat:@"本机识别名称：%@（须与主机控制机器列表中的名称完全一致）", nsStr(cfg.name)];
+  clientScreenLabel.stringValue = [NSString stringWithFormat:@"本机屏幕分辨率：%d × %d（连接后自动上报给主机同步画布尺寸）", localScreenW, localScreenH];
   if (!engine || cfg.role != osyn::Role::Client) {
-    clientConnLabel.stringValue = @"连接状态：未启动（请点击右上角「启动共享」连接主机）";
+    clientConnLabel.stringValue = @"连接状态：未启动（保存配置后在主窗口点击「启动共享」）";
     clientConnLabel.textColor = [NSColor secondaryLabelColor];
   } else if (cfg.backend == osyn::Backend::Real && !engine->permissionOk()) {
     clientConnLabel.stringValue = @"连接状态：已启动但缺少「辅助功能」权限，无法注入键鼠操作！";
@@ -619,203 +652,108 @@ static NSString* g_configPath = nil;
   }
 }
 
-- (void)updateRoleAndStateControls {
-  BOOL isClient = (roleSegment.selectedSegment == 1);
+- (void)updateConfigWindowFromModel {
+  if (!configWindow) return;
+  BOOL isClient = (cfg.role == osyn::Role::Client);
   BOOL running = (engine != nullptr);
+
+  roleSegment.selectedSegment = isClient ? 1 : 0;
+  nameField.stringValue = nsStr(cfg.name);
+  portField.stringValue = [NSString stringWithFormat:@"%d", isClient ? cfg.serverPort : cfg.port];
+  serverHostField.stringValue = nsStr(cfg.serverHost);
+  [backendPopup selectItemAtIndex:(cfg.backend == osyn::Backend::Null ? 1 : 0)];
+  clipSyncCheck.state = cfg.clipboardSync ? NSControlStateValueOn : NSControlStateValueOff;
 
   roleSegment.enabled = !running;
   nameField.enabled = !running;
   portField.enabled = !running;
   backendPopup.enabled = !running;
+  clipSyncCheck.enabled = !running;
   serverHostField.enabled = (!running && isClient);
-  serverHostField.placeholderString = isClient ? @"例如 192.168.1.20" : @"主机模式无需填写";
-  serverLabel.textColor = isClient ? [NSColor labelColor] : [NSColor tertiaryLabelColor];
 
-  if (running) {
-    roleDescLabel.stringValue = nsUtf8(osyn::ui::kRoleRunningLockHint);
-  } else {
-    roleDescLabel.stringValue = isClient ? nsUtf8(osyn::ui::kRoleClientDesc)
-                                         : nsUtf8(osyn::ui::kRoleServerDesc);
-  }
+  roleDescLabel.stringValue = running
+      ? nsUtf8(osyn::ui::kRoleRunningLockHint)
+      : (isClient ? nsUtf8(osyn::ui::kRoleClientDesc) : nsUtf8(osyn::ui::kRoleServerDesc));
 
-  serverBox.hidden = isClient;
-  clientBox.hidden = !isClient;
-
-  if (isClient) {
-    [self updateClientSummaryCard];
-  } else {
-    [self updateServerSummary];
-    [self updateServerActionButtons];
-  }
-  [self updatePermissionUI];
+  cfgServerBox.hidden = isClient;
+  cfgClientBox.hidden = !isClient;
+  cfgIpInfoLabel.stringValue = allLanIps.empty()
+      ? @"本机局域网 IP：未检测到（请确认已连接局域网）"
+      : [NSString stringWithFormat:@"本机局域网 IP：%@", nsStr(allLanIps)];
+  cfgCopyIpBtn.enabled = !primaryLanIp.empty();
+  [self updateClientSummaryInConfig];
 }
 
-- (void)layoutDidChange {
+- (void)updateLayoutWindowState {
+  if (!layoutWindow) return;
+  size_t total = cfg.screens.size();
+  size_t online = connectedNames.size();
+  NSString* focus = @"未启动";
   if (engine && cfg.role == osyn::Role::Server) {
-    engine->updateScreens(cfg.screens);
+    focus = activeScreenName.empty() ? [NSString stringWithFormat:@"本机 (%@)", nsStr(cfg.name)] : nsStr(activeScreenName);
   }
-  [tableView reloadData];
-  if (layoutView->selectedIndex >= 0 && layoutView->selectedIndex < int(cfg.screens.size())) {
-    [tableView selectRowIndexes:[NSIndexSet indexSetWithIndex:NSUInteger(layoutView->selectedIndex)]
-           byExtendingSelection:NO];
-  }
+  NSString* suffix = (cfg.role == osyn::Role::Client) ? @"（提示：当前为被控机模式，布局仅在主机模式生效）" : @"";
+  layoutSummaryLabel.stringValue = [NSString stringWithFormat:@"共 %zu 台屏幕 · 在线被控机 %zu 台 · 当前焦点：%@%@",
+                                    total, online, focus, suffix];
+
+  layoutView->connectedNames = connectedNames;
+  layoutView->activeScreenName = activeScreenName;
+  layoutView->engineRunning = (engine != nullptr && cfg.role == osyn::Role::Server);
+  layoutView->selectedIndex = selectedScreenIndex;
   [layoutView setNeedsDisplay:YES];
-  [self updateServerSummary];
-  [self updateServerActionButtons];
+
+  BOOL validClient = selectedScreenIndex >= 0 && selectedScreenIndex < int(cfg.screens.size()) &&
+                     !cfg.screens[size_t(selectedScreenIndex)].isHost;
+  placeLeftBtn.enabled = validClient;
+  placeRightBtn.enabled = validClient;
+  placeTopBtn.enabled = validClient;
+  placeBottomBtn.enabled = validClient;
 }
 
-- (void)layoutSelectionChanged:(NSNumber*)indexNum {
-  int idx = [indexNum intValue];
-  if (idx >= 0 && idx < int(cfg.screens.size())) {
-    [tableView selectRowIndexes:[NSIndexSet indexSetWithIndex:NSUInteger(idx)] byExtendingSelection:NO];
+- (void)updateMachinesWindowState {
+  if (!machinesWindow) return;
+  [tableView reloadData];
+  if (selectedScreenIndex >= 0 && selectedScreenIndex < int(cfg.screens.size())) {
+    [tableView selectRowIndexes:[NSIndexSet indexSetWithIndex:NSUInteger(selectedScreenIndex)] byExtendingSelection:NO];
   } else {
     [tableView deselectAll:nil];
   }
-  [self updateServerActionButtons];
+  BOOL validClient = selectedScreenIndex >= 0 && selectedScreenIndex < int(cfg.screens.size()) &&
+                     !cfg.screens[size_t(selectedScreenIndex)].isHost;
+  removeButton.enabled = validClient;
 }
 
-- (void)refreshUIFromConfig {
-  roleSegment.selectedSegment = (cfg.role == osyn::Role::Client ? 1 : 0);
-  nameField.stringValue = nsStr(cfg.name);
-  int displayPort = (cfg.role == osyn::Role::Client) ? cfg.serverPort : cfg.port;
-  portField.stringValue = [NSString stringWithFormat:@"%d", displayPort];
-  serverHostField.stringValue = nsStr(cfg.serverHost);
-  [backendPopup selectItemAtIndex:(cfg.backend == osyn::Backend::Null ? 1 : 0)];
-  [self updateRoleAndStateControls];
-  [tableView reloadData];
-  [layoutView setNeedsDisplay:YES];
-}
-
-- (void)applyUIToConfig {
-  cfg.role = (roleSegment.selectedSegment == 1) ? osyn::Role::Client : osyn::Role::Server;
-  cfg.name = trimNS(nameField.stringValue);
-  if (cfg.name.empty()) {
-    cfg.name = "MacPC";
-    nameField.stringValue = @"MacPC";
-  }
-  cfg.port = [portField.stringValue intValue];
-  if (cfg.port <= 0 || cfg.port > 65535) {
-    cfg.port = 24800;
-    portField.stringValue = @"24800";
-  }
-  cfg.serverPort = cfg.port;
-  cfg.serverHost = trimNS(serverHostField.stringValue);
-  if (cfg.serverHost.empty()) cfg.serverHost = "127.0.0.1";
-  cfg.backend = ([backendPopup indexOfSelectedItem] == 1) ? osyn::Backend::Null : osyn::Backend::Real;
-  if (osyn::ScreenRect* h = cfg.hostScreen()) h->name = cfg.name;
-}
-
-- (void)controlTextDidChange:(NSNotification*)note {
-  id obj = note.object;
-  if (obj == nameField && !engine) {
-    std::string nm = trimNS(nameField.stringValue);
-    if (!nm.empty()) {
-      cfg.name = nm;
-      if (osyn::ScreenRect* h = cfg.hostScreen()) h->name = nm;
-      [tableView reloadData];
-      [layoutView setNeedsDisplay:YES];
-      [self updateServerSummary];
-    }
-    [self updateClientSummaryCard];
-  } else if (obj == serverHostField || obj == portField) {
-    [self updateClientSummaryCard];
-  }
-}
-
-- (void)roleChanged:(id)sender {
-  (void)sender;
-  [self updateRoleAndStateControls];
-  [self relayout];
-}
-
-- (void)backendChanged:(id)sender {
-  (void)sender;
+- (void)refreshAllViews {
+  [self updateMainSummary];
   [self updatePermissionUI];
+  [self syncMenus];
+  [self updateConfigWindowFromModel];
+  [self updateLayoutWindowState];
+  [self updateMachinesWindowState];
 }
 
-- (void)updateStatusTick:(NSTimer*)timer {
-  (void)timer;
-  BOOL permNow = [self checkAccessibilityGranted];
-  if (permNow != lastPermOk) {
-    [self updatePermissionUI];
-  }
-  if (!engine) return;
-
-  if (cfg.role == osyn::Role::Server) {
-    auto clients = engine->connectedClients();
-    std::set<std::string> connSet(clients.begin(), clients.end());
-    std::string act = engine->activeScreen();
-    bool changed = (connSet != layoutView->connectedNames) || (act != layoutView->activeScreenName);
-    layoutView->connectedNames = std::move(connSet);
-    layoutView->activeScreenName = act;
-    layoutView->engineRunning = YES;
-
-    if (layoutView->draggingIndex < 0) {
-      auto snap = engine->screensSnapshot();
-      if (snap.size() == cfg.screens.size()) {
-        for (size_t i = 0; i < snap.size(); ++i) {
-          if (snap[i].w != cfg.screens[i].w || snap[i].h != cfg.screens[i].h ||
-              snap[i].x != cfg.screens[i].x || snap[i].y != cfg.screens[i].y) {
-            cfg.screens = snap;
-            changed = true;
-            break;
-          }
-        }
-      }
-    }
-    if (changed) {
-      [tableView reloadData];
-      [layoutView setNeedsDisplay:YES];
-    }
-    if (cfg.backend == osyn::Backend::Real && !engine->captureActive()) {
-      [self setStatusDotColor:[NSColor systemRedColor]
-                         text:@"主机运行异常：未获得辅助功能权限（请授权后重启软件）"];
-    } else {
-      NSString* activeDesc = act.empty() ? @"本机" : nsStr(act);
-      [self setStatusDotColor:[NSColor systemGreenColor]
-                         text:[NSString stringWithFormat:@"主机运行中 · 端口 %d · 已连接 %zu 台 · 当前控制：%@",
-                               engine->boundPort(), clients.size(), activeDesc]];
-    }
-    [self updateServerSummary];
-  } else {
-    if (cfg.backend == osyn::Backend::Real && !engine->permissionOk()) {
-      [self setStatusDotColor:[NSColor systemRedColor]
-                         text:@"被控机运行异常：未获得辅助功能权限（请授权后重启软件）"];
-    } else if (engine->connected()) {
-      [self setStatusDotColor:[NSColor systemGreenColor]
-                         text:[NSString stringWithFormat:@"已连接到主机 %@:%d",
-                               nsStr(cfg.serverHost), cfg.serverPort]];
-    } else {
-      [self setStatusDotColor:[NSColor systemOrangeColor]
-                         text:[NSString stringWithFormat:@"正在连接主机 %@:%d（断线自动重连）...",
-                               nsStr(cfg.serverHost), cfg.serverPort]];
-    }
-    [self updateClientSummaryCard];
-  }
-}
-
+// ---- Actions ----
 - (void)startStop:(id)sender {
   (void)sender;
   if (engine) {
     engine->stop();
     delete engine;
     engine = nullptr;
-    layoutView->connectedNames.clear();
-    layoutView->activeScreenName.clear();
-    layoutView->engineRunning = NO;
-    [tableView reloadData];
-    [layoutView setNeedsDisplay:YES];
+    connectedNames.clear();
+    activeScreenName.clear();
     startButton.title = @"启动共享";
     if (@available(macOS 11.0, *)) startButton.bezelColor = [NSColor controlAccentColor];
-    [self setStatusDotColor:[NSColor tertiaryLabelColor] text:@"未启动（点击右侧「启动共享」开始运行）"];
-    [self updateRoleAndStateControls];
+    [self setStatusDotColor:[NSColor tertiaryLabelColor] text:@"未启动（点击右侧「启动共享」或通过菜单「服务」开始运行）"];
     [self appendLog:@"已停止键鼠共享服务。"];
+    [self refreshAllViews];
     return;
   }
 
-  [self applyUIToConfig];
+  [self applyConfigWindowToModel];
+  [self sanitizeConfig];
   if (cfg.role == osyn::Role::Client && (cfg.serverHost.empty() || cfg.serverHost == "0.0.0.0")) {
-    [self appendLog:@"启动失败：请先填写有效的主机局域网 IP。"];
+    [self appendLog:@"启动失败：请先在菜单「连接配置 → 客户端配置」中填写有效的主机局域网 IP。"];
+    [self openClientConfigAction:nil];
     return;
   }
 
@@ -832,66 +770,132 @@ static NSString* g_configPath = nil;
     [self setStatusDotColor:[NSColor systemRedColor] text:@"启动失败（请查看下方运行日志）"];
     delete engine;
     engine = nullptr;
-    [self updateRoleAndStateControls];
+    [self refreshAllViews];
     return;
   }
 
   cfg.screens = engine->screensSnapshot();
-  layoutView->engineRunning = YES;
-  [tableView reloadData];
-  [layoutView setNeedsDisplay:YES];
   startButton.title = @"停止共享";
   if (@available(macOS 11.0, *)) startButton.bezelColor = [NSColor systemRedColor];
-  [self updateRoleAndStateControls];
+  [self refreshAllViews];
   [self updateStatusTick:nil];
 }
 
-- (void)addClient:(id)sender {
+- (void)saveConfigAction:(id)sender {
   (void)sender;
-  std::string n = trimNS(newNameField.stringValue);
-  std::string ip = trimNS(newIpField.stringValue);
-  if (n.empty()) {
-    [self appendLog:@"添加被控机失败：请先输入被控机的名称（须与被控机端的「本机名称」一致）。"];
-    return;
+  [self applyConfigWindowToModel];
+  [self sanitizeConfig];
+  std::string err;
+  NSString* path = [self defaultConfigPath];
+  if (osyn::saveConfig([path UTF8String], cfg, err)) {
+    [self appendLog:[NSString stringWithFormat:@"配置已保存到：%@", path]];
+  } else {
+    [self appendLog:[NSString stringWithFormat:@"保存配置失败：%@", nsStr(err)]];
   }
-  [self applyUIToConfig];
-  if (const osyn::ScreenRect* h = cfg.hostScreen(); h && n == h->name) {
-    [self appendLog:@"添加被控机失败：被控机名称不能与本机（主机）名称相同。"];
-    return;
+  [self refreshAllViews];
+}
+
+- (void)toggleClipSyncMenuAction:(id)sender {
+  (void)sender;
+  if (engine) return;
+  cfg.clipboardSync = !cfg.clipboardSync;
+  [self refreshAllViews];
+}
+
+- (void)copyIpAction:(id)sender {
+  (void)sender;
+  if (primaryLanIp.empty()) return;
+  NSPasteboard* pb = [NSPasteboard generalPasteboard];
+  [pb clearContents];
+  [pb setString:nsStr(primaryLanIp) forType:NSPasteboardTypeString];
+  [self appendLog:[NSString stringWithFormat:@"已复制本机局域网 IP：%@", nsStr(primaryLanIp)]];
+  if (copyIpButton) {
+    copyIpButton.title = @"已复制 ✓";
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(1.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+      self->copyIpButton.title = @"复制 IP";
+    });
   }
-  osyn::ScreenRect* h = cfg.hostScreen();
-  for (size_t i = 0; i < cfg.screens.size(); ++i) {
-    auto& e = cfg.screens[i];
-    if (!e.isHost && e.name == n) {
-      e.ip = ip;
-      e.port = cfg.port;
-      layoutView->selectedIndex = int(i);
-      [self layoutDidChange];
-      [self appendLog:[NSString stringWithFormat:@"已更新被控机「%@」的备注信息。", nsStr(n)]];
-      return;
-    }
+}
+
+- (void)refreshIpAction:(id)sender { (void)sender; [self refreshLanIps:YES]; }
+
+- (void)requestPermAction:(id)sender {
+  (void)sender;
+  NSDictionary* opts = @{(__bridge id)kAXTrustedCheckOptionPrompt: @YES};
+  AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
+  CGRequestPostEventAccess();
+  [self updatePermissionUI];
+}
+
+- (void)openPermSettingsAction:(id)sender {
+  (void)sender;
+  NSURL* url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"];
+  if (url) [[NSWorkspace sharedWorkspace] openURL:url];
+}
+
+- (void)copyLogAction:(id)sender {
+  (void)sender;
+  if (!logView) return;
+  NSPasteboard* pb = [NSPasteboard generalPasteboard];
+  [pb clearContents];
+  [pb setString:(logView.string ? logView.string : @"") forType:NSPasteboardTypeString];
+  copyLogButton.title = @"已复制 ✓";
+  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(1.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    self->copyLogButton.title = @"复制日志";
+  });
+}
+
+- (void)clearLogAction:(id)sender {
+  (void)sender;
+  if (logView) [logView setString:@""];
+}
+
+- (void)roleChanged:(id)sender {
+  (void)sender;
+  [self applyConfigWindowToModel];
+  [self refreshAllViews];
+}
+
+- (void)backendChanged:(id)sender {
+  (void)sender;
+  [self applyConfigWindowToModel];
+  [self refreshAllViews];
+}
+
+- (void)clipSyncChanged:(id)sender {
+  (void)sender;
+  [self applyConfigWindowToModel];
+  [self refreshAllViews];
+}
+
+- (void)controlTextDidChange:(NSNotification*)note {
+  id obj = note.object;
+  if (obj == nameField || obj == portField || obj == serverHostField) {
+    [self applyConfigWindowToModel];
+    [self updateMainSummary];
+    [self updateClientSummaryInConfig];
+    [self updateMachinesWindowState];
+    [self updateLayoutWindowState];
   }
-  osyn::ScreenRect s;
-  s.name = n;
-  s.ip = ip;
-  s.x = h ? h->x + h->w : 1920;
-  s.y = h ? h->y : 0;
-  s.w = 1920;
-  s.h = 1080;
-  s.port = cfg.port;
-  s.isHost = false;
-  cfg.screens.push_back(s);
-  size_t newIdx = cfg.screens.size() - 1;
-  osyn::snapScreenToNeighbors(cfg.screens, newIdx, 120, true);
-  layoutView->selectedIndex = int(newIdx);
-  newNameField.stringValue = @"";
-  newIpField.stringValue = @"";
-  [self layoutDidChange];
-  [self appendLog:[NSString stringWithFormat:@"已添加被控机「%@」，可在画布中拖动或使用快捷按钮调整其位置。", nsStr(n)]];
+}
+
+- (void)layoutDidChange {
+  if (engine && cfg.role == osyn::Role::Server) {
+    engine->updateScreens(cfg.screens);
+  }
+  if (layoutView) selectedScreenIndex = layoutView->selectedIndex;
+  [self updateMachinesWindowState];
+  [self updateLayoutWindowState];
+}
+
+- (void)layoutSelectionChanged:(NSNumber*)indexNum {
+  selectedScreenIndex = [indexNum intValue];
+  [self updateMachinesWindowState];
+  [self updateLayoutWindowState];
 }
 
 - (void)placeSelectedClient:(osyn::Direction)dir {
-  int sel = layoutView ? layoutView->selectedIndex : -1;
+  int sel = selectedScreenIndex;
   if (sel < 0 || sel >= int(cfg.screens.size()) || cfg.screens[size_t(sel)].isHost) return;
   const osyn::ScreenRect* h = cfg.hostScreen();
   if (!h) return;
@@ -925,10 +929,54 @@ static NSString* g_configPath = nil;
 - (void)placeTop:(id)sender { (void)sender; [self placeSelectedClient:osyn::Direction::Up]; }
 - (void)placeBottom:(id)sender { (void)sender; [self placeSelectedClient:osyn::Direction::Down]; }
 
+- (void)addClient:(id)sender {
+  (void)sender;
+  std::string n = trimNS(newNameField.stringValue);
+  std::string ip = trimNS(newIpField.stringValue);
+  if (n.empty()) {
+    [self appendLog:@"添加被控机失败：请先输入被控机的名称（须与被控机端的「本机名称」一致）。"];
+    return;
+  }
+  [self sanitizeConfig];
+  if (const osyn::ScreenRect* h = cfg.hostScreen(); h && n == h->name) {
+    [self appendLog:@"添加被控机失败：被控机名称不能与本机（主机）名称相同。"];
+    return;
+  }
+  osyn::ScreenRect* h = cfg.hostScreen();
+  for (size_t i = 0; i < cfg.screens.size(); ++i) {
+    auto& e = cfg.screens[i];
+    if (!e.isHost && e.name == n) {
+      e.ip = ip;
+      e.port = cfg.port;
+      selectedScreenIndex = int(i);
+      [self layoutDidChange];
+      [self appendLog:[NSString stringWithFormat:@"已更新被控机「%@」的备注信息。", nsStr(n)]];
+      return;
+    }
+  }
+  osyn::ScreenRect s;
+  s.name = n;
+  s.ip = ip;
+  s.x = h ? h->x + h->w : 1920;
+  s.y = h ? h->y : 0;
+  s.w = 1920;
+  s.h = 1080;
+  s.port = cfg.port;
+  s.isHost = false;
+  cfg.screens.push_back(s);
+  size_t newIdx = cfg.screens.size() - 1;
+  osyn::snapScreenToNeighbors(cfg.screens, newIdx, 120, true);
+  selectedScreenIndex = int(newIdx);
+  newNameField.stringValue = @"";
+  newIpField.stringValue = @"";
+  [self layoutDidChange];
+  [self appendLog:[NSString stringWithFormat:@"已添加被控机「%@」，可在「屏幕布局」中调整其位置。", nsStr(n)]];
+}
+
 - (void)removeClient:(id)sender {
   (void)sender;
   NSInteger row = [tableView selectedRow];
-  if (row < 0 && layoutView) row = layoutView->selectedIndex;
+  if (row < 0) row = selectedScreenIndex;
   if (row < 0 || row >= (NSInteger)cfg.screens.size()) return;
   if (cfg.screens[size_t(row)].isHost) {
     [self appendLog:@"无法删除本机（主机）屏幕。"];
@@ -936,175 +984,72 @@ static NSString* g_configPath = nil;
   }
   std::string removedName = cfg.screens[size_t(row)].name;
   cfg.screens.erase(cfg.screens.begin() + row);
-  layoutView->selectedIndex = -1;
+  selectedScreenIndex = -1;
   [self layoutDidChange];
   [self appendLog:[NSString stringWithFormat:@"已移除被控机「%@」。", nsStr(removedName)]];
 }
 
-- (void)saveConfigAction:(id)sender {
-  (void)sender;
-  [self applyUIToConfig];
-  std::string err;
-  NSString* path = [self defaultConfigPath];
-  if (osyn::saveConfig([path UTF8String], cfg, err)) {
-    [self appendLog:[NSString stringWithFormat:@"配置已保存到：%@", path]];
-    saveButton.title = @"已保存 ✓";
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(1.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-      self->saveButton.title = @"保存配置";
-    });
+- (void)updateStatusTick:(NSTimer*)timer {
+  (void)timer;
+  BOOL permNow = [self checkAccessibilityGranted];
+  if (permNow != lastPermOk) {
+    [self updatePermissionUI];
+  }
+  if (!engine) return;
+
+  if (cfg.role == osyn::Role::Server) {
+    auto clients = engine->connectedClients();
+    std::set<std::string> connSet(clients.begin(), clients.end());
+    std::string act = engine->activeScreen();
+    bool changed = (connSet != connectedNames) || (act != activeScreenName);
+    connectedNames = std::move(connSet);
+    activeScreenName = act;
+
+    if (!layoutView || layoutView->draggingIndex < 0) {
+      auto snap = engine->screensSnapshot();
+      if (snap.size() == cfg.screens.size()) {
+        for (size_t i = 0; i < snap.size(); ++i) {
+          if (snap[i].w != cfg.screens[i].w || snap[i].h != cfg.screens[i].h ||
+              snap[i].x != cfg.screens[i].x || snap[i].y != cfg.screens[i].y) {
+            cfg.screens = snap;
+            changed = true;
+            break;
+          }
+        }
+      }
+    }
+    if (changed) {
+      [self updateMachinesWindowState];
+    }
+    [self updateLayoutWindowState];
+
+    if (cfg.backend == osyn::Backend::Real && !engine->captureActive()) {
+      [self setStatusDotColor:[NSColor systemRedColor]
+                         text:@"主机运行异常：未获得辅助功能权限（请授权后重启软件）"];
+    } else {
+      NSString* activeDesc = act.empty() ? @"本机" : nsStr(act);
+      [self setStatusDotColor:[NSColor systemGreenColor]
+                         text:[NSString stringWithFormat:@"主机运行中 · 端口 %d · 已连接 %zu 台 · 当前控制：%@",
+                               engine->boundPort(), clients.size(), activeDesc]];
+    }
   } else {
-    [self appendLog:[NSString stringWithFormat:@"保存配置失败：%@", nsStr(err)]];
+    if (cfg.backend == osyn::Backend::Real && !engine->permissionOk()) {
+      [self setStatusDotColor:[NSColor systemRedColor]
+                         text:@"被控机运行异常：未获得辅助功能权限（请授权后重启软件）"];
+    } else if (engine->connected()) {
+      [self setStatusDotColor:[NSColor systemGreenColor]
+                         text:[NSString stringWithFormat:@"已连接到主机 %@:%d",
+                               nsStr(cfg.serverHost), cfg.serverPort]];
+    } else {
+      [self setStatusDotColor:[NSColor systemOrangeColor]
+                         text:[NSString stringWithFormat:@"正在连接主机 %@:%d（断线自动重连）...",
+                               nsStr(cfg.serverHost), cfg.serverPort]];
+    }
+    [self updateClientSummaryInConfig];
   }
 }
 
-- (void)copyIpAction:(id)sender {
-  (void)sender;
-  if (primaryLanIp.empty()) return;
-  NSPasteboard* pb = [NSPasteboard generalPasteboard];
-  [pb clearContents];
-  [pb setString:nsStr(primaryLanIp) forType:NSPasteboardTypeString];
-  [self appendLog:[NSString stringWithFormat:@"已复制本机局域网 IP：%@", nsStr(primaryLanIp)]];
-  copyIpButton.title = @"已复制 ✓";
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(1.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-    self->copyIpButton.title = @"复制 IP";
-  });
-}
-
-- (void)refreshIpAction:(id)sender {
-  (void)sender;
-  [self refreshLanIps:YES];
-}
-
-- (void)requestPermAction:(id)sender {
-  (void)sender;
-  NSDictionary* opts = @{(__bridge id)kAXTrustedCheckOptionPrompt: @YES};
-  AXIsProcessTrustedWithOptions((__bridge CFDictionaryRef)opts);
-  CGRequestPostEventAccess();
-  [self updatePermissionUI];
-}
-
-- (void)openPermSettingsAction:(id)sender {
-  (void)sender;
-  NSURL* url = [NSURL URLWithString:@"x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility"];
-  if (url) [[NSWorkspace sharedWorkspace] openURL:url];
-}
-
-- (void)copyLogAction:(id)sender {
-  (void)sender;
-  if (!logView) return;
-  NSPasteboard* pb = [NSPasteboard generalPasteboard];
-  [pb clearContents];
-  [pb setString:(logView.string ? logView.string : @"") forType:NSPasteboardTypeString];
-  copyLogButton.title = @"已复制 ✓";
-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(1.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-    self->copyLogButton.title = @"复制日志";
-  });
-}
-
-- (void)clearLogAction:(id)sender {
-  (void)sender;
-  if (logView) [logView setString:@""];
-}
-
-- (void)showHelpAction:(id)sender {
-  (void)sender;
-  if (!helpWindow) {
-    helpWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(180, 140, 680, 560)
-        styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable)
-        backing:NSBackingStoreBuffered defer:NO];
-    helpWindow.title = nsUtf8(osyn::ui::kFullHelpTitle);
-    helpWindow.minSize = NSMakeSize(520, 420);
-    [helpWindow setReleasedWhenClosed:NO];
-
-    NSView* hc = helpWindow.contentView;
-    NSScrollView* sv = [[[NSScrollView alloc] initWithFrame:NSMakeRect(16, 52, 648, 492)] autorelease];
-    sv.hasVerticalScroller = YES;
-    sv.autohidesScrollers = YES;
-    sv.borderType = NSBezelBorder;
-    sv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
-
-    NSTextView* tv = [[[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 648, 492)] autorelease];
-    tv.editable = NO;
-    tv.selectable = YES;
-    tv.minSize = NSMakeSize(0, 0);
-    tv.maxSize = NSMakeSize(1e7, 1e7);
-    tv.verticallyResizable = YES;
-    tv.horizontallyResizable = NO;
-    tv.autoresizingMask = NSViewWidthSizable;
-    tv.textContainerInset = NSMakeSize(12, 12);
-    tv.textContainer.containerSize = NSMakeSize(624, 1e7);
-    [[tv textContainer] setWidthTracksTextView:YES];
-
-    NSMutableParagraphStyle* ps = [[[NSMutableParagraphStyle alloc] init] autorelease];
-    ps.lineSpacing = 4.0;
-    NSDictionary* attrs = @{
-      NSFontAttributeName: [NSFont systemFontOfSize:13],
-      NSForegroundColorAttributeName: [NSColor labelColor],
-      NSParagraphStyleAttributeName: ps
-    };
-    NSString* fullText = [NSString stringWithFormat:@"%@\n\n当前配置文件路径：%@",
-                          nsUtf8(osyn::ui::kFullHelpBody), [self defaultConfigPath]];
-    NSAttributedString* as = [[[NSAttributedString alloc] initWithString:fullText attributes:attrs] autorelease];
-    [tv.textStorage setAttributedString:as];
-    sv.documentView = tv;
-    [hc addSubview:sv];
-
-    NSButton* closeBtn = [NSButton buttonWithTitle:@"我知道了" target:helpWindow action:@selector(close)];
-    closeBtn.bezelStyle = NSBezelStyleRounded;
-    closeBtn.frame = NSMakeRect(574, 14, 90, 28);
-    closeBtn.autoresizingMask = NSViewMinXMargin | NSViewMaxYMargin;
-    [hc addSubview:closeBtn];
-  }
-  [helpWindow center];
-  [helpWindow makeKeyAndOrderFront:nil];
-}
-
-// ---- TableView DataSource / Delegate ----
-- (NSInteger)numberOfRowsInTableView:(NSTableView*)tv {
-  (void)tv;
-  return (NSInteger)cfg.screens.size();
-}
-
-- (id)tableView:(NSTableView*)tv objectValueForTableColumn:(NSTableColumn*)col row:(NSInteger)row {
-  (void)tv;
-  if (row < 0 || row >= (NSInteger)cfg.screens.size()) return @"";
-  auto& s = cfg.screens[size_t(row)];
-  bool online = !s.isHost && layoutView && layoutView->connectedNames.count(s.name) != 0;
-  bool isActive = engine && cfg.role == osyn::Role::Server &&
-                  ((s.isHost && layoutView->activeScreenName.empty()) ||
-                   (!s.isHost && layoutView->activeScreenName == s.name));
-  NSString* idf = col.identifier;
-  if ([idf isEqualToString:@"name"]) {
-    return [NSString stringWithFormat:@"%@%@", s.isHost ? @"★ " : @"", nsStr(s.name)];
-  }
-  if ([idf isEqualToString:@"status"]) {
-    if (s.isHost) return isActive ? @"主机 · ▶ 控制中" : @"主机（本机）";
-    if (online) return isActive ? @"● 已连接 · ▶ 控制中" : @"● 已连接";
-    return @"○ 等待连接";
-  }
-  if ([idf isEqualToString:@"ip"]) {
-    return s.ip.empty() ? (s.isHost ? nsStr(primaryLanIp) : @"-") : nsStr(s.ip);
-  }
-  if ([idf isEqualToString:@"pos"]) {
-    return [NSString stringWithFormat:@"(%d, %d)", s.x, s.y];
-  }
-  if ([idf isEqualToString:@"size"]) {
-    return [NSString stringWithFormat:@"%d × %d", s.w, s.h];
-  }
-  return @"";
-}
-
-- (void)tableViewSelectionDidChange:(NSNotification*)notification {
-  (void)notification;
-  NSInteger row = [tableView selectedRow];
-  if (layoutView) {
-    layoutView->selectedIndex = (row >= 0 && row < (NSInteger)cfg.screens.size()) ? int(row) : -1;
-    [layoutView setNeedsDisplay:YES];
-  }
-  [self updateServerActionButtons];
-}
-
-// ---- Helpers ----
+// ---- UI Helpers ----
 - (NSBox*)mkCardBox {
   NSBox* box = [[[NSBox alloc] initWithFrame:NSZeroRect] autorelease];
   box.boxType = NSBoxCustom;
@@ -1146,16 +1091,525 @@ static NSString* g_configPath = nil;
   return b;
 }
 
+// ---- Sub-windows ----
+- (void)openConfigWindowWithRole:(BOOL)switchRole targetRole:(osyn::Role)targetRole {
+  if (switchRole && !engine) {
+    cfg.role = targetRole;
+  }
+  if (!configWindow) {
+    configWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(160, 140, 660, 410)
+        styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable)
+        backing:NSBackingStoreBuffered defer:NO];
+    configWindow.title = @"连接配置 — 服务端 / 客户端";
+    configWindow.minSize = NSMakeSize(580, 380);
+    configWindow.delegate = self;
+    [configWindow setReleasedWhenClosed:NO];
+
+    configRoot = [[[FlippedView alloc] initWithFrame:configWindow.contentView.bounds] autorelease];
+    configWindow.contentView = configRoot;
+
+    NSFont* bold13 = [NSFont boldSystemFontOfSize:13];
+    NSFont* bold12 = [NSFont boldSystemFontOfSize:12.5];
+    NSFont* reg12 = [NSFont systemFontOfSize:12];
+    NSFont* small11 = [NSFont systemFontOfSize:11.5];
+
+    cfgRoleBox = [self mkCardBox];
+    [configRoot addSubview:cfgRoleBox];
+    NSView* rc = cfgRoleBox.contentView;
+    cfgRoleTitle = [self mkLabel:@"角色与基础连接参数" font:bold13 color:[NSColor labelColor]];
+    [rc addSubview:cfgRoleTitle];
+    roleSegment = [NSSegmentedControl segmentedControlWithLabels:@[@"主机 (Server) · 接物理键鼠", @"被控机 (Client) · 接收控制"]
+                                                    trackingMode:NSSegmentSwitchTrackingSelectOne
+                                                          target:self
+                                                          action:@selector(roleChanged:)];
+    roleSegment.toolTip = nsUtf8(osyn::ui::kTooltipRole);
+    [rc addSubview:roleSegment];
+    roleDescLabel = [self mkLabel:@"" font:small11 color:[NSColor secondaryLabelColor]];
+    [rc addSubview:roleDescLabel];
+
+    nameCaptionLabel = [self mkLabel:@"本机名称" font:reg12 color:[NSColor labelColor]];
+    [rc addSubview:nameCaptionLabel];
+    nameField = [self mkInput:@"" placeholder:@"例如 MacPC" tooltip:osyn::ui::kTooltipName];
+    [rc addSubview:nameField];
+
+    portLabel = [self mkLabel:@"端口" font:reg12 color:[NSColor labelColor]];
+    [rc addSubview:portLabel];
+    portField = [self mkInput:@"24800" placeholder:@"24800" tooltip:osyn::ui::kTooltipPort];
+    [rc addSubview:portField];
+
+    backendLabel = [self mkLabel:@"输入后端" font:reg12 color:[NSColor labelColor]];
+    [rc addSubview:backendLabel];
+    backendPopup = [[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO] autorelease];
+    [backendPopup addItemsWithTitles:@[@"真实键鼠 (默认)", @"虚拟测试 (Null)"]];
+    backendPopup.target = self;
+    backendPopup.action = @selector(backendChanged:);
+    backendPopup.toolTip = nsUtf8(osyn::ui::kTooltipBackend);
+    [rc addSubview:backendPopup];
+
+    clipSyncCheck = [NSButton checkboxWithTitle:nsUtf8(osyn::ui::kClipboardSyncLabel) target:self action:@selector(clipSyncChanged:)];
+    clipSyncCheck.font = reg12;
+    clipSyncCheck.toolTip = nsUtf8(osyn::ui::kTooltipClipboardSync);
+    [rc addSubview:clipSyncCheck];
+
+    // Server section
+    cfgServerBox = [self mkCardBox];
+    [configRoot addSubview:cfgServerBox];
+    NSView* sc = cfgServerBox.contentView;
+    cfgServerTitle = [self mkLabel:@"服务端（主机）网络与管理" font:bold13 color:[NSColor labelColor]];
+    [sc addSubview:cfgServerTitle];
+    cfgIpInfoLabel = [self mkLabel:@"本机局域网 IP：检测中..." font:reg12 color:[NSColor labelColor]];
+    [sc addSubview:cfgIpInfoLabel];
+    cfgCopyIpBtn = [self mkButton:@"复制 IP" action:@selector(copyIpAction:) tooltip:osyn::ui::kTooltipCopyIp];
+    [sc addSubview:cfgCopyIpBtn];
+    cfgRefreshIpBtn = [self mkButton:@"刷新" action:@selector(refreshIpAction:) tooltip:"重新检测本机局域网 IP"];
+    [sc addSubview:cfgRefreshIpBtn];
+    cfgOpenLayoutBtn = [self mkButton:@"打开屏幕布局..." action:@selector(openLayoutAction:) tooltip:"可视化拖动屏幕位置并设置穿越边缘"];
+    [sc addSubview:cfgOpenLayoutBtn];
+    cfgOpenMachinesBtn = [self mkButton:@"打开控制机器列表..." action:@selector(openMachinesAction:) tooltip:"添加、查看或删除被控机"];
+    [sc addSubview:cfgOpenMachinesBtn];
+
+    // Client section
+    cfgClientBox = [self mkCardBox];
+    [configRoot addSubview:cfgClientBox];
+    NSView* cc = cfgClientBox.contentView;
+    cfgClientTitle = [self mkLabel:@"客户端（被控机）目标主机设置" font:bold13 color:[NSColor labelColor]];
+    [cc addSubview:cfgClientTitle];
+    serverLabel = [self mkLabel:@"主机 IP" font:reg12 color:[NSColor labelColor]];
+    [cc addSubview:serverLabel];
+    serverHostField = [self mkInput:@"127.0.0.1" placeholder:@"例如 192.168.1.20" tooltip:osyn::ui::kTooltipServerHost];
+    [cc addSubview:serverHostField];
+    clientTargetLabel = [self mkLabel:@"" font:bold12 color:[NSColor labelColor]];
+    [cc addSubview:clientTargetLabel];
+    clientIdentityLabel = [self mkLabel:@"" font:reg12 color:[NSColor labelColor]];
+    [cc addSubview:clientIdentityLabel];
+    clientScreenLabel = [self mkLabel:@"" font:small11 color:[NSColor secondaryLabelColor]];
+    [cc addSubview:clientScreenLabel];
+    clientConnLabel = [self mkLabel:@"" font:bold12 color:[NSColor secondaryLabelColor]];
+    [cc addSubview:clientConnLabel];
+
+    cfgSaveBtn = [self mkButton:@"保存配置" action:@selector(saveConfigAction:) tooltip:osyn::ui::kTooltipSaveConfig];
+    [configRoot addSubview:cfgSaveBtn];
+    cfgCloseBtn = [self mkButton:@"关闭" action:@selector(closeConfigAction:) tooltip:nullptr];
+    [configRoot addSubview:cfgCloseBtn];
+
+    [configWindow center];
+  }
+  [self refreshAllViews];
+  [self relayoutConfig];
+  [configWindow makeKeyAndOrderFront:nil];
+}
+
+- (void)openServerConfigAction:(id)sender { (void)sender; [self openConfigWindowWithRole:YES targetRole:osyn::Role::Server]; }
+- (void)openClientConfigAction:(id)sender { (void)sender; [self openConfigWindowWithRole:YES targetRole:osyn::Role::Client]; }
+- (void)closeConfigAction:(id)sender { (void)sender; if (configWindow) [configWindow close]; }
+
+- (void)relayoutConfig {
+  if (!configWindow || !configRoot) return;
+  NSRect cb = configWindow.contentView.bounds;
+  configRoot.frame = cb;
+  double W = cb.size.width, H = cb.size.height;
+  double pad = 14.0, cw = W - pad * 2, y = pad;
+
+  double roleH = 148.0;
+  cfgRoleBox.frame = NSMakeRect(pad, y, cw, roleH);
+  {
+    double bw = cw;
+    cfgRoleTitle.frame = NSMakeRect(12, 10, 180, 20);
+    double segW = std::min(430.0, bw - 196.0);
+    roleSegment.frame = NSMakeRect(bw - 12 - segW, 8, segW, 25);
+    roleDescLabel.frame = NSMakeRect(12, 40, bw - 24, 20);
+
+    double ry = 72.0, x = 12.0;
+    double nLblW = 58, pLblW = 34, pW = 68, bLblW = 58, bPopW = 150;
+    double nW = std::max(100.0, bw - 24 - nLblW - pLblW - pW - bLblW - bPopW - 26);
+    nameCaptionLabel.frame = NSMakeRect(x, ry + 3, nLblW, 18); x += nLblW + 2;
+    nameField.frame = NSMakeRect(x, ry, nW, 24); x += nW + 10;
+    portLabel.frame = NSMakeRect(x, ry + 3, pLblW, 18); x += pLblW + 2;
+    portField.frame = NSMakeRect(x, ry, pW, 24); x += pW + 10;
+    backendLabel.frame = NSMakeRect(x, ry + 3, bLblW, 18); x += bLblW + 2;
+    backendPopup.frame = NSMakeRect(x, ry - 1, bPopW, 26);
+
+    clipSyncCheck.frame = NSMakeRect(12, 110, bw - 24, 22);
+  }
+  y += roleH + 12.0;
+
+  double midH = std::max(150.0, H - y - pad - 38.0);
+  cfgServerBox.frame = NSMakeRect(pad, y, cw, midH);
+  {
+    double bw = cw;
+    cfgServerTitle.frame = NSMakeRect(12, 10, bw - 24, 20);
+    double refW = 60, cpW = 76;
+    cfgRefreshIpBtn.frame = NSMakeRect(bw - 12 - refW, 42, refW, 26);
+    cfgCopyIpBtn.frame = NSMakeRect(bw - 12 - refW - 8 - cpW, 42, cpW, 26);
+    cfgIpInfoLabel.frame = NSMakeRect(12, 46, std::max(150.0, bw - 24 - refW - cpW - 18), 18);
+    cfgOpenLayoutBtn.frame = NSMakeRect(12, 88, 160, 28);
+    cfgOpenMachinesBtn.frame = NSMakeRect(184, 88, 160, 28);
+  }
+
+  cfgClientBox.frame = NSMakeRect(pad, y, cw, midH);
+  {
+    double bw = cw;
+    cfgClientTitle.frame = NSMakeRect(12, 10, bw - 24, 20);
+    serverLabel.frame = NSMakeRect(12, 43, 56, 18);
+    serverHostField.frame = NSMakeRect(70, 40, std::min(240.0, bw - 84), 24);
+    clientTargetLabel.frame = NSMakeRect(12, 74, bw - 24, 18);
+    clientIdentityLabel.frame = NSMakeRect(12, 96, bw - 24, 18);
+    clientScreenLabel.frame = NSMakeRect(12, 118, bw - 24, 18);
+    clientConnLabel.frame = NSMakeRect(12, 140, bw - 24, 18);
+  }
+
+  double by = H - pad - 28.0;
+  cfgCloseBtn.frame = NSMakeRect(pad + cw - 82, by, 82, 28);
+  cfgSaveBtn.frame = NSMakeRect(pad + cw - 82 - 8 - 100, by, 100, 28);
+}
+
+- (void)openLayoutAction:(id)sender {
+  (void)sender;
+  if (!layoutWindow) {
+    layoutWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(140, 110, 840, 540)
+        styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable)
+        backing:NSBackingStoreBuffered defer:NO];
+    layoutWindow.title = @"屏幕布局 — 主机管理";
+    layoutWindow.minSize = NSMakeSize(720, 420);
+    layoutWindow.delegate = self;
+    [layoutWindow setReleasedWhenClosed:NO];
+
+    layoutRoot = [[[FlippedView alloc] initWithFrame:layoutWindow.contentView.bounds] autorelease];
+    layoutWindow.contentView = layoutRoot;
+
+    layoutSummaryLabel = [self mkLabel:@"" font:[NSFont boldSystemFontOfSize:13] color:[NSColor labelColor]];
+    [layoutRoot addSubview:layoutSummaryLabel];
+    layoutHintLabel = [self mkLabel:nsUtf8(osyn::ui::kServerLayoutHint) font:[NSFont systemFontOfSize:11.5] color:[NSColor secondaryLabelColor]];
+    [layoutRoot addSubview:layoutHintLabel];
+
+    layoutView = [[[LayoutView alloc] initWithFrame:NSZeroRect] autorelease];
+    layoutView->screensPtr = &cfg.screens;
+    layoutView->controller = self;
+    layoutView.toolTip = nsUtf8(osyn::ui::kTooltipLayoutCanvas);
+    [layoutView setAccessibilityElement:YES];
+    [layoutView setAccessibilityLabel:@"屏幕布局画布"];
+    [layoutView setAccessibilityRole:NSAccessibilityGroupRole];
+    [layoutRoot addSubview:layoutView];
+
+    quickPlaceLabel = [self mkLabel:@"选中屏幕快捷定位：" font:[NSFont systemFontOfSize:11.5] color:[NSColor secondaryLabelColor]];
+    [layoutRoot addSubview:quickPlaceLabel];
+    placeLeftBtn = [self mkButton:@"← 放主机左" action:@selector(placeLeft:) tooltip:osyn::ui::kTooltipQuickPlace];
+    placeLeftBtn.controlSize = NSControlSizeSmall;
+    [layoutRoot addSubview:placeLeftBtn];
+    placeRightBtn = [self mkButton:@"→ 放主机右" action:@selector(placeRight:) tooltip:osyn::ui::kTooltipQuickPlace];
+    placeRightBtn.controlSize = NSControlSizeSmall;
+    [layoutRoot addSubview:placeRightBtn];
+    placeTopBtn = [self mkButton:@"↑ 放主机上" action:@selector(placeTop:) tooltip:osyn::ui::kTooltipQuickPlace];
+    placeTopBtn.controlSize = NSControlSizeSmall;
+    [layoutRoot addSubview:placeTopBtn];
+    placeBottomBtn = [self mkButton:@"↓ 放主机下" action:@selector(placeBottom:) tooltip:osyn::ui::kTooltipQuickPlace];
+    placeBottomBtn.controlSize = NSControlSizeSmall;
+    [layoutRoot addSubview:placeBottomBtn];
+
+    layoutMachinesBtn = [self mkButton:@"控制机器列表..." action:@selector(openMachinesAction:) tooltip:"打开控制机器列表添加或删除被控机"];
+    [layoutRoot addSubview:layoutMachinesBtn];
+    layoutSaveBtn = [self mkButton:@"保存配置" action:@selector(saveConfigAction:) tooltip:osyn::ui::kTooltipSaveConfig];
+    [layoutRoot addSubview:layoutSaveBtn];
+
+    [layoutWindow center];
+  }
+  [self updateLayoutWindowState];
+  [self relayoutLayoutWin];
+  [layoutWindow makeKeyAndOrderFront:nil];
+}
+
+- (void)relayoutLayoutWin {
+  if (!layoutWindow || !layoutRoot) return;
+  NSRect cb = layoutWindow.contentView.bounds;
+  layoutRoot.frame = cb;
+  double W = cb.size.width, H = cb.size.height;
+  double pad = 14.0, cw = W - pad * 2, y = pad;
+
+  layoutSummaryLabel.frame = NSMakeRect(pad, y, cw, 20); y += 22;
+  layoutHintLabel.frame = NSMakeRect(pad, y, cw, 18); y += 24;
+
+  double bottomH = 30.0;
+  double canvasH = std::max(160.0, H - y - pad - bottomH - 10.0);
+  layoutView.frame = NSMakeRect(pad, y, cw, canvasH);
+  y += canvasH + 10.0;
+
+  double x = pad;
+  quickPlaceLabel.frame = NSMakeRect(x, y + 4, 118, 18); x += 120;
+  double qW = 88.0;
+  placeLeftBtn.frame = NSMakeRect(x, y + 1, qW, 24); x += qW + 6;
+  placeRightBtn.frame = NSMakeRect(x, y + 1, qW, 24); x += qW + 6;
+  placeTopBtn.frame = NSMakeRect(x, y + 1, qW, 24); x += qW + 6;
+  placeBottomBtn.frame = NSMakeRect(x, y + 1, qW, 24);
+
+  double saveW = 86.0, machW = 122.0;
+  layoutSaveBtn.frame = NSMakeRect(pad + cw - saveW, y, saveW, 26);
+  layoutMachinesBtn.frame = NSMakeRect(pad + cw - saveW - 8 - machW, y, machW, 26);
+  [layoutView setNeedsDisplay:YES];
+}
+
+- (void)openMachinesAction:(id)sender {
+  (void)sender;
+  if (!machinesWindow) {
+    machinesWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(170, 130, 760, 470)
+        styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable)
+        backing:NSBackingStoreBuffered defer:NO];
+    machinesWindow.title = @"控制机器列表 — 主机管理";
+    machinesWindow.minSize = NSMakeSize(620, 360);
+    machinesWindow.delegate = self;
+    [machinesWindow setReleasedWhenClosed:NO];
+
+    machinesRoot = [[[FlippedView alloc] initWithFrame:machinesWindow.contentView.bounds] autorelease];
+    machinesWindow.contentView = machinesRoot;
+
+    machAddBox = [self mkCardBox];
+    [machinesRoot addSubview:machAddBox];
+    NSView* ac = machAddBox.contentView;
+    addClientLabel = [self mkLabel:@"添加被控机：" font:[NSFont systemFontOfSize:12] color:[NSColor labelColor]];
+    [ac addSubview:addClientLabel];
+    newNameField = [self mkInput:@"" placeholder:@"被控机名称（须与被控机端「本机名称」一致，如 WinPC）"
+                         tooltip:"输入被控机窗口中的「本机名称」（区分大小写）"];
+    newNameField.target = self;
+    newNameField.action = @selector(addClient:);
+    [ac addSubview:newNameField];
+    newIpField = [self mkInput:@"" placeholder:@"备注 / IP（可选，仅记录用）"
+                       tooltip:"可选备注信息；实际连接按屏幕名称匹配"];
+    newIpField.target = self;
+    newIpField.action = @selector(addClient:);
+    [ac addSubview:newIpField];
+    addButton = [self mkButton:@"添加 / 更新" action:@selector(addClient:) tooltip:"添加新的被控机，或更新同名被控机的备注"];
+    [ac addSubview:addButton];
+
+    tableView = [[[NSTableView alloc] initWithFrame:NSMakeRect(0, 0, 720, 260)] autorelease];
+    tableView.usesAlternatingRowBackgroundColors = YES;
+    tableView.columnAutoresizingStyle = NSTableViewUniformColumnAutoresizingStyle;
+    auto addCol = [&](NSString* title, NSString* idf, double w) {
+      NSTableColumn* tc = [[[NSTableColumn alloc] initWithIdentifier:idf] autorelease];
+      [[tc headerCell] setStringValue:title];
+      tc.width = w;
+      tc.editable = NO;
+      [tableView addTableColumn:tc];
+    };
+    addCol(@"屏幕名称", @"name", 160);
+    addCol(@"状态", @"status", 150);
+    addCol(@"备注 / IP", @"ip", 170);
+    addCol(@"布局坐标", @"pos", 120);
+    addCol(@"分辨率", @"size", 110);
+    tableView.dataSource = self;
+    tableView.delegate = self;
+
+    tableScroll = [[[NSScrollView alloc] initWithFrame:NSZeroRect] autorelease];
+    tableScroll.hasVerticalScroller = YES;
+    tableScroll.autohidesScrollers = YES;
+    tableScroll.borderType = NSBezelBorder;
+    tableScroll.documentView = tableView;
+    [machinesRoot addSubview:tableScroll];
+
+    removeButton = [self mkButton:@"删除选中被控机" action:@selector(removeClient:) tooltip:"从屏幕列表中删除当前选中的被控机（主机不可删除）"];
+    [machinesRoot addSubview:removeButton];
+    machLayoutBtn = [self mkButton:@"打开屏幕布局..." action:@selector(openLayoutAction:) tooltip:"在可视化画布中拖动调整屏幕位置"];
+    [machinesRoot addSubview:machLayoutBtn];
+    machSaveBtn = [self mkButton:@"保存配置" action:@selector(saveConfigAction:) tooltip:osyn::ui::kTooltipSaveConfig];
+    [machinesRoot addSubview:machSaveBtn];
+    machCloseBtn = [self mkButton:@"关闭" action:@selector(closeMachinesAction:) tooltip:nullptr];
+    [machinesRoot addSubview:machCloseBtn];
+
+    [machinesWindow center];
+  }
+  [self updateMachinesWindowState];
+  [self relayoutMachinesWin];
+  [machinesWindow makeKeyAndOrderFront:nil];
+}
+
+- (void)closeMachinesAction:(id)sender { (void)sender; if (machinesWindow) [machinesWindow close]; }
+
+- (void)relayoutMachinesWin {
+  if (!machinesWindow || !machinesRoot) return;
+  NSRect cb = machinesWindow.contentView.bounds;
+  machinesRoot.frame = cb;
+  double W = cb.size.width, H = cb.size.height;
+  double pad = 14.0, cw = W - pad * 2, y = pad;
+
+  double addH = 48.0;
+  machAddBox.frame = NSMakeRect(pad, y, cw, addH);
+  {
+    double bw = cw;
+    double addW = 96.0;
+    addClientLabel.frame = NSMakeRect(12, 15, 80, 18);
+    double avail = std::max(180.0, bw - 12 - 80 - 12 - addW - 16);
+    double nW = avail * 0.54;
+    double iW = avail - nW - 8;
+    newNameField.frame = NSMakeRect(94, 12, nW, 24);
+    newIpField.frame = NSMakeRect(94 + nW + 8, 12, iW, 24);
+    addButton.frame = NSMakeRect(bw - 12 - addW, 11, addW, 26);
+  }
+  y += addH + 10.0;
+
+  double bottomH = 28.0;
+  double tableH = std::max(140.0, H - y - pad - bottomH - 10.0);
+  tableScroll.frame = NSMakeRect(pad, y, cw, tableH);
+  y += tableH + 10.0;
+
+  removeButton.frame = NSMakeRect(pad, y, 124, 28);
+  machLayoutBtn.frame = NSMakeRect(pad + 132, y, 128, 28);
+  machCloseBtn.frame = NSMakeRect(pad + cw - 80, y, 80, 28);
+  machSaveBtn.frame = NSMakeRect(pad + cw - 80 - 8 - 92, y, 92, 28);
+}
+
+- (void)showHelpAction:(id)sender {
+  (void)sender;
+  if (!helpWindow) {
+    helpWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(180, 140, 680, 560)
+        styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable)
+        backing:NSBackingStoreBuffered defer:NO];
+    helpWindow.title = nsUtf8(osyn::ui::kFullHelpTitle);
+    helpWindow.minSize = NSMakeSize(520, 420);
+    [helpWindow setReleasedWhenClosed:NO];
+
+    NSView* hc = helpWindow.contentView;
+    NSScrollView* sv = [[[NSScrollView alloc] initWithFrame:NSMakeRect(16, 52, 648, 492)] autorelease];
+    sv.hasVerticalScroller = YES;
+    sv.autohidesScrollers = YES;
+    sv.borderType = NSBezelBorder;
+    sv.autoresizingMask = NSViewWidthSizable | NSViewHeightSizable;
+
+    NSTextView* tv = [[[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 648, 492)] autorelease];
+    tv.editable = NO;
+    tv.selectable = YES;
+    tv.minSize = NSMakeSize(0, 0);
+    tv.maxSize = NSMakeSize(1e7, 1e7);
+    tv.verticallyResizable = YES;
+    tv.horizontallyResizable = NO;
+    tv.autoresizingMask = NSViewWidthSizable;
+    tv.textContainerInset = NSMakeSize(12, 12);
+    tv.textContainer.containerSize = NSMakeSize(624, 1e7);
+    [[tv textContainer] setWidthTracksTextView:YES];
+
+    NSMutableParagraphStyle* ps = [[[NSMutableParagraphStyle alloc] init] autorelease];
+    ps.lineSpacing = 4.0;
+    NSDictionary* attrs = @{
+      NSFontAttributeName: [NSFont systemFontOfSize:13],
+      NSForegroundColorAttributeName: [NSColor labelColor],
+      NSParagraphStyleAttributeName: ps
+    };
+    NSString* fullText = [NSString stringWithFormat:@"%@\n\n%@\n\n当前配置文件路径：%@",
+                          nsUtf8(osyn::ui::kFullHelpBody),
+                          nsUtf8(osyn::ui::kClientGuideSteps),
+                          [self defaultConfigPath]];
+    NSAttributedString* as = [[[NSAttributedString alloc] initWithString:fullText attributes:attrs] autorelease];
+    [tv.textStorage setAttributedString:as];
+    sv.documentView = tv;
+    [hc addSubview:sv];
+
+    NSButton* closeBtn = [NSButton buttonWithTitle:@"我知道了" target:helpWindow action:@selector(close)];
+    closeBtn.bezelStyle = NSBezelStyleRounded;
+    closeBtn.frame = NSMakeRect(574, 14, 90, 28);
+    closeBtn.autoresizingMask = NSViewMinXMargin | NSViewMaxYMargin;
+    [hc addSubview:closeBtn];
+  }
+  [helpWindow center];
+  [helpWindow makeKeyAndOrderFront:nil];
+}
+
+- (void)showAboutAction:(id)sender {
+  (void)sender;
+  NSAlert* alert = [[[NSAlert alloc] init] autorelease];
+  alert.messageText = @"OpenSynergy 0.1.0";
+  alert.informativeText = [NSString stringWithFormat:@"%@\n\n配置文件：%@",
+                           nsUtf8(osyn::ui::kAppSubtitle), [self defaultConfigPath]];
+  [alert runModal];
+}
+
+// ---- TableView DataSource / Delegate ----
+- (NSInteger)numberOfRowsInTableView:(NSTableView*)tv {
+  (void)tv;
+  return (NSInteger)cfg.screens.size();
+}
+
+- (id)tableView:(NSTableView*)tv objectValueForTableColumn:(NSTableColumn*)col row:(NSInteger)row {
+  (void)tv;
+  if (row < 0 || row >= (NSInteger)cfg.screens.size()) return @"";
+  auto& s = cfg.screens[size_t(row)];
+  bool online = !s.isHost && connectedNames.count(s.name) != 0;
+  bool isActive = engine && cfg.role == osyn::Role::Server &&
+                  ((s.isHost && activeScreenName.empty()) ||
+                   (!s.isHost && activeScreenName == s.name));
+  NSString* idf = col.identifier;
+  if ([idf isEqualToString:@"name"]) {
+    return [NSString stringWithFormat:@"%@%@", s.isHost ? @"★ " : @"", nsStr(s.name)];
+  }
+  if ([idf isEqualToString:@"status"]) {
+    if (s.isHost) return isActive ? @"主机 · ▶ 控制中" : @"主机（本机）";
+    if (online) return isActive ? @"● 已连接 · ▶ 控制中" : @"● 已连接";
+    return @"○ 等待连接";
+  }
+  if ([idf isEqualToString:@"ip"]) {
+    return s.ip.empty() ? (s.isHost ? nsStr(primaryLanIp) : @"-") : nsStr(s.ip);
+  }
+  if ([idf isEqualToString:@"pos"]) {
+    return [NSString stringWithFormat:@"(%d, %d)", s.x, s.y];
+  }
+  if ([idf isEqualToString:@"size"]) {
+    return [NSString stringWithFormat:@"%d × %d", s.w, s.h];
+  }
+  return @"";
+}
+
+- (void)tableViewSelectionDidChange:(NSNotification*)notification {
+  (void)notification;
+  NSInteger row = [tableView selectedRow];
+  selectedScreenIndex = (row >= 0 && row < (NSInteger)cfg.screens.size()) ? int(row) : -1;
+  [self updateLayoutWindowState];
+  BOOL validClient = selectedScreenIndex >= 0 && selectedScreenIndex < int(cfg.screens.size()) &&
+                     !cfg.screens[size_t(selectedScreenIndex)].isHost;
+  removeButton.enabled = validClient;
+}
+
+// ---- Menu Bar ----
 - (void)setupMenus {
   NSMenu* mainMenu = [[[NSMenu alloc] initWithTitle:@""] autorelease];
+
+  // App menu
   NSMenuItem* appItem = [[[NSMenuItem alloc] init] autorelease];
   [mainMenu addItem:appItem];
   NSMenu* appMenu = [[[NSMenu alloc] initWithTitle:@"OpenSynergy"] autorelease];
-  [appMenu addItemWithTitle:@"使用说明与功能介绍" action:@selector(showHelpAction:) keyEquivalent:@"?"];
+  [appMenu addItemWithTitle:@"关于 OpenSynergy" action:@selector(showAboutAction:) keyEquivalent:@""];
   [appMenu addItem:[NSMenuItem separatorItem]];
   [appMenu addItemWithTitle:@"退出 OpenSynergy" action:@selector(terminate:) keyEquivalent:@"q"];
   appItem.submenu = appMenu;
 
+  // Service menu
+  NSMenuItem* svcItem = [[[NSMenuItem alloc] init] autorelease];
+  [mainMenu addItem:svcItem];
+  NSMenu* svcMenu = [[[NSMenu alloc] initWithTitle:@"服务"] autorelease];
+  menuStartItem = [svcMenu addItemWithTitle:@"启动共享" action:@selector(startStop:) keyEquivalent:@"r"];
+  [svcMenu addItemWithTitle:@"保存配置" action:@selector(saveConfigAction:) keyEquivalent:@"s"];
+  [svcMenu addItem:[NSMenuItem separatorItem]];
+  [svcMenu addItemWithTitle:@"请求辅助功能权限..." action:@selector(requestPermAction:) keyEquivalent:@""];
+  [svcMenu addItemWithTitle:@"打开系统辅助功能设置..." action:@selector(openPermSettingsAction:) keyEquivalent:@""];
+  svcItem.submenu = svcMenu;
+
+  // Connection Config menu
+  NSMenuItem* cfgItem = [[[NSMenuItem alloc] init] autorelease];
+  [mainMenu addItem:cfgItem];
+  NSMenu* cfgMenu = [[[NSMenu alloc] initWithTitle:@"连接配置"] autorelease];
+  [cfgMenu addItemWithTitle:@"服务端配置 (主机模式)..." action:@selector(openServerConfigAction:) keyEquivalent:@"1"];
+  [cfgMenu addItemWithTitle:@"客户端配置 (被控机模式)..." action:@selector(openClientConfigAction:) keyEquivalent:@"2"];
+  [cfgMenu addItem:[NSMenuItem separatorItem]];
+  menuClipSyncItem = [cfgMenu addItemWithTitle:nsUtf8(osyn::ui::kClipboardSyncLabel) action:@selector(toggleClipSyncMenuAction:) keyEquivalent:@""];
+  [cfgMenu addItem:[NSMenuItem separatorItem]];
+  menuCopyIpItem = [cfgMenu addItemWithTitle:@"复制本机局域网 IP" action:@selector(copyIpAction:) keyEquivalent:@""];
+  [cfgMenu addItemWithTitle:@"刷新本机局域网 IP" action:@selector(refreshIpAction:) keyEquivalent:@""];
+  cfgItem.submenu = cfgMenu;
+
+  // Host Management menu
+  NSMenuItem* hostItem = [[[NSMenuItem alloc] init] autorelease];
+  [mainMenu addItem:hostItem];
+  NSMenu* hostMenu = [[[NSMenu alloc] initWithTitle:@"主机管理"] autorelease];
+  [hostMenu addItemWithTitle:@"屏幕布局..." action:@selector(openLayoutAction:) keyEquivalent:@"3"];
+  [hostMenu addItemWithTitle:@"控制机器列表..." action:@selector(openMachinesAction:) keyEquivalent:@"4"];
+  hostItem.submenu = hostMenu;
+
+  // Edit menu
   NSMenuItem* editItem = [[[NSMenuItem alloc] init] autorelease];
   [mainMenu addItem:editItem];
   NSMenu* editMenu = [[[NSMenu alloc] initWithTitle:@"编辑"] autorelease];
@@ -1164,43 +1618,43 @@ static NSString* g_configPath = nil;
   [editMenu addItemWithTitle:@"粘贴" action:@selector(paste:) keyEquivalent:@"v"];
   [editMenu addItemWithTitle:@"全选" action:@selector(selectAll:) keyEquivalent:@"a"];
   editItem.submenu = editMenu;
+
+  // Help menu
+  NSMenuItem* helpItem = [[[NSMenuItem alloc] init] autorelease];
+  [mainMenu addItem:helpItem];
+  NSMenu* helpMenu = [[[NSMenu alloc] initWithTitle:@"帮助"] autorelease];
+  [helpMenu addItemWithTitle:@"使用说明与快速上手..." action:@selector(showHelpAction:) keyEquivalent:@"?"];
+  helpItem.submenu = helpMenu;
+
   [NSApp setMainMenu:mainMenu];
 }
 
-- (void)relayout {
-  if (!mainWindow || !rootView) return;
+// ---- Main Window Layout (ONLY Connection Status + Logs) ----
+- (void)relayoutMain {
+  if (!mainWindow || !mainRoot) return;
   NSRect cb = mainWindow.contentView.bounds;
-  rootView.frame = cb;
+  mainRoot.frame = cb;
   double W = cb.size.width;
   double H = cb.size.height;
   double pad = 14.0;
   double cw = W - pad * 2;
   double y = pad;
 
-  // 1. Header box
-  double headerH = 66.0;
+  // 1. Connection Status Card
+  double headerH = 88.0;
   headerBox.frame = NSMakeRect(pad, y, cw, headerH);
   {
     double bw = cw;
-    double btnH = 28.0;
-    double helpW = 86.0, saveW = 86.0, startW = 104.0;
-    double bx = bw - 12.0 - helpW;
-    helpButton.frame = NSMakeRect(bx, (headerH - btnH) * 0.5, helpW, btnH);
-    bx -= 8.0 + saveW;
-    saveButton.frame = NSMakeRect(bx, (headerH - btnH) * 0.5, saveW, btnH);
-    bx -= 8.0 + startW;
-    startButton.frame = NSMakeRect(bx, (headerH - btnH) * 0.5, startW, btnH);
+    double startW = 104.0, copyW = 74.0;
+    startButton.frame = NSMakeRect(bw - 12 - startW, 12, startW, 28);
+    copyIpButton.frame = NSMakeRect(bw - 12 - copyW, 46, copyW, 23);
 
-    double leftMaxW = std::max(180.0, bx - 14.0);
-    statusDotLabel.frame = NSMakeRect(12, 11, 16, 20);
-    statusLabel.frame = NSMakeRect(28, 11, leftMaxW - 16, 20);
-
-    double copyW = 72.0, refW = 54.0, permW = 160.0;
-    double ipW = std::max(150.0, leftMaxW - 14.0 - copyW - refW - permW - 20.0);
-    ipInfoLabel.frame = NSMakeRect(14, 38, ipW, 18);
-    copyIpButton.frame = NSMakeRect(14 + ipW + 4, 34, copyW, 23);
-    refreshIpButton.frame = NSMakeRect(14 + ipW + 4 + copyW + 4, 34, refW, 23);
-    permSummaryLabel.frame = NSMakeRect(14 + ipW + 4 + copyW + 4 + refW + 8, 38, permW, 18);
+    double row1W = std::max(180.0, bw - 12 - startW - 38);
+    double row2W = std::max(180.0, bw - 12 - copyW - 26);
+    statusDotLabel.frame = NSMakeRect(12, 14, 16, 20);
+    statusLabel.frame = NSMakeRect(28, 14, row1W, 20);
+    infoSummaryLabel.frame = NSMakeRect(14, 42, row2W, 18);
+    subInfoLabel.frame = NSMakeRect(14, 64, bw - 28, 17);
   }
   y += headerH + 10.0;
 
@@ -1216,123 +1670,40 @@ static NSString* g_configPath = nil;
     y += banH + 10.0;
   }
 
-  // 3. Config box
-  double cfgH = 110.0;
-  configBox.frame = NSMakeRect(pad, y, cw, cfgH);
-  {
-    double bw = cw;
-    configTitleLabel.frame = NSMakeRect(12, 11, 145, 20);
-    roleSegment.frame = NSMakeRect(156, 8, std::min(430.0, bw - 168), 25);
-    roleDescLabel.frame = NSMakeRect(12, 40, bw - 24, 22);
-
-    double rowY = 72.0;
-    double x = 12.0;
-    nameCaptionLabel.frame = NSMakeRect(x, rowY + 3, 58, 18); x += 60;
-    nameField.frame = NSMakeRect(x, rowY, 140, 24); x += 150;
-    portLabel.frame = NSMakeRect(x, rowY + 3, 34, 18); x += 36;
-    portField.frame = NSMakeRect(x, rowY, 66, 24); x += 76;
-    serverLabel.frame = NSMakeRect(x, rowY + 3, 50, 18); x += 52;
-    double backendLabelW = 58.0, backendPopW = 152.0;
-    double serverW = std::max(115.0, bw - x - backendLabelW - backendPopW - 24.0);
-    serverHostField.frame = NSMakeRect(x, rowY, serverW, 24); x += serverW + 10;
-    backendLabel.frame = NSMakeRect(x, rowY + 3, backendLabelW, 18); x += backendLabelW + 2;
-    backendPopup.frame = NSMakeRect(x, rowY - 1, backendPopW, 26);
-  }
-  y += cfgH + 10.0;
-
-  // 4 & 5. Split remaining height between Workspace (Section 2) and Log (Section 3)
-  double remH = std::max(260.0, H - y - pad - 10.0);
-  double logH = std::max(124.0, std::min(190.0, remH * 0.28));
-  double workH = std::max(200.0, remH - logH);
-
-  // Server workspace layout
-  serverBox.frame = NSMakeRect(pad, y, cw, workH);
-  {
-    double bw = cw;
-    double sy = 10.0;
-    serverTitleLabel.frame = NSMakeRect(12, sy, 210, 20);
-    serverSummaryLabel.frame = NSMakeRect(224, sy + 1, std::max(140.0, bw - 236), 18);
-    sy += 23.0;
-    layoutHintLabel.frame = NSMakeRect(12, sy, bw - 24, 18);
-    sy += 22.0;
-
-    double controlsH = 66.0;  // 2 compact toolbars below canvas
-    double innerRem = std::max(140.0, workH - sy - controlsH - 22.0);
-    double canvasH = std::max(125.0, innerRem * 0.62);
-
-    layoutView.frame = NSMakeRect(12, sy, bw - 24, canvasH);
-    sy += canvasH + 8.0;
-
-    // Toolbar row 1: add client
-    addClientLabel.frame = NSMakeRect(12, sy + 3, 80, 18);
-    double addW = 96.0;
-    double fieldsAvail = std::max(180.0, bw - 12 - 80 - 12 - addW - 16);
-    double nameW = fieldsAvail * 0.54;
-    double ipW = fieldsAvail - nameW - 8;
-    newNameField.frame = NSMakeRect(94, sy, nameW, 24);
-    newIpField.frame = NSMakeRect(94 + nameW + 8, sy, ipW, 24);
-    addButton.frame = NSMakeRect(bw - 12 - addW, sy - 1, addW, 26);
-    sy += 30.0;
-
-    // Toolbar row 2: quick placement + remove
-    quickPlaceLabel.frame = NSMakeRect(12, sy + 4, 118, 18);
-    double qx = 132.0;
-    double qBtnW = 90.0;
-    placeLeftBtn.frame = NSMakeRect(qx, sy, qBtnW, 24); qx += qBtnW + 6;
-    placeRightBtn.frame = NSMakeRect(qx, sy, qBtnW, 24); qx += qBtnW + 6;
-    placeTopBtn.frame = NSMakeRect(qx, sy, qBtnW, 24); qx += qBtnW + 6;
-    placeBottomBtn.frame = NSMakeRect(qx, sy, qBtnW, 24);
-    double rmW = 116.0;
-    removeButton.frame = NSMakeRect(bw - 12 - rmW, sy, rmW, 24);
-    sy += 32.0;
-
-    tableScroll.frame = NSMakeRect(12, sy, bw - 24, std::max(60.0, workH - sy - 10.0));
-  }
-
-  // Client workspace layout
-  clientBox.frame = NSMakeRect(pad, y, cw, workH);
-  {
-    double bw = cw;
-    double cy = 10.0;
-    clientTitleLabel.frame = NSMakeRect(12, cy, bw - 24, 20);
-    cy += 26.0;
-    double cardH = 106.0;
-    clientInfoCard.frame = NSMakeRect(12, cy, bw - 24, cardH);
-    double cbw = bw - 24;
-    clientTargetLabel.frame = NSMakeRect(12, 10, cbw - 24, 18);
-    clientIdentityLabel.frame = NSMakeRect(12, 33, cbw - 24, 18);
-    clientScreenLabel.frame = NSMakeRect(12, 56, cbw - 24, 18);
-    clientConnLabel.frame = NSMakeRect(12, 79, cbw - 24, 18);
-    cy += cardH + 10.0;
-    clientGuideScroll.frame = NSMakeRect(12, cy, bw - 24, std::max(80.0, workH - cy - 12.0));
-    NSSize gsz = clientGuideScroll.contentSize;
-    [clientGuideView setFrameSize:NSMakeSize(gsz.width, std::max(gsz.height, clientGuideView.frame.size.height))];
-  }
-
-  y += workH + 10.0;
-
-  // 5. Log box
+  // 3. Runtime Log Card (fills ALL remaining height)
+  double logH = std::max(160.0, H - y - pad);
   logBox.frame = NSMakeRect(pad, y, cw, logH);
   {
     double bw = cw;
-    logTitleLabel.frame = NSMakeRect(12, 8, 92, 19);
-    logHintLabel.frame = NSMakeRect(102, 9, std::max(100.0, bw - 280), 17);
+    logTitleLabel.frame = NSMakeRect(12, 9, 80, 19);
     double clrW = 76.0, cpW = 76.0;
-    clearLogButton.frame = NSMakeRect(bw - 12 - clrW, 5, clrW, 23);
-    copyLogButton.frame = NSMakeRect(bw - 12 - clrW - 6 - cpW, 5, cpW, 23);
-    logScroll.frame = NSMakeRect(12, 32, bw - 24, std::max(50.0, logH - 42.0));
+    clearLogButton.frame = NSMakeRect(bw - 12 - clrW, 6, clrW, 23);
+    copyLogButton.frame = NSMakeRect(bw - 12 - clrW - 6 - cpW, 6, cpW, 23);
+    logHintLabel.frame = NSMakeRect(92, 10, std::max(100.0, bw - 92 - clrW - cpW - 30), 17);
+    logScroll.frame = NSMakeRect(12, 34, bw - 24, std::max(80.0, logH - 46.0));
     NSSize lsz = logScroll.contentSize;
     [logView setFrameSize:NSMakeSize(lsz.width, std::max(lsz.height, logView.frame.size.height))];
   }
-
-  [layoutView setNeedsDisplay:YES];
 }
 
-- (void)windowDidResize:(NSNotification*)n { (void)n; [self relayout]; }
+- (void)windowDidResize:(NSNotification*)n {
+  id obj = n.object;
+  if (obj == mainWindow) [self relayoutMain];
+  else if (obj == configWindow) [self relayoutConfig];
+  else if (obj == layoutWindow) [self relayoutLayoutWin];
+  else if (obj == machinesWindow) [self relayoutMachinesWin];
+}
+
+- (void)windowWillClose:(NSNotification*)n {
+  if (n.object == mainWindow) {
+    [NSApp terminate:nil];
+  }
+}
 
 - (void)applicationDidFinishLaunching:(NSNotification*)n {
   (void)n;
   engine = nullptr;
+  selectedScreenIndex = -1;
   localScreenW = 1920;
   localScreenH = 1080;
   lastPermOk = NO;
@@ -1352,55 +1723,47 @@ static NSString* g_configPath = nil;
     }
   }
 
-  NSWindow* win = [[NSWindow alloc] initWithContentRect:NSMakeRect(110, 80, 940, 740)
+  NSWindow* win = [[NSWindow alloc] initWithContentRect:NSMakeRect(140, 120, 800, 540)
       styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskMiniaturizable | NSWindowStyleMaskResizable)
       backing:NSBackingStoreBuffered defer:NO];
   win.title = @"OpenSynergy — 跨系统键鼠共享";
-  win.minSize = NSMakeSize(820, 650);
+  win.minSize = NSMakeSize(640, 420);
   mainWindow = win;
   win.delegate = self;
 
-  rootView = [[[FlippedView alloc] initWithFrame:win.contentView.bounds] autorelease];
-  win.contentView = rootView;
+  mainRoot = [[[FlippedView alloc] initWithFrame:win.contentView.bounds] autorelease];
+  win.contentView = mainRoot;
 
   NSFont* bold13 = [NSFont boldSystemFontOfSize:13];
   NSFont* bold12 = [NSFont boldSystemFontOfSize:12.5];
   NSFont* reg12 = [NSFont systemFontOfSize:12];
   NSFont* small11 = [NSFont systemFontOfSize:11.5];
 
-  // ---- Header Box ----
+  // ---- Connection Status Card ----
   headerBox = [self mkCardBox];
-  [rootView addSubview:headerBox];
+  [mainRoot addSubview:headerBox];
   NSView* hc = headerBox.contentView;
   statusDotLabel = [self mkLabel:@"●" font:[NSFont boldSystemFontOfSize:14] color:[NSColor tertiaryLabelColor]];
   [hc addSubview:statusDotLabel];
-  statusLabel = [self mkLabel:@"未启动（点击右侧「启动共享」开始运行）" font:bold13 color:[NSColor labelColor]];
+  statusLabel = [self mkLabel:@"未启动（点击右侧「启动共享」或通过菜单「服务」开始运行）" font:bold13 color:[NSColor labelColor]];
   [hc addSubview:statusLabel];
-  ipInfoLabel = [self mkLabel:@"本机局域网 IP：检测中..." font:small11 color:[NSColor secondaryLabelColor]];
-  [hc addSubview:ipInfoLabel];
-  copyIpButton = [self mkButton:@"复制 IP" action:@selector(copyIpAction:) tooltip:osyn::ui::kTooltipCopyIp];
-  copyIpButton.controlSize = NSControlSizeSmall;
-  [hc addSubview:copyIpButton];
-  refreshIpButton = [self mkButton:@"刷新" action:@selector(refreshIpAction:) tooltip:"重新检测本机局域网 IP 地址"];
-  refreshIpButton.controlSize = NSControlSizeSmall;
-  [hc addSubview:refreshIpButton];
-  permSummaryLabel = [self mkLabel:@"" font:small11 color:[NSColor secondaryLabelColor]];
-  permSummaryLabel.alignment = NSTextAlignmentRight;
-  [hc addSubview:permSummaryLabel];
+  infoSummaryLabel = [self mkLabel:@"本机局域网 IP：检测中..." font:reg12 color:[NSColor labelColor]];
+  [hc addSubview:infoSummaryLabel];
+  subInfoLabel = [self mkLabel:@"" font:small11 color:[NSColor secondaryLabelColor]];
+  [hc addSubview:subInfoLabel];
 
   startButton = [self mkButton:@"启动共享" action:@selector(startStop:) tooltip:"启动或停止 OpenSynergy 键鼠共享服务"];
   if (@available(macOS 11.0, *)) startButton.bezelColor = [NSColor controlAccentColor];
   [hc addSubview:startButton];
-  saveButton = [self mkButton:@"保存配置" action:@selector(saveConfigAction:) tooltip:osyn::ui::kTooltipSaveConfig];
-  [hc addSubview:saveButton];
-  helpButton = [self mkButton:@"使用说明" action:@selector(showHelpAction:) tooltip:"查看完整的配置步骤、功能详解与常见问题排查"];
-  [hc addSubview:helpButton];
+  copyIpButton = [self mkButton:@"复制 IP" action:@selector(copyIpAction:) tooltip:osyn::ui::kTooltipCopyIp];
+  copyIpButton.controlSize = NSControlSizeSmall;
+  [hc addSubview:copyIpButton];
 
   // ---- macOS Permission Warning Banner ----
   permBannerBox = [self mkCardBox];
   permBannerBox.fillColor = [NSColor colorWithCalibratedRed:0.96 green:0.58 blue:0.10 alpha:0.14];
   permBannerBox.borderColor = [NSColor systemOrangeColor];
-  [rootView addSubview:permBannerBox];
+  [mainRoot addSubview:permBannerBox];
   NSView* pc = permBannerBox.contentView;
   permBannerLabel = [self mkLabel:@"⚠ 未获得「辅助功能」权限（主机捕获与被控机注入均必需）；勾选后请退出并重启应用。"
                              font:[NSFont systemFontOfSize:12 weight:NSFontWeightMedium]
@@ -1411,184 +1774,15 @@ static NSString* g_configPath = nil;
   permSettingsBtn = [self mkButton:@"打开系统设置" action:@selector(openPermSettingsAction:) tooltip:"直接打开「系统设置 → 隐私与安全性 → 辅助功能」"];
   [pc addSubview:permSettingsBtn];
 
-  // ---- Section 1: Role & Connection Config ----
-  configBox = [self mkCardBox];
-  [rootView addSubview:configBox];
-  NSView* cc = configBox.contentView;
-  configTitleLabel = [self mkLabel:@"① 角色与连接配置" font:bold13 color:[NSColor labelColor]];
-  [cc addSubview:configTitleLabel];
-  roleSegment = [NSSegmentedControl segmentedControlWithLabels:@[@"主机 (Server) · 接物理键鼠", @"被控机 (Client) · 接收控制"]
-                                                  trackingMode:NSSegmentSwitchTrackingSelectOne
-                                                        target:self
-                                                        action:@selector(roleChanged:)];
-  roleSegment.toolTip = nsUtf8(osyn::ui::kTooltipRole);
-  [cc addSubview:roleSegment];
-  roleDescLabel = [self mkLabel:@"" font:small11 color:[NSColor secondaryLabelColor]];
-  [cc addSubview:roleDescLabel];
-
-  nameCaptionLabel = [self mkLabel:@"本机名称" font:reg12 color:[NSColor labelColor]];
-  [cc addSubview:nameCaptionLabel];
-  nameField = [self mkInput:@"" placeholder:@"例如 MacPC" tooltip:osyn::ui::kTooltipName];
-  [cc addSubview:nameField];
-
-  portLabel = [self mkLabel:@"端口" font:reg12 color:[NSColor labelColor]];
-  [cc addSubview:portLabel];
-  portField = [self mkInput:@"24800" placeholder:@"24800" tooltip:osyn::ui::kTooltipPort];
-  [cc addSubview:portField];
-
-  serverLabel = [self mkLabel:@"主机 IP" font:reg12 color:[NSColor labelColor]];
-  [cc addSubview:serverLabel];
-  serverHostField = [self mkInput:@"127.0.0.1" placeholder:@"例如 192.168.1.20" tooltip:osyn::ui::kTooltipServerHost];
-  [cc addSubview:serverHostField];
-
-  backendLabel = [self mkLabel:@"输入后端" font:reg12 color:[NSColor labelColor]];
-  [cc addSubview:backendLabel];
-  backendPopup = [[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO] autorelease];
-  [backendPopup addItemsWithTitles:@[@"真实键鼠 (默认)", @"虚拟测试 (Null)"]];
-  backendPopup.target = self;
-  backendPopup.action = @selector(backendChanged:);
-  backendPopup.toolTip = nsUtf8(osyn::ui::kTooltipBackend);
-  [cc addSubview:backendPopup];
-
-  // ---- Section 2A: Server Workspace ----
-  serverBox = [self mkCardBox];
-  [rootView addSubview:serverBox];
-  NSView* sc = serverBox.contentView;
-  serverTitleLabel = [self mkLabel:@"② 屏幕布局与被控机管理" font:bold13 color:[NSColor labelColor]];
-  [sc addSubview:serverTitleLabel];
-  serverSummaryLabel = [self mkLabel:@"" font:small11 color:[NSColor secondaryLabelColor]];
-  serverSummaryLabel.alignment = NSTextAlignmentRight;
-  [sc addSubview:serverSummaryLabel];
-  layoutHintLabel = [self mkLabel:nsUtf8(osyn::ui::kServerLayoutHint) font:small11 color:[NSColor secondaryLabelColor]];
-  [sc addSubview:layoutHintLabel];
-
-  layoutView = [[[LayoutView alloc] initWithFrame:NSZeroRect] autorelease];
-  layoutView->screensPtr = &cfg.screens;
-  layoutView->controller = self;
-  layoutView.toolTip = nsUtf8(osyn::ui::kTooltipLayoutCanvas);
-  [layoutView setAccessibilityElement:YES];
-  [layoutView setAccessibilityLabel:@"屏幕布局画布"];
-  [layoutView setAccessibilityRole:NSAccessibilityGroupRole];
-  [sc addSubview:layoutView];
-
-  addClientLabel = [self mkLabel:@"添加被控机：" font:reg12 color:[NSColor labelColor]];
-  [sc addSubview:addClientLabel];
-  newNameField = [self mkInput:@"" placeholder:@"被控机名称（须与被控机端「本机名称」完全一致，如 WinPC）"
-                       tooltip:"输入被控机窗口中的「本机名称」（区分大小写），按回车或点击右侧按钮添加"];
-  newNameField.target = self;
-  newNameField.action = @selector(addClient:);
-  [sc addSubview:newNameField];
-  newIpField = [self mkInput:@"" placeholder:@"备注 / IP（可选，仅用于记录）"
-                     tooltip:"可选备注信息（例如被控机 IP 或设备位置）；实际连接以「屏幕名称」匹配"];
-  newIpField.target = self;
-  newIpField.action = @selector(addClient:);
-  [sc addSubview:newIpField];
-  addButton = [self mkButton:@"添加 / 更新" action:@selector(addClient:) tooltip:"添加新的被控机屏幕，或更新同名被控机的备注"];
-  [sc addSubview:addButton];
-
-  quickPlaceLabel = [self mkLabel:@"选中屏幕快捷定位：" font:small11 color:[NSColor secondaryLabelColor]];
-  [sc addSubview:quickPlaceLabel];
-  placeLeftBtn = [self mkButton:@"← 放主机左" action:@selector(placeLeft:) tooltip:osyn::ui::kTooltipQuickPlace];
-  placeLeftBtn.controlSize = NSControlSizeSmall;
-  [sc addSubview:placeLeftBtn];
-  placeRightBtn = [self mkButton:@"→ 放主机右" action:@selector(placeRight:) tooltip:osyn::ui::kTooltipQuickPlace];
-  placeRightBtn.controlSize = NSControlSizeSmall;
-  [sc addSubview:placeRightBtn];
-  placeTopBtn = [self mkButton:@"↑ 放主机上" action:@selector(placeTop:) tooltip:osyn::ui::kTooltipQuickPlace];
-  placeTopBtn.controlSize = NSControlSizeSmall;
-  [sc addSubview:placeTopBtn];
-  placeBottomBtn = [self mkButton:@"↓ 放主机下" action:@selector(placeBottom:) tooltip:osyn::ui::kTooltipQuickPlace];
-  placeBottomBtn.controlSize = NSControlSizeSmall;
-  [sc addSubview:placeBottomBtn];
-  removeButton = [self mkButton:@"删除选中被控机" action:@selector(removeClient:) tooltip:"从屏幕列表中删除当前选中的被控机（主机屏幕不可删除）"];
-  removeButton.controlSize = NSControlSizeSmall;
-  [sc addSubview:removeButton];
-
-  tableView = [[[NSTableView alloc] initWithFrame:NSMakeRect(0, 0, 760, 120)] autorelease];
-  tableView.usesAlternatingRowBackgroundColors = YES;
-  tableView.columnAutoresizingStyle = NSTableViewUniformColumnAutoresizingStyle;
-  auto addCol = [&](NSString* title, NSString* idf, double w) {
-    NSTableColumn* tc = [[[NSTableColumn alloc] initWithIdentifier:idf] autorelease];
-    [[tc headerCell] setStringValue:title];
-    tc.width = w;
-    tc.editable = NO;
-    [tableView addTableColumn:tc];
-  };
-  addCol(@"屏幕名称", @"name", 160);
-  addCol(@"状态", @"status", 150);
-  addCol(@"备注 / IP", @"ip", 170);
-  addCol(@"布局坐标", @"pos", 120);
-  addCol(@"分辨率", @"size", 110);
-  tableView.dataSource = self;
-  tableView.delegate = self;
-  tableScroll = [[[NSScrollView alloc] initWithFrame:NSZeroRect] autorelease];
-  tableScroll.hasVerticalScroller = YES;
-  tableScroll.autohidesScrollers = YES;
-  tableScroll.borderType = NSBezelBorder;
-  tableScroll.documentView = tableView;
-  [sc addSubview:tableScroll];
-
-  // ---- Section 2B: Client Workspace ----
-  clientBox = [self mkCardBox];
-  [rootView addSubview:clientBox];
-  NSView* clc = clientBox.contentView;
-  clientTitleLabel = [self mkLabel:@"② 被控机状态与操作指南" font:bold13 color:[NSColor labelColor]];
-  [clc addSubview:clientTitleLabel];
-
-  clientInfoCard = [self mkCardBox];
-  clientInfoCard.fillColor = [NSColor windowBackgroundColor];
-  [clc addSubview:clientInfoCard];
-  NSView* cic = clientInfoCard.contentView;
-  clientTargetLabel = [self mkLabel:@"" font:bold12 color:[NSColor labelColor]];
-  [cic addSubview:clientTargetLabel];
-  clientIdentityLabel = [self mkLabel:@"" font:reg12 color:[NSColor labelColor]];
-  [cic addSubview:clientIdentityLabel];
-  clientScreenLabel = [self mkLabel:@"" font:reg12 color:[NSColor secondaryLabelColor]];
-  [cic addSubview:clientScreenLabel];
-  clientConnLabel = [self mkLabel:@"" font:bold12 color:[NSColor secondaryLabelColor]];
-  [cic addSubview:clientConnLabel];
-
-  clientGuideScroll = [[[NSScrollView alloc] initWithFrame:NSZeroRect] autorelease];
-  clientGuideScroll.hasVerticalScroller = YES;
-  clientGuideScroll.autohidesScrollers = YES;
-  clientGuideScroll.borderType = NSBezelBorder;
-  clientGuideView = [[[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 760, 180)] autorelease];
-  clientGuideView.editable = NO;
-  clientGuideView.selectable = YES;
-  clientGuideView.minSize = NSMakeSize(0, 0);
-  clientGuideView.maxSize = NSMakeSize(1e7, 1e7);
-  clientGuideView.verticallyResizable = YES;
-  clientGuideView.horizontallyResizable = NO;
-  clientGuideView.autoresizingMask = NSViewWidthSizable;
-  clientGuideView.drawsBackground = YES;
-  clientGuideView.backgroundColor = [NSColor textBackgroundColor];
-  clientGuideView.textContainerInset = NSMakeSize(10, 10);
-  clientGuideView.textContainer.containerSize = NSMakeSize(740, 1e7);
-  [[clientGuideView textContainer] setWidthTracksTextView:YES];
-  {
-    NSMutableParagraphStyle* ps = [[[NSMutableParagraphStyle alloc] init] autorelease];
-    ps.lineSpacing = 3.5;
-    NSDictionary* gAttrs = @{
-      NSFontAttributeName: [NSFont systemFontOfSize:12.5],
-      NSForegroundColorAttributeName: [NSColor labelColor],
-      NSParagraphStyleAttributeName: ps
-    };
-    NSString* guide = [NSString stringWithFormat:@"%@\n• macOS 特别提示：作为被控机注入键鼠事件同样需要授予「辅助功能」权限；锁屏或登录界面下系统会阻止远程输入。",
-                       nsUtf8(osyn::ui::kClientGuideSteps)];
-    [clientGuideView.textStorage setAttributedString:[[[NSAttributedString alloc] initWithString:guide attributes:gAttrs] autorelease]];
-  }
-  clientGuideScroll.documentView = clientGuideView;
-  [clc addSubview:clientGuideScroll];
-
-  // ---- Section 3: Runtime Log ----
+  // ---- Runtime Log Card ----
   logBox = [self mkCardBox];
-  [rootView addSubview:logBox];
+  [mainRoot addSubview:logBox];
   NSView* lc = logBox.contentView;
-  logTitleLabel = [self mkLabel:@"③ 运行日志" font:bold12 color:[NSColor labelColor]];
+  logTitleLabel = [self mkLabel:@"运行日志" font:bold12 color:[NSColor labelColor]];
   [lc addSubview:logTitleLabel];
   logHintLabel = [self mkLabel:@"记录连接握手、跨屏切换与异常排查信息" font:small11 color:[NSColor secondaryLabelColor]];
   [lc addSubview:logHintLabel];
-  copyLogButton = [self mkButton:@"复制日志" action:@selector(copyLogAction:) tooltip:"复制全部运行日志到剪贴板，方便排查问题"];
+  copyLogButton = [self mkButton:@"复制日志" action:@selector(copyLogAction:) tooltip:"复制全部运行日志到剪贴板"];
   copyLogButton.controlSize = NSControlSizeSmall;
   [lc addSubview:copyLogButton];
   clearLogButton = [self mkButton:@"清空日志" action:@selector(clearLogAction:) tooltip:"清空当前显示的日志内容"];
@@ -1599,7 +1793,7 @@ static NSString* g_configPath = nil;
   logScroll.hasVerticalScroller = YES;
   logScroll.autohidesScrollers = YES;
   logScroll.borderType = NSBezelBorder;
-  logView = [[[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 760, 120)] autorelease];
+  logView = [[[NSTextView alloc] initWithFrame:NSMakeRect(0, 0, 760, 260)] autorelease];
   logView.editable = NO;
   logView.minSize = NSMakeSize(0, 0);
   logView.maxSize = NSMakeSize(1e7, 1e7);
@@ -1620,10 +1814,10 @@ static NSString* g_configPath = nil;
   });
 
   [self refreshLanIps:NO];
-  [self refreshUIFromConfig];
+  [self refreshAllViews];
 
   [self appendLog:[NSString stringWithFormat:@"OpenSynergy 已就绪。配置文件：%@", [self defaultConfigPath]]];
-  [self appendLog:[NSString stringWithFormat:@"本机局域网 IP：%@（悬停各控件或点击右上角「使用说明」可查看详细功能说明）",
+  [self appendLog:[NSString stringWithFormat:@"本机局域网 IP：%@（请通过顶部菜单「连接配置」「主机管理」「帮助」进行设置与查看说明）",
                    allLanIps.empty() ? @"未检测到" : nsStr(allLanIps)]];
 
   statusTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
@@ -1631,7 +1825,7 @@ static NSString* g_configPath = nil;
                                                selector:@selector(updateStatusTick:)
                                                userInfo:nil
                                                 repeats:YES];
-  [self relayout];
+  [self relayoutMain];
   [win center];
   [win makeKeyAndOrderFront:nil];
   [NSApp activateIgnoringOtherApps:YES];

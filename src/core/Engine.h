@@ -1,9 +1,11 @@
 #pragma once
+#include "Clipboard.h"
 #include "Config.h"
 #include "Layout.h"
 #include "Net.h"
 #include "Platform.h"
 #include <atomic>
+#include <deque>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -31,11 +33,15 @@ class Engine {
   std::vector<std::string> connectedClients() const;
   std::string activeScreen() const;  // "" = this machine is the active (host) screen
   std::pair<int, int> parkPoint() const;
+  // Where the host's real cursor must sit right now: the park point while a
+  // client is controlled, otherwise the last host cursor position.
+  std::pair<int, int> localCursorTarget() const;
   std::vector<ScreenRect> screensSnapshot() const;
   void updateScreens(const std::vector<ScreenRect>& screens);
   AppConfig& config() { return cfg_; }
   const AppConfig& config() const { return cfg_; }
   NullInjector* nullInjector() { return dynamic_cast<NullInjector*>(injector_.get()); }
+  NullClipboard* nullClipboard() { return dynamic_cast<NullClipboard*>(clipboard_.get()); }
 
   // Local input entry points (called by platform capture, and by tests/demo).
   // Coordinates are host-screen pixels (top-left origin, y down).
@@ -64,6 +70,12 @@ class Engine {
     TransitionKind kind = TransitionKind::None;
     int x = 0, y = 0;
   };
+  // Work items for the clipboard worker thread (see EngineClipboard.cpp).
+  struct ClipEvent {
+    enum Kind { Deliver, ClientLeave, Remote, ClientConnected, ClientGone } kind = Deliver;
+    std::string name;                               // client screen name (server role)
+    std::shared_ptr<std::vector<uint8_t>> blob;     // Remote: serialized content
+  };
 
   void acceptLoop();
   void reapFinishedClientThreads();
@@ -82,10 +94,23 @@ class Engine {
   void releaseAllLocked();
   std::pair<int, int> parkPointLocked() const;
 
+  // Clipboard sync (EngineClipboard.cpp).
+  void clipboardLoop();
+  void postClipEvent(ClipEvent ev);
+  void onClipboardChunk(const Frame& f, ClipAssembler& assembler, const std::string& origin);
+  bool sendClipboardBlob(const std::shared_ptr<TcpConnection>& conn, const std::vector<uint8_t>& blob);
+  size_t clipMaxBytes() const;
+
   AppConfig cfg_;
   std::unique_ptr<IScreenInfo> screen_;
   std::unique_ptr<IInputInjector> injector_;
   std::unique_ptr<IInputCapture> capture_;
+  std::unique_ptr<IClipboard> clipboard_;
+  std::thread clipThread_;
+  std::mutex clipMu_;
+  std::deque<ClipEvent> clipEvents_;
+  std::atomic<bool> clipRunning_{false};
+  uint32_t clipNextId_ = 0;  // clipboard worker thread only
 
   std::atomic<bool> running_{false};
   std::atomic<bool> captureOk_{false};

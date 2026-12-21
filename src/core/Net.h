@@ -31,6 +31,10 @@ class TcpConnection {
 
   // Non-blocking enqueue onto an internal writer thread (never blocks input hooks).
   bool sendFrame(MsgType type, const std::vector<uint8_t>& payload);
+  // Low-priority enqueue for bulk data (clipboard chunks): only written when no
+  // regular (input/heartbeat) frame is waiting, so big transfers never add input lag.
+  bool sendBulkFrame(MsgType type, const std::vector<uint8_t>& payload);
+  void clearBulk();  // drop not-yet-sent bulk frames (superseded transfer)
   // Best-effort enqueue Bye, wait briefly for flush, then close.
   void sendByeAndClose(const std::string& reason = "");
 
@@ -59,6 +63,8 @@ class TcpConnection {
   std::mutex sendMu_;
   std::condition_variable sendCv_;
   std::deque<OutItem> sendQueue_;
+  std::deque<OutItem> bulkQueue_;
+  size_t bulkBytes_ = 0;
   bool drainOnClose_ = false;
   bool sending_ = false;
   std::thread sendThread_;

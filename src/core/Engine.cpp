@@ -96,6 +96,18 @@ bool Engine::start() {
     netThread_ = std::thread(&Engine::connectLoop, this);
   }
   heartbeatThread_ = std::thread(&Engine::heartbeatLoop, this);
+  if (cfg_.clipboardSync) {
+    clipboard_ = createClipboard(cfg_.backend);
+    if (clipboard_) {
+      {
+        std::lock_guard<std::mutex> lk(clipMu_);
+        clipEvents_.clear();
+      }
+      clipRunning_.store(true, std::memory_order_release);
+      clipThread_ = std::thread(&Engine::clipboardLoop, this);
+      OSYN_LOGI("clipboard sync enabled (limit " + std::to_string(cfg_.clipboardMaxMB) + "MB)");
+    }
+  }
   return true;
 }
 
@@ -149,6 +161,8 @@ void Engine::stop() {
   if (acceptThread_.joinable()) acceptThread_.join();
   if (netThread_.joinable()) netThread_.join();
   if (heartbeatThread_.joinable()) heartbeatThread_.join();
+  clipRunning_.store(false, std::memory_order_release);
+  if (clipThread_.joinable()) clipThread_.join();
   {
     std::lock_guard<std::mutex> lk(threadsMu_);
     for (auto& w : clientWorkers_) {
@@ -199,6 +213,14 @@ std::pair<int, int> Engine::parkPointLocked() const {
 std::pair<int, int> Engine::parkPoint() const {
   std::lock_guard<std::mutex> lk(stateMu_);
   return parkPointLocked();
+}
+
+std::pair<int, int> Engine::localCursorTarget() const {
+  std::lock_guard<std::mutex> lk(stateMu_);
+  const ScreenRect* h = cfg_.hostScreen();
+  if (!h) return {0, 0};
+  if (!active_.empty()) return parkPointLocked();
+  return {virtualX_ - h->x, virtualY_ - h->y};
 }
 
 std::vector<ScreenRect> Engine::screensSnapshot() const {
@@ -268,6 +290,7 @@ void Engine::switchToClientLocked(const std::string& name, int vx, int vy, Trans
   int cx = std::min(std::max(vx - target->x, 0), std::max(0, target->w - 1));
   int cy = std::min(std::max(vy - target->y, 0), std::max(0, target->h - 1));
   sendTo(name, MsgType::Enter, payloadEnter(name, cx, cy));
+  postClipEvent(ClipEvent{ClipEvent::Deliver, name, nullptr});
   auto [px, py] = parkPointLocked();
   act = {wasHost ? TransitionKind::BeginRemote : TransitionKind::WarpPark, px, py};
   OSYN_LOGI("switch to " + name);
@@ -516,6 +539,7 @@ void Engine::clientRecvLoop(std::shared_ptr<TcpConnection> conn, std::shared_ptr
   uint8_t buf[4096];
   bool greeted = false;
   std::string remoteName;
+  ClipAssembler clipAsm;
   int64_t connectStartMs = nowMs();
 
   while (running_.load(std::memory_order_acquire) && conn->isOpen()) {
@@ -587,6 +611,7 @@ void Engine::clientRecvLoop(std::shared_ptr<TcpConnection> conn, std::shared_ptr
 
         conn->sendFrame(MsgType::Hello, payloadHello(0, hostName, hostW, hostH));
         greeted = true;
+        postClipEvent(ClipEvent{ClipEvent::ClientConnected, name, nullptr});
         OSYN_LOGI("client connected: " + name + " (" + std::to_string(w) + "x" + std::to_string(h) + ")");
         continue;
       }
@@ -594,6 +619,8 @@ void Engine::clientRecvLoop(std::shared_ptr<TcpConnection> conn, std::shared_ptr
         std::lock_guard<std::mutex> lk(clientsMu_);
         auto it = clients_.find(remoteName);
         if (it != clients_.end() && it->second.conn == conn) it->second.lastSeenMs = nowMs();
+      } else if (f.type == MsgType::Clipboard) {
+        onClipboardChunk(f, clipAsm, remoteName);
       } else if (f.type == MsgType::Bye) {
         conn->close();
         break;
@@ -618,6 +645,7 @@ void Engine::onClientDisconnected(const std::string& name, const std::shared_ptr
     }
   }
   if (!wasCurrent) return;
+  postClipEvent(ClipEvent{ClipEvent::ClientGone, name, nullptr});
 
   TransitionAction act;
   {
@@ -687,6 +715,7 @@ void Engine::serverRecvLoop(std::shared_ptr<TcpConnection> conn) {
   uint8_t buf[4096];
   bool serverGreeted = false;
   bool gotBye = false;
+  ClipAssembler clipAsm;
   while (running_.load(std::memory_order_acquire) && conn->isOpen()) {
     bool timedOut = false;
     int n = conn->recvSome(buf, sizeof(buf), timedOut, 250);
@@ -710,6 +739,10 @@ void Engine::serverRecvLoop(std::shared_ptr<TcpConnection> conn) {
       if (parser.bad()) { keepGoing = false; break; }
       if (f.type == MsgType::Hello) serverGreeted = true;
       if (f.type == MsgType::Bye) gotBye = true;
+      if (f.type == MsgType::Clipboard) {
+        onClipboardChunk(f, clipAsm, "");
+        continue;
+      }
       if (!dispatchClientFrame(f)) { keepGoing = false; break; }
     }
     if (!keepGoing || parser.bad()) break;
@@ -746,6 +779,8 @@ bool Engine::dispatchClientFrame(const Frame& f) {
     }
     case MsgType::Leave:
       injector_->releaseAll();
+      // Focus left this machine: share what was copied here with the server.
+      postClipEvent(ClipEvent{ClipEvent::ClientLeave, "", nullptr});
       break;
     case MsgType::MouseMove: {
       int32_t x = 0, y = 0;
@@ -776,6 +811,7 @@ bool Engine::dispatchClientFrame(const Frame& f) {
       injector_->releaseAll();
       break;
     case MsgType::Heartbeat:
+    case MsgType::Clipboard:
       break;
     case MsgType::Bye: {
       std::string reason;

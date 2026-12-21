@@ -50,6 +50,7 @@ void Writer::str(const std::string& s) {
 bool Reader::u8(uint8_t& v) { if (off + 1 > len) return false; v = p[off++]; return true; }
 bool Reader::u16(uint16_t& v) { if (off + 2 > len) return false; v = get16(p + off); off += 2; return true; }
 bool Reader::i32(int32_t& v) { if (off + 4 > len) return false; v = int32_t(get32(p + off)); off += 4; return true; }
+bool Reader::u32(uint32_t& v) { if (off + 4 > len) return false; v = get32(p + off); off += 4; return true; }
 bool Reader::str(std::string& s) { uint8_t n; if (!u8(n)) return false; if (off + n > len) return false; s.assign(reinterpret_cast<const char*>(p + off), n); off += n; return true; }
 
 std::vector<uint8_t> payloadHello(uint8_t role, const std::string& name, int w, int h) {
@@ -66,6 +67,14 @@ std::vector<uint8_t> payloadKey(uint16_t hid, uint16_t mods, bool down) { Writer
 std::vector<uint8_t> payloadBye(const std::string& reason) {
   if (reason.empty()) return {};
   Writer wr; wr.str(reason); return wr.b;
+}
+std::vector<uint8_t> payloadClipChunk(uint32_t transferId, uint32_t total, uint32_t offset,
+                                      const uint8_t* data, size_t n) {
+  Writer wr;
+  wr.b.reserve(12 + n);
+  wr.u32(transferId); wr.u32(total); wr.u32(offset);
+  if (n) wr.b.insert(wr.b.end(), data, data + n);
+  return wr.b;
 }
 
 }  // namespace osyn

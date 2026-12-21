@@ -18,4 +18,9 @@ std::unique_ptr<IInputCapture> createCapture(Backend backend, Engine& engine) {
   return createRealCapture(engine);
 }
 
+std::unique_ptr<IClipboard> createClipboard(Backend backend) {
+  if (backend == Backend::Null) return std::make_unique<NullClipboard>();
+  return createRealClipboard();
+}
+
 }  // namespace osyn

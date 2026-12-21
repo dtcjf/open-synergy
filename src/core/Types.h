@@ -24,6 +24,8 @@ struct AppConfig {
   std::string serverHost = "127.0.0.1";  // client role: address of the server (host machine)
   int serverPort = 24800;
   Backend backend = Backend::Real;
+  bool clipboardSync = true;   // share clipboard (text / images / files) between machines
+  int clipboardMaxMB = 100;    // per-transfer size limit
   std::vector<ScreenRect> screens;  // includes the host screen (isHost == true)
 
   const ScreenRect* hostScreen() const {

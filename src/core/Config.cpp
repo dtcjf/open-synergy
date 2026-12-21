@@ -66,6 +66,8 @@ bool loadConfig(const std::string& path, AppConfig& out, std::string& err) {
       else if (k == "serverHost") out.serverHost = v;
       else if (k == "serverPort") out.serverPort = std::atoi(v.c_str());
       else if (k == "backend") out.backend = (v == "null" ? Backend::Null : Backend::Real);
+      else if (k == "clipboard") out.clipboardSync = !(v == "0" || v == "false" || v == "off");
+      else if (k == "clipboardMaxMB") out.clipboardMaxMB = std::atoi(v.c_str());
     } else if (cur) {
       if (k == "x") cur->x = std::atoi(v.c_str());
       else if (k == "y") cur->y = std::atoi(v.c_str());
@@ -79,6 +81,8 @@ bool loadConfig(const std::string& path, AppConfig& out, std::string& err) {
   if (out.name.empty()) out.name = defaultConfig().name;
   if (out.port <= 0 || out.port > 65535) out.port = 24800;
   if (out.serverPort <= 0 || out.serverPort > 65535) out.serverPort = out.port;
+  if (out.clipboardMaxMB <= 0) out.clipboardMaxMB = 100;
+  if (out.clipboardMaxMB > 1024) out.clipboardMaxMB = 1024;
   if (out.screens.empty()) out.screens.push_back(ScreenRect{out.name, 0, 0, 1920, 1080, "", out.port, true});
   // Ensure exactly one named host screen exists and all screens have valid dimensions.
   bool hasHost = false;
@@ -107,6 +111,8 @@ bool saveConfig(const std::string& path, const AppConfig& cfg, std::string& err)
   o << "serverHost=" << cfg.serverHost << "\n";
   o << "serverPort=" << cfg.serverPort << "\n";
   o << "backend=" << backendToString(cfg.backend) << "\n";
+  o << "clipboard=" << (cfg.clipboardSync ? 1 : 0) << "\n";
+  o << "clipboardMaxMB=" << cfg.clipboardMaxMB << "\n";
   for (auto& s : cfg.screens) {
     o << "\n[screen \"" << s.name << "\"]\n";
     o << "x=" << s.x << "\ny=" << s.y << "\nw=" << s.w << "\nh=" << s.h << "\n";

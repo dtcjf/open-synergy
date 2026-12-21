@@ -16,6 +16,7 @@ enum class MsgType : uint8_t {
   ReleaseAll = 8,   // no payload
   Heartbeat = 9,    // no payload
   Bye = 10,         // no payload
+  Clipboard = 11,   // chunk: transferId u32, total u32, offset u32, bytes (serialized ClipboardContent)
 };
 
 struct Frame {
@@ -50,7 +51,9 @@ struct Writer {
 struct Reader {
   const uint8_t* p; size_t len; size_t off = 0;
   explicit Reader(const std::vector<uint8_t>& v) : p(v.data()), len(v.size()) {}
-  bool u8(uint8_t& v); bool u16(uint16_t& v); bool i32(int32_t& v); bool str(std::string& s);
+  bool u8(uint8_t& v); bool u16(uint16_t& v); bool i32(int32_t& v); bool u32(uint32_t& v); bool str(std::string& s);
+  size_t remaining() const { return off < len ? len - off : 0; }
+  const uint8_t* cur() const { return p + off; }
   bool ok() const { return off <= len; }
 };
 
@@ -62,5 +65,7 @@ std::vector<uint8_t> payloadButton(int button, bool down);
 std::vector<uint8_t> payloadWheel(int dx, int dy);
 std::vector<uint8_t> payloadKey(uint16_t hid, uint16_t mods, bool down);
 std::vector<uint8_t> payloadBye(const std::string& reason = "");
+std::vector<uint8_t> payloadClipChunk(uint32_t transferId, uint32_t total, uint32_t offset,
+                                      const uint8_t* data, size_t n);
 
 }  // namespace osyn

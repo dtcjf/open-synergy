@@ -18,16 +18,17 @@
 - 鼠标移动 / 点击 / 拖拽 / 滚轮、键盘全键（含修饰键组合）转发
 - 屏幕边缘自动切换（可视化布局编辑器拖拽屏幕框定相邻关系）
 - 手动 IP 添加被控机、断线自动重连、切换/断线时强制释放按键防卡键
+- 剪贴板同步：文字、图片（截图）、文件/文件夹（详见下文）
 - 配置文件双端通用（INI 式文本）
 
-非目标（预留扩展位，二期）：剪贴板同步、文件拖拽、TLS 加密与配对、自动发现、多显示器主机。
+非目标（预留扩展位，二期）：文件拖拽、TLS 加密与配对、自动发现、多显示器主机。
 **MVP 是局域网明文协议，只能在可信的家庭/办公内网使用。**
 
 ## 已知限制
 
 - 主机光标触到屏幕边缘像素即切换（操作系统把光标钳在边缘内，无法感知"再往外移"）
 - 非美式键盘布局、死键、IME 组合输入不支持（按键以 HID 用法码 + 扫描码传输）
-- Windows：UAC 安全桌面、更高完整性进程（UIPI）下注入被系统拒绝；Ctrl+Alt+Del 不可转发
+- Windows：普通前台模式下，UAC 安全桌面、锁屏/登录界面及更高完整性进程（UIPI）下注入被系统拒绝；**在 Windows 端点击「启用锁屏服务」（或运行 `open-synergy-cli.exe --install-service --config <conf>`）安装 `LocalSystem` 后台服务后，即可在锁屏、登录界面及 UAC 弹窗下正常控制**。Ctrl+Alt+Del 仍受 Windows 安全策略限制。
 - macOS：锁定屏幕 / 登录窗口下不可控
 
 ## 构建
@@ -92,6 +93,43 @@ macOS 权限：**无论是主机（Server）还是被控机（Client）**，首�
 
 Windows：防火墙放行 OpenSynergy（主机需放行入站 TCP 24800），被控机需能直连主机 IP。
 
+### 剪贴板同步
+
+两端都勾选「同步剪贴板（文字/图片/文件）」（默认开启，配置项 `clipboard=1`）后：
+
+- 光标从主机切入被控机时，主机剪贴板自动同步到该被控机；被控机获得焦点期间主机上新复制的内容也会即时推送。
+- 从被控机切回（或切到另一台被控机）时，在被控机上复制的内容同步到主机，并转发给当前受控的被控机。
+- 支持：纯文本（自动转换换行符）、图片（PNG 交换；Windows 侧写入 CF_DIB + PNG）、在访达/资源管理器中复制的文件与文件夹。
+  收到的文件先写入目标机系统临时目录下的 `OpenSynergy-Clipboard/`（只保留最近两次），再以文件形式放入剪贴板，直接「粘贴」即可。
+- 单次同步上限默认 100MB（`clipboardMaxMB`，最大 1024），超限内容不同步并在日志中提示。传输走低优先级分块，不影响键鼠延迟。
+- macOS 读取「桌面/文稿/下载」中的文件时系统可能弹出文件访问授权，请允许。
+
+### Windows 锁屏 / UAC 支持（后台服务）
+
+Windows 将锁屏、开机登录界面与 UAC 弹窗隔离在 `WinSta0\Winlogon` 安全桌面中，普通进程（即便是管理员）无法向其注入键鼠事件。
+要像 Synergy 一样在锁屏状态下继续控制 Windows：
+
+1. 在 Windows 端打开 OpenSynergy，配置好角色、名称、端口、主机 IP 并点击「保存配置」。
+2. 点击顶部「**启用锁屏服务**」（在 UAC 弹窗中点击「是」）。
+   - 安装的 Windows 服务名：`OpenSynergy`（`LocalSystem`、开机自启）。
+   - 服务运行在 Session 0，会自动将工作进程 `open-synergy-cli.exe --service-worker` 以 `SYSTEM` 身份启动到当前活跃交互会话（`WTSGetActiveConsoleSessionId`）。
+   - 输入注入与捕获钩子线程通过 `OpenInputDesktop` + `SetThreadDesktop` 自动跟随 `Default ↔ Winlogon` 桌面切换；剪贴板同步在锁屏桌面自动跳过以防泄露。
+   - 配置文件会复制到 `%ProgramData%\OpenSynergy\open-synergy.conf`（支持中文用户名及开机未登录状态），运行日志写入 `%ProgramData%\OpenSynergy\service.log`。
+3. 命令行同样支持（管理员权限）：
+   ```cmd
+   open-synergy-cli.exe --install-service --config C:\path\to\.open-synergy.conf
+   open-synergy-cli.exe --stop-service
+   open-synergy-cli.exe --start-service
+   open-synergy-cli.exe --uninstall-service
+   ```
+4. 卸载软件时会自动停止并移除该服务。
+
+### 光标说明
+
+控制被控机期间，主机光标被停泊在主屏中心并隐藏（macOS 使用 `SetsCursorInBackground` + `CGDisplayHideCursor` 隐藏光标、
+以每事件硬件增量 `kCGMouseEventDeltaX/Y` 精确转发位移，并在后台漂移超限时自动回中与剔除回中跳变；Windows 低级钩子吞掉移动并钉回中心，
+其他软件注入的鼠标移动同样会被拦截转发）。
+
 配置文件保存在 `~/.open-synergy.conf`，GUI 与 CLI 共用同一格式：
 
 ```ini
@@ -103,6 +141,8 @@ port=24800
 serverHost=192.168.1.20
 serverPort=24800
 backend=real
+clipboard=1
+clipboardMaxMB=100
 
 [screen "MyMac"]
 x=0
@@ -135,15 +175,15 @@ open-synergy-cli --backend null --role client --name ClientA \
   --server-host 127.0.0.1 --port 24931
 ```
 
-`--backend real`（默认）使用真实捕获/注入；`--help` 查看全部选项。
+`--backend real`（默认）使用真实捕获/注入；`--no-clipboard` 关闭剪贴板同步；`--help` 查看全部选项。
 
 ## 架构
 
 ```
-src/core/      协议编解码(12字节帧头) / TCP 网络 / 布局几何 / 配置 / 引擎 / HID 映射表
-src/platform/  平台抽象接口 IScreenInfo / IInputInjector / IInputCapture
-  macos/       CGEventTap + CGEvent 注入 + 权限检测
-  windows/     WH_KEYBOARD_LL/WH_MOUSE_LL + SendInput（仅 Win7 可用 API）
+src/core/      协议编解码(12字节帧头) / TCP 网络 / 布局几何 / 配置 / 引擎 / HID 映射表 / 剪贴板模型与同步
+src/platform/  平台抽象接口 IScreenInfo / IInputInjector / IInputCapture / IClipboard
+  macos/       CGEventTap + CGEvent 注入 + 权限检测 + NSPasteboard
+  windows/     WH_KEYBOARD_LL/WH_MOUSE_LL + SendInput + 剪贴板（仅 Win7 可用 API，GDI+ 动态加载）
 src/app/       CLI、macOS AppKit GUI、Windows Win32 GUI、Info.plist
 tests/         协议/布局/键码映射/配置单测 + 双引擎回环集成测试
 ```
@@ -162,4 +202,5 @@ ctest --test-dir build                          # 同样可用
 ```
 
 覆盖：帧编解码（含分片喂入/坏数据）、布局相邻与越界判定、双端 HID 映射、
-配置往返、server/client 双引擎回环（切换、按键转发、返回释放）。
+配置往返、server/client 双引擎回环（切换、按键转发、返回释放）、剪贴板序列化/分块重组/路径净化/
+文件落盘，以及双引擎剪贴板同步（切入下发、切回上传、不回环）。

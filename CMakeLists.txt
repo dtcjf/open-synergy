@@ -46,6 +46,8 @@ add_library(synergy_core STATIC
   src/core/KeyMap.cpp
   src/core/Net.cpp
   src/core/Engine.cpp
+  src/core/EngineClipboard.cpp
+  src/core/Clipboard.cpp
   src/core/NullPlatform.cpp
 )
 target_include_directories(synergy_core PUBLIC src/core src/platform)
@@ -62,6 +64,7 @@ if(APPLE)
   add_library(synergy_platform STATIC
     src/platform/macos/MacPlatform.mm
     src/platform/macos/MacKeyMap.mm
+    src/platform/macos/MacClipboard.mm
   )
   target_link_libraries(synergy_platform PUBLIC synergy_core
     "-framework Cocoa" "-framework ApplicationServices" "-framework CoreGraphics")
@@ -69,8 +72,10 @@ elseif(WIN32)
   add_library(synergy_platform STATIC
     src/platform/windows/WinPlatform.cpp
     src/platform/windows/WinKeyMap.cpp
+    src/platform/windows/WinClipboard.cpp
+    src/platform/windows/WinService.cpp
   )
-  target_link_libraries(synergy_platform PUBLIC synergy_core)
+  target_link_libraries(synergy_platform PUBLIC synergy_core user32 gdi32 shell32 ole32 advapi32)
 else()
   message(FATAL_ERROR "Only macOS (Apple Silicon) and Windows 7 x86 are supported targets")
 endif()

@@ -31,6 +31,7 @@ namespace osyn {
 namespace {
 
 constexpr size_t kMaxQueuedFrames = 1024;
+constexpr size_t kMaxBulkBytes = size_t(1100) * 1024 * 1024;
 
 #ifdef _WIN32
 SOCKET toNative(intptr_t s) { return static_cast<SOCKET>(s); }
@@ -432,6 +433,28 @@ bool TcpConnection::sendFrame(MsgType type, const std::vector<uint8_t>& payload)
   return true;
 }
 
+bool TcpConnection::sendBulkFrame(MsgType type, const std::vector<uint8_t>& payload) {
+  if (closed_.load(std::memory_order_acquire) || sock_ == -1) return false;
+  std::vector<uint8_t> buf;
+  buf.reserve(12 + payload.size());
+  encodeFrame(type, payload, buf);
+  {
+    std::lock_guard<std::mutex> lk(sendMu_);
+    if (closed_.load(std::memory_order_acquire) || drainOnClose_) return false;
+    if (bulkBytes_ + buf.size() > kMaxBulkBytes) return false;
+    bulkBytes_ += buf.size();
+    bulkQueue_.push_back(OutItem{type, std::move(buf)});
+  }
+  sendCv_.notify_one();
+  return true;
+}
+
+void TcpConnection::clearBulk() {
+  std::lock_guard<std::mutex> lk(sendMu_);
+  bulkQueue_.clear();
+  bulkBytes_ = 0;
+}
+
 bool TcpConnection::sendAllRaw(const uint8_t* data, size_t len) {
   size_t sent = 0;
   while (sent < len) {
@@ -464,15 +487,19 @@ void TcpConnection::sendLoop() {
     {
       std::unique_lock<std::mutex> lk(sendMu_);
       sendCv_.wait(lk, [&] {
-        return !sendQueue_.empty() || closed_.load(std::memory_order_acquire);
+        return !sendQueue_.empty() || !bulkQueue_.empty() || closed_.load(std::memory_order_acquire);
       });
-      if (sendQueue_.empty()) {
-        if (closed_.load(std::memory_order_acquire)) break;
-        continue;
+      bool closed = closed_.load(std::memory_order_acquire);
+      // After close only the regular queue is drained (Bye); bulk data is dropped.
+      if (closed && (!drainOnClose_ || sendQueue_.empty())) break;
+      if (!sendQueue_.empty()) {
+        item = std::move(sendQueue_.front());
+        sendQueue_.pop_front();
+      } else {
+        item = std::move(bulkQueue_.front());
+        bulkQueue_.pop_front();
+        bulkBytes_ -= std::min(bulkBytes_, item.bytes.size());
       }
-      if (closed_.load(std::memory_order_acquire) && !drainOnClose_) break;
-      item = std::move(sendQueue_.front());
-      sendQueue_.pop_front();
       sending_ = true;
     }
     bool ok = sendAllRaw(item.bytes.data(), item.bytes.size());

@@ -7,4 +7,5 @@ namespace osyn {
 std::unique_ptr<IScreenInfo> createRealScreenInfo();
 std::unique_ptr<IInputInjector> createRealInjector();
 std::unique_ptr<IInputCapture> createRealCapture(Engine& engine);
+std::unique_ptr<IClipboard> createRealClipboard();
 }  // namespace osyn

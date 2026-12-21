@@ -1,4 +1,5 @@
 #include "Config.h"
+#include "Clipboard.h"
 #include "Engine.h"
 #include "KeyMap.h"
 #include "Layout.h"
@@ -9,6 +10,8 @@
 #include <atomic>
 #include <chrono>
 #include <cstdio>
+#include <filesystem>
+#include <fstream>
 #include <thread>
 
 static int g_failures = 0;
@@ -131,6 +134,7 @@ void testKeyMap() {
 void testConfig() {
   osyn::AppConfig cfg;
   cfg.role = osyn::Role::Client; cfg.name = "TestPC"; cfg.serverHost = "192.168.1.5"; cfg.serverPort = 24900;
+  cfg.clipboardSync = false; cfg.clipboardMaxMB = 42;
   cfg.screens = {{"TestPC", 0, 0, 1366, 768, "", 24800, true},
                  {"Mac", 1366, 0, 1920, 1080, "192.168.1.9", 24800, false}};
   const char* path = "test-config-roundtrip.conf";
@@ -140,6 +144,7 @@ void testConfig() {
   CHECK(osyn::loadConfig(path, loaded, err), "load config");
   CHECK(loaded.role == osyn::Role::Client && loaded.name == "TestPC" && loaded.serverHost == "192.168.1.5" && loaded.serverPort == 24900, "config app fields roundtrip");
   CHECK(loaded.screens.size() == 2 && loaded.screens[1].name == "Mac" && loaded.screens[1].x == 1366 && loaded.screens[1].ip == "192.168.1.9", "config screens roundtrip");
+  CHECK(!loaded.clipboardSync && loaded.clipboardMaxMB == 42, "config clipboard fields roundtrip");
   std::remove(path);
 }
 
@@ -261,6 +266,142 @@ void testConnectCancelSpeed() {
   CHECK(c == nullptr && elapsed < 500, "cancelled connectTo aborts immediately");
 }
 
+void testClipboardCore() {
+  osyn::ClipboardContent c;
+  c.text = "hello\nworld \xE4\xBD\xA0\xE5\xA5\xBD";
+  c.image = {0x89, 'P', 'N', 'G', 1, 2, 3, 4, 5};
+  c.files.push_back({"dir", true, {}});
+  c.files.push_back({"dir/a.txt", false, {'a', 'b', 'c'}});
+  auto blob = osyn::serializeClipboard(c);
+  osyn::ClipboardContent d;
+  CHECK(osyn::deserializeClipboard(blob, d), "clipboard blob deserializes");
+  CHECK(d.text == c.text && d.image == c.image && d.files.size() == 2 && d.files[0].isDir &&
+            d.files[1].relPath == "dir/a.txt" && d.files[1].data.size() == 3,
+        "clipboard text/image/files roundtrip");
+  std::vector<uint8_t> truncated(blob.begin(), blob.end() - 2);
+  CHECK(!osyn::deserializeClipboard(truncated, d), "truncated clipboard blob rejected");
+
+  CHECK(osyn::normalizeNewlinesLF("a\r\nb\rc\n") == "a\nb\nc\n", "newline normalize to LF");
+  CHECK(osyn::toCRLF("a\nb\r\n") == "a\r\nb\r\n", "newline convert to CRLF");
+
+  CHECK(osyn::sanitizeClipRelPath("../etc/passwd").empty(), "sanitize rejects ..");
+  CHECK(osyn::sanitizeClipRelPath("/abs/x.txt") == "abs/x.txt", "sanitize strips absolute root");
+  CHECK(osyn::sanitizeClipRelPath("C:\\x\\y?.txt") == "C_/x/y_.txt", "sanitize drive + illegal chars");
+  CHECK(osyn::sanitizeClipRelPath("dir/CON.txt") == "dir/_CON.txt", "sanitize reserved Windows name");
+
+  // Chunk reassembly (multi-chunk, size limit, superseded transfer).
+  std::vector<uint8_t> big(osyn::kClipChunkBytes * 2 + 123);
+  for (size_t i = 0; i < big.size(); ++i) big[i] = uint8_t(i * 7);
+  osyn::ClipAssembler as;
+  std::vector<uint8_t> out;
+  std::string err;
+  bool done = false;
+  for (size_t off = 0; off < big.size(); off += osyn::kClipChunkBytes) {
+    size_t n = std::min(osyn::kClipChunkBytes, big.size() - off);
+    done = as.feed(osyn::payloadClipChunk(7, uint32_t(big.size()), uint32_t(off), big.data() + off, n),
+                   1 << 20, out, err);
+  }
+  CHECK(done && out == big, "multi-chunk clipboard reassembled");
+  out.clear();
+  CHECK(!as.feed(osyn::payloadClipChunk(8, 5000, 0, big.data(), 100), 1000, out, err) && !err.empty(),
+        "oversized incoming clipboard rejected");
+  as.feed(osyn::payloadClipChunk(9, 200, 0, big.data(), 100), 1000, out, err);
+  CHECK(as.feed(osyn::payloadClipChunk(10, 3, 0, big.data(), 3), 1000, out, err) && out.size() == 3,
+        "new transfer supersedes a partial one");
+}
+
+void testClipboardFiles() {
+  namespace fs = std::filesystem;
+  fs::path base = fs::temp_directory_path() / "osyn-clip-test";
+  fs::remove_all(base);
+  fs::create_directories(base / "src" / "folder" / "sub");
+  { std::ofstream(base / "src" / "single.txt", std::ios::binary) << "one"; }
+  { std::ofstream(base / "src" / "folder" / "sub" / "deep.bin", std::ios::binary) << "deep-data"; }
+  std::vector<osyn::ClipFileEntry> entries;
+  std::string err;
+  CHECK(osyn::collectClipboardFiles({(base / "src" / "single.txt").u8string(), (base / "src" / "folder").u8string()},
+                                    1 << 20, entries, err),
+        "collect files + folder");
+  bool hasDeep = false;
+  for (auto& e : entries) if (e.relPath == "folder/sub/deep.bin" && e.data.size() == 9) hasDeep = true;
+  CHECK(hasDeep, "nested file collected with relative path");
+  std::vector<osyn::ClipFileEntry> tooBig;
+  CHECK(!osyn::collectClipboardFiles({(base / "src").u8string()}, 4, tooBig, err) && !err.empty(),
+        "collect enforces size limit");
+
+  entries.push_back({"../escape.txt", false, {'x'}});
+  std::vector<std::string> top;
+  err.clear();
+  CHECK(osyn::materializeClipboardFiles(entries, (base / "recv").u8string(), top, err), "materialize files");
+  CHECK(top.size() == 2, "two top-level items materialized");
+  bool deepOk = false;
+  for (auto& t : top) {
+    fs::path p = fs::u8path(t) / "sub" / "deep.bin";
+    if (fs::exists(p) && fs::file_size(p) == 9) deepOk = true;
+  }
+  CHECK(deepOk, "nested file written to receive folder");
+  CHECK(!fs::exists(base / "recv" / "escape.txt") && !fs::exists(base / "escape.txt"), "path traversal blocked");
+  fs::remove_all(base);
+}
+
+void testClipboardSync() {
+  osyn::AppConfig serverCfg;
+  serverCfg.role = osyn::Role::Server;
+  serverCfg.name = "HostPC";
+  serverCfg.port = 0;
+  serverCfg.backend = osyn::Backend::Null;
+  serverCfg.screens = {
+    {"HostPC", 0, 0, 1000, 800, "", 24800, true},
+    {"ClientA", 1000, 0, 1000, 800, "127.0.0.1", 24800, false},
+  };
+  osyn::Engine server(serverCfg);
+  CHECK(server.start(), "clipboard: server starts");
+  osyn::AppConfig clientCfg;
+  clientCfg.role = osyn::Role::Client;
+  clientCfg.name = "ClientA";
+  clientCfg.serverHost = "127.0.0.1";
+  clientCfg.serverPort = server.boundPort();
+  clientCfg.backend = osyn::Backend::Null;
+  osyn::Engine client(clientCfg);
+  CHECK(client.start(), "clipboard: client starts");
+  CHECK(waitFor([&] { return server.connected() && client.connected(); }), "clipboard: connected");
+  osyn::NullClipboard* hostClip = server.nullClipboard();
+  osyn::NullClipboard* cliClip = client.nullClipboard();
+  CHECK(hostClip && cliClip, "clipboard: null clipboards present");
+  if (!hostClip || !cliClip) return;
+
+  // Host copy is delivered when focus enters the client (multi-chunk image).
+  osyn::ClipboardContent hc;
+  hc.text = "copied on host";
+  hostClip->setLocal(hc);
+  std::this_thread::sleep_for(std::chrono::milliseconds(250));
+  CHECK(server.localMouseMove(999, 400), "clipboard: switch to client");
+  CHECK(waitFor([&] { return cliClip->content().text == "copied on host"; }), "host clipboard delivered on enter");
+
+  // Copy while the client is focused, then return: client clipboard goes to host.
+  osyn::ClipboardContent cc;
+  cc.files.push_back({"report.bin", false, std::vector<uint8_t>(200 * 1024, 0x5A)});
+  cliClip->setLocal(cc);
+  std::this_thread::sleep_for(std::chrono::milliseconds(250));
+  CHECK(server.localMouseDelta(-40, 0), "clipboard: switch back to host");
+  CHECK(waitFor([&] { return server.activeScreen().empty(); }), "clipboard: on host");
+  CHECK(waitFor([&] {
+          auto c = hostClip->content();
+          return c.files.size() == 1 && c.files[0].relPath == "report.bin" && c.files[0].data.size() == 200 * 1024;
+        }),
+        "client clipboard (200KB file) delivered to host on leave");
+
+  // No echo: re-entering the client must not resend what it already has.
+  int writesBefore = cliClip->remoteWrites();
+  std::this_thread::sleep_for(std::chrono::milliseconds(250));
+  CHECK(server.localMouseMove(999, 400), "clipboard: re-enter client");
+  std::this_thread::sleep_for(std::chrono::milliseconds(400));
+  CHECK(cliClip->remoteWrites() == writesBefore, "no clipboard echo back to origin");
+
+  client.stop();
+  server.stop();
+}
+
 int main() {
   osyn::Logger::instance().setSink([](const std::string& line) { std::printf("  [%s]\n", line.c_str()); });
   testProtocol();
@@ -269,6 +410,9 @@ int main() {
   testConfig();
   testEngineIntegration();
   testConnectCancelSpeed();
+  testClipboardCore();
+  testClipboardFiles();
+  testClipboardSync();
   if (g_failures == 0) { std::printf("\nALL TESTS PASSED\n"); return 0; }
   std::printf("\n%d FAILURES\n", g_failures);
   return 1;

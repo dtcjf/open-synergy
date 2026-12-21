@@ -12,10 +12,105 @@
 #include <future>
 #include <mutex>
 #include <set>
+#include <string>
 #include <thread>
 
 namespace osyn {
 namespace {
+
+// Tag stored in dwExtraInfo of every event OpenSynergy injects, so the server
+// hook can tell its own synthetic input apart from input injected by other
+// software (vendor mouse utilities, touchpad drivers, remote tools).
+constexpr ULONG_PTR kOsynInjectedTag = 0x4F53594E;  // 'OSYN'
+
+std::wstring desktopName(HDESK h) {
+  if (!h) return L"";
+  wchar_t buf[128] = {};
+  DWORD needed = 0;
+  if (!GetUserObjectInformationW(h, UOI_NAME, buf, sizeof(buf), &needed)) return L"";
+  return std::wstring(buf);
+}
+
+std::string narrowAscii(const std::wstring& w) {
+  std::string s;
+  s.reserve(w.size());
+  for (wchar_t c : w) s.push_back((c >= 32 && c < 127) ? char(c) : '?');
+  return s;
+}
+
+// Keep the calling thread attached to the currently active input desktop
+// (Default, Winlogon lock/UAC screen, Screen-saver). Attaching to Winlogon
+// requires running as LocalSystem (via the OpenSynergy Windows service).
+// Returns true if the thread actually switched to a different desktop.
+struct ThreadDeskState {
+  HDESK desk = nullptr;
+  std::wstring name;
+  std::wstring lastDenied;
+  int64_t lastCheckMs = 0;
+  ~ThreadDeskState() {
+    if (desk) CloseDesktop(desk);
+  }
+};
+
+// Low-level helper for threads without hooks/windows (e.g. WinInjector).
+bool syncThreadToInputDesktop(bool force) {
+  thread_local ThreadDeskState st;
+  int64_t now = nowMs();
+  if (!force && now - st.lastCheckMs < 150) return false;
+  st.lastCheckMs = now;
+
+  HDESK input = OpenInputDesktop(0, FALSE,
+                                 DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS |
+                                     DESKTOP_CREATEMENU | DESKTOP_CREATEWINDOW |
+                                     DESKTOP_ENUMERATE | DESKTOP_HOOKCONTROL |
+                                     DESKTOP_SWITCHDESKTOP);
+  if (!input) {
+    input = OpenInputDesktop(0, FALSE, MAXIMUM_ALLOWED);
+  }
+  if (!input) {
+    DWORD err = GetLastError();
+    if (err == ERROR_ACCESS_DENIED && st.lastDenied != L"<OpenInputDesktop>") {
+      st.lastDenied = L"<OpenInputDesktop>";
+      OSYN_LOGW("cannot open active desktop (lock screen/UAC requires the OpenSynergy background service)");
+    }
+    return false;
+  }
+
+  std::wstring target = desktopName(input);
+  HDESK cur = GetThreadDesktop(GetCurrentThreadId());
+  std::wstring current = desktopName(cur);
+  if (!target.empty() && _wcsicmp(target.c_str(), current.c_str()) == 0) {
+    CloseDesktop(input);
+    st.name = target;
+    st.lastDenied.clear();
+    return false;
+  }
+
+  if (!SetThreadDesktop(input)) {
+    DWORD err = GetLastError();
+    CloseDesktop(input);
+    if (err == ERROR_ACCESS_DENIED && st.lastDenied != target) {
+      st.lastDenied = target;
+      OSYN_LOGW("cannot attach to desktop '" + narrowAscii(target) +
+                "' (enable the OpenSynergy lock-screen service to control lock screen/UAC)");
+    }
+    return false;
+  }
+  if (st.desk) CloseDesktop(st.desk);
+  st.desk = input;
+  st.name = target;
+  st.lastDenied.clear();
+  OSYN_LOGI("attached input thread to desktop: " + narrowAscii(target));
+  return true;
+}
+
+std::wstring queryActiveInputDesktopName() {
+  HDESK input = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+  if (!input) return L"";
+  std::wstring name = desktopName(input);
+  CloseDesktop(input);
+  return name;
+}
 
 struct WinScreenInfo : IScreenInfo {
   WinScreenInfo() {
@@ -40,10 +135,20 @@ struct WinInjector : IInputInjector {
   std::set<int> pressedButtons;
 
   static void send(const INPUT& in) {
-    SendInput(1, const_cast<INPUT*>(&in), sizeof(INPUT));
+    syncThreadToInputDesktop(false);
+    INPUT tagged = in;
+    if (tagged.type == INPUT_MOUSE) tagged.mi.dwExtraInfo = kOsynInjectedTag;
+    else if (tagged.type == INPUT_KEYBOARD) tagged.ki.dwExtraInfo = kOsynInjectedTag;
+    if (SendInput(1, &tagged, sizeof(INPUT)) == 0) {
+      // Desktop may have just transitioned (e.g. Win+L lock screen or UAC).
+      if (syncThreadToInputDesktop(true)) {
+        SendInput(1, &tagged, sizeof(INPUT));
+      }
+    }
   }
 
   void moveTo(int x, int y) override {
+    syncThreadToInputDesktop(false);
     int sw = GetSystemMetrics(SM_CXSCREEN);
     int sh = GetSystemMetrics(SM_CYSCREEN);
     INPUT in{};
@@ -60,9 +165,18 @@ struct WinInjector : IInputInjector {
     send(in);
   }
 
-  void beginRemoteCapture(int parkX, int parkY) override { SetCursorPos(parkX, parkY); }
-  void endRemoteCapture(int returnX, int returnY) override { SetCursorPos(returnX, returnY); }
-  void warpLocal(int x, int y) override { SetCursorPos(x, y); }
+  void beginRemoteCapture(int parkX, int parkY) override {
+    syncThreadToInputDesktop(false);
+    SetCursorPos(parkX, parkY);
+  }
+  void endRemoteCapture(int returnX, int returnY) override {
+    syncThreadToInputDesktop(false);
+    SetCursorPos(returnX, returnY);
+  }
+  void warpLocal(int x, int y) override {
+    syncThreadToInputDesktop(false);
+    SetCursorPos(x, y);
+  }
 
   void buttonLocked(int which, bool down) {
     if (down) pressedButtons.insert(which);
@@ -169,8 +283,15 @@ struct WinCapture : IInputCapture {
       return CallNextHookEx(nullptr, code, wParam, lParam);
     }
     MSLLHOOKSTRUCT* m = reinterpret_cast<MSLLHOOKSTRUCT*>(lParam);
-    if (m->flags & LLMHF_INJECTED) return CallNextHookEx(nullptr, code, wParam, lParam);
     Engine* engine = cap->enginePtr;
+    // Skip our own synthetic events. Input injected by OTHER software (many
+    // mouse utilities / touchpad drivers re-inject the physical motion) must
+    // still be captured while a client is controlled, otherwise it leaks
+    // through and moves the host cursor.
+    if ((m->flags & LLMHF_INJECTED) &&
+        (m->dwExtraInfo == kOsynInjectedTag || !engine->isRemoteActive())) {
+      return CallNextHookEx(nullptr, code, wParam, lParam);
+    }
     bool consumed = false;
     switch (wParam) {
       case WM_MOUSEMOVE: {
@@ -190,10 +311,10 @@ struct WinCapture : IInputCapture {
             }
             consumed = (dx == 0 && dy == 0) ? true : engine->localMouseDelta(dx, dy);
             if (consumed && engine->isRemoteActive()) {
+              // Keep the host cursor pinned at the park point (re-centre if
+              // anything else nudged it, e.g. SetCursorPos from another app).
               auto [px, py] = engine->parkPoint();
-              if (std::abs(int(cur.x) - px) > 100 || std::abs(int(cur.y) - py) > 100) {
-                SetCursorPos(px, py);
-              }
+              if (int(cur.x) != px || int(cur.y) != py) SetCursorPos(px, py);
             }
           } else {
             consumed = engine->localMouseMove(int(m->pt.x), int(m->pt.y));
@@ -255,13 +376,61 @@ struct WinCapture : IInputCapture {
         startedPromise->set_value(false);
         return;
       }
+      HDESK ownedDesk = nullptr;
+      std::wstring currentDesk = desktopName(GetThreadDesktop(GetCurrentThreadId()));
+      std::wstring deniedDesk;
+      int64_t lastDeskCheck = nowMs();
       startedPromise->set_value(true);
-      while (GetMessageA(&msg, nullptr, 0, 0) > 0) {
-        TranslateMessage(&msg);
-        DispatchMessageA(&msg);
+
+      bool quit = false;
+      while (!quit) {
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, 150, QS_ALLINPUT);
+        while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) {
+          if (msg.message == WM_QUIT) { quit = true; break; }
+          TranslateMessage(&msg);
+          DispatchMessageA(&msg);
+        }
+        if (quit) break;
+
+        // Follow active desktop changes (Default <-> Winlogon lock/UAC) so a
+        // Windows Server running via the SYSTEM service keeps capturing input.
+        int64_t now = nowMs();
+        if (now - lastDeskCheck >= 150) {
+          lastDeskCheck = now;
+          std::wstring activeDesk = queryActiveInputDesktopName();
+          if (!activeDesk.empty() && _wcsicmp(activeDesk.c_str(), currentDesk.c_str()) != 0 &&
+              activeDesk != deniedDesk) {
+            HDESK nextDesk = OpenInputDesktop(0, FALSE,
+                                              DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS |
+                                                  DESKTOP_CREATEMENU | DESKTOP_CREATEWINDOW |
+                                                  DESKTOP_ENUMERATE | DESKTOP_HOOKCONTROL |
+                                                  DESKTOP_SWITCHDESKTOP);
+            if (!nextDesk) nextDesk = OpenInputDesktop(0, FALSE, MAXIMUM_ALLOWED);
+            if (nextDesk) {
+              // Must unhook before SetThreadDesktop (otherwise ERROR_BUSY).
+              if (hKeyboard) { UnhookWindowsHookEx(hKeyboard); hKeyboard = nullptr; }
+              if (hMouse) { UnhookWindowsHookEx(hMouse); hMouse = nullptr; }
+              if (SetThreadDesktop(nextDesk)) {
+                if (ownedDesk) CloseDesktop(ownedDesk);
+                ownedDesk = nextDesk;
+                currentDesk = activeDesk;
+                deniedDesk.clear();
+                OSYN_LOGI("capture hook attached to desktop: " + narrowAscii(activeDesk));
+              } else {
+                deniedDesk = activeDesk;
+                CloseDesktop(nextDesk);
+              }
+              hKeyboard = SetWindowsHookExA(WH_KEYBOARD_LL, keyboardHook, GetModuleHandleA(nullptr), 0);
+              hMouse = SetWindowsHookExA(WH_MOUSE_LL, mouseHook, GetModuleHandleA(nullptr), 0);
+            } else {
+              deniedDesk = activeDesk;
+            }
+          }
+        }
       }
       if (hKeyboard) { UnhookWindowsHookEx(hKeyboard); hKeyboard = nullptr; }
       if (hMouse) { UnhookWindowsHookEx(hMouse); hMouse = nullptr; }
+      if (ownedDesk) CloseDesktop(ownedDesk);
       threadId.store(0, std::memory_order_release);
     });
 

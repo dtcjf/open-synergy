@@ -1,9 +1,14 @@
 #pragma once
+#include "Clipboard.h"
 #include "Types.h"
+#include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <set>
 #include <string>
+#include <thread>
 #include <utility>
 #include <vector>
 
@@ -39,10 +44,57 @@ struct IInputCapture {
   virtual void stop() = 0;
 };
 
+// System clipboard access. All calls are made from the engine's single
+// clipboard worker thread (Windows needs a thread-affine owner window).
+struct IClipboard {
+  virtual ~IClipboard() = default;
+  // Cheap counter that changes whenever the clipboard content changes.
+  virtual uint64_t changeCount() = 0;
+  // Snapshot supported content (text / image / files). `note` receives a
+  // human-readable reason when something was skipped (e.g. over maxBytes).
+  virtual bool read(ClipboardContent& out, size_t maxBytes, std::string& note) = 0;
+  // Replace the clipboard with `in` (files are written to a local folder first).
+  virtual bool write(const ClipboardContent& in, std::string& note) = 0;
+  // Wait up to timeoutMs, servicing platform messages (Windows clipboard owner).
+  virtual void pump(int timeoutMs) { std::this_thread::sleep_for(std::chrono::milliseconds(timeoutMs)); }
+  // Release thread-affine resources; called on the worker thread before it exits.
+  virtual void threadShutdown() {}
+};
+
 // Factories implemented per platform (macOS / Windows) plus the null backend.
 std::unique_ptr<IScreenInfo> createScreenInfo(Backend backend, int fallbackW, int fallbackH);
 std::unique_ptr<IInputInjector> createInjector(Backend backend);
 std::unique_ptr<IInputCapture> createCapture(Backend backend, Engine& engine);
+std::unique_ptr<IClipboard> createClipboard(Backend backend);
+
+// In-memory clipboard used by the null backend and tests.
+class NullClipboard : public IClipboard {
+ public:
+  uint64_t changeCount() override { std::lock_guard<std::mutex> lk(mu_); return seq_; }
+  bool read(ClipboardContent& out, size_t maxBytes, std::string& note) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (content_.byteSize() > maxBytes) { note = "clipboard exceeds size limit"; return false; }
+    out = content_;
+    return !out.empty();
+  }
+  bool write(const ClipboardContent& in, std::string&) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    content_ = in;
+    ++seq_;
+    ++remoteWrites_;
+    return true;
+  }
+  void pump(int timeoutMs) override { std::this_thread::sleep_for(std::chrono::milliseconds(std::min(timeoutMs, 10))); }
+  // Simulate the user copying something on this machine.
+  void setLocal(const ClipboardContent& c) { std::lock_guard<std::mutex> lk(mu_); content_ = c; ++seq_; }
+  ClipboardContent content() const { std::lock_guard<std::mutex> lk(mu_); return content_; }
+  int remoteWrites() const { std::lock_guard<std::mutex> lk(mu_); return remoteWrites_; }
+ private:
+  mutable std::mutex mu_;
+  ClipboardContent content_;
+  uint64_t seq_ = 0;
+  int remoteWrites_ = 0;
+};
 
 // Recording injector used by the null backend and tests.
 class NullInjector : public IInputInjector {

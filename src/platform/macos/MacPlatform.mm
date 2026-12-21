@@ -7,6 +7,7 @@
 #include "KeyMap.h"
 #include "Logger.h"
 #include "PlatformReal.h"
+#include <dlfcn.h>
 #include <algorithm>
 #include <atomic>
 #include <cmath>
@@ -29,11 +30,33 @@ constexpr uint64_t kDevRAlt   = 0x00000040ULL;
 constexpr uint64_t kDevRCtl   = 0x00002000ULL;
 
 // Right after entering remote mode, the cursor warp from the host edge to the
-// park point contaminates the next event's kCGMouseEventDeltaX/Y with a huge
+// park point can contaminate the next event's kCGMouseEventDeltaX/Y with a huge
 // jump (e.g. -959 px). Drop/limit such deltas so they cannot trigger an
 // immediate switch back to the host.
 constexpr int64_t kRemoteEnterGuardMs = 100;
 constexpr double kMaxRemoteDeltaPx = 256.0;
+constexpr double kRecenterMinDriftPx = 100.0;
+
+// Allow a background app to hide the cursor (private but long-standing
+// WindowServer connection property, resolved dynamically so a missing symbol
+// only disables hiding). Also drop the legacy warp suppression interval.
+void enableBackgroundCursorControl() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    using ConnFn = int (*)(void);
+    using SetPropFn = int (*)(int, int, CFStringRef, CFTypeRef);
+    using SuppressFn = CGError (*)(CFTimeInterval);
+    auto conn = reinterpret_cast<ConnFn>(dlsym(RTLD_DEFAULT, "_CGSDefaultConnection"));
+    if (!conn) conn = reinterpret_cast<ConnFn>(dlsym(RTLD_DEFAULT, "CGSMainConnectionID"));
+    auto setProp = reinterpret_cast<SetPropFn>(dlsym(RTLD_DEFAULT, "CGSSetConnectionProperty"));
+    if (conn && setProp) {
+      int cid = conn();
+      setProp(cid, cid, CFSTR("SetsCursorInBackground"), kCFBooleanTrue);
+    }
+    auto suppress = reinterpret_cast<SuppressFn>(dlsym(RTLD_DEFAULT, "CGSetLocalEventsSuppressionInterval"));
+    if (suppress) suppress(0.0);
+  });
+}
 
 struct MacScreenInfo : IScreenInfo {
   int width() const override {
@@ -80,6 +103,7 @@ struct MacInjector : IInputInjector {
   std::set<int> pressedButtons;
   int curX = 0, curY = 0;
   bool hasPos = false;
+  bool cursorHidden = false;
   bool remoteDisassociated = false;
 
   // Double/triple click tracking (macOS requires explicit kCGMouseEventClickState).
@@ -99,10 +123,8 @@ struct MacInjector : IInputInjector {
   }
   ~MacInjector() {
     std::lock_guard<std::mutex> lk(mu);
-    if (remoteDisassociated) {
-      CGAssociateMouseAndMouseCursorPosition(true);
-      remoteDisassociated = false;
-    }
+    showCursorLocked();
+    CGAssociateMouseAndMouseCursorPosition(true);
     if (source) {
       CFRelease(source);
       source = nullptr;
@@ -174,13 +196,26 @@ struct MacInjector : IInputInjector {
     }
   }
 
+  void hideCursorLocked() {
+    if (cursorHidden) return;
+    enableBackgroundCursorControl();
+    if (CGDisplayHideCursor(kCGDirectMainDisplay) == kCGErrorSuccess) cursorHidden = true;
+  }
+
+  void showCursorLocked() {
+    if (!cursorHidden) return;
+    CGDisplayShowCursor(kCGDirectMainDisplay);
+    cursorHidden = false;
+  }
+
   void beginRemoteCapture(int parkX, int parkY) override {
     std::lock_guard<std::mutex> lk(mu);
-    // Disassociate physical mouse from local cursor BEFORE warping so macOS
-    // does NOT trigger the 250ms local-events suppression stall, and the local
-    // cursor stays parked without per-move warps.
+    enableBackgroundCursorControl();
+    // Disassociate before warping to avoid the 250 ms local-event suppression
+    // stall (and natively freeze the cursor whenever OpenSynergy is frontmost).
     CGAssociateMouseAndMouseCursorPosition(false);
     CGWarpMouseCursorPosition(CGPointMake(parkX, parkY));
+    hideCursorLocked();
     remoteDisassociated = true;
     curX = parkX;
     curY = parkY;
@@ -189,9 +224,10 @@ struct MacInjector : IInputInjector {
 
   void endRemoteCapture(int returnX, int returnY) override {
     std::lock_guard<std::mutex> lk(mu);
-    // Warp BEFORE re-associating to avoid the 250ms suppression stall.
+    // Warp BEFORE re-associating to avoid the 250 ms suppression stall.
     CGWarpMouseCursorPosition(CGPointMake(returnX, returnY));
     CGAssociateMouseAndMouseCursorPosition(true);
+    showCursorLocked();
     remoteDisassociated = false;
     curX = returnX;
     curY = returnY;
@@ -307,12 +343,18 @@ struct MacCapture : IInputCapture {
   double fracX = 0.0, fracY = 0.0;
   double scrollAccumX = 0.0, scrollAccumY = 0.0;
   int64_t enterRemoteMs = 0;
+  // Tracks an in-flight re-center warp when macOS ignores disassociation in
+  // background, so any warp vector folded into kCGMouseEventDeltaX/Y is stripped.
+  bool pendingWarp = false;
+  double warpDx = 0.0, warpDy = 0.0;
+  int64_t warpMs = 0;
 
   bool start() override {
     if (!AXIsProcessTrusted()) {
       OSYN_LOGE("macOS Accessibility permission not granted. Open System Settings > Privacy & Security > Accessibility and enable OpenSynergy, then restart it.");
       return false;
     }
+    enableBackgroundCursorControl();
     {
       std::lock_guard<std::mutex> lk(rlMu);
       stopping = false;
@@ -442,16 +484,46 @@ struct MacCapture : IInputCapture {
       case kCGEventRightMouseDragged:
       case kCGEventOtherMouseDragged: {
         if (engine->isRemoteActive()) {
-          // Cursor is disassociated and parked; forward exact hardware relative deltas.
+          // Use per-event hardware deltas (kCGMouseEventDeltaX/Y) rather than
+          // (p - parkPoint): CGWarpMouseCursorPosition is asynchronous, so
+          // subtracting parkPoint across queued events double-counts motion
+          // and causes runaway speed and reversed micro-adjustments.
+          auto [px, py] = engine->parkPoint();
+          CGPoint p = CGEventGetLocation(event);
           double rawDx = CGEventGetDoubleValueField(event, kCGMouseEventDeltaX);
           double rawDy = CGEventGetDoubleValueField(event, kCGMouseEventDeltaY);
+
           // Discard warp-polluted jump right after entering remote mode.
           if (nowMs() - cap->enterRemoteMs < kRemoteEnterGuardMs &&
               (std::abs(rawDx) > kMaxRemoteDeltaPx || std::abs(rawDy) > kMaxRemoteDeltaPx)) {
             cap->fracX = 0.0;
             cap->fracY = 0.0;
+            cap->pendingWarp = false;
             return nullptr;
           }
+
+          // If a background re-center warp is in flight, strip its jump if
+          // macOS folded the warp displacement into this event's delta.
+          if (cap->pendingWarp) {
+            double remX = rawDx - cap->warpDx;
+            double remY = rawDy - cap->warpDy;
+            double rawMag = std::hypot(rawDx, rawDy);
+            double remMag = std::hypot(remX, remY);
+            if (rawMag >= 40.0 && remMag < rawMag * 0.5) {
+              rawDx = remX;
+              rawDy = remY;
+              cap->pendingWarp = false;
+            } else if (std::abs(p.x - double(px)) < 40.0 && std::abs(p.y - double(py)) < 40.0) {
+              // Warp landed cleanly without contaminating kCGMouseEventDeltaX/Y.
+              cap->pendingWarp = false;
+            } else {
+              // Still processing pre-warp queued events; keep expected warp
+              // vector aligned with the latest cursor position.
+              cap->warpDx = double(px) - p.x;
+              cap->warpDy = double(py) - p.y;
+            }
+          }
+
           rawDx = std::clamp(rawDx, -kMaxRemoteDeltaPx, kMaxRemoteDeltaPx);
           rawDy = std::clamp(rawDy, -kMaxRemoteDeltaPx, kMaxRemoteDeltaPx);
           cap->fracX += rawDx;
@@ -460,19 +532,41 @@ struct MacCapture : IInputCapture {
           int dy = int(std::trunc(cap->fracY));
           cap->fracX -= dx;
           cap->fracY -= dy;
-          bool consumed = (dx == 0 && dy == 0) ? true : engine->localMouseDelta(dx, dy);
-          if (!engine->isRemoteActive()) {
+          if (dx != 0 || dy != 0) engine->localMouseDelta(dx, dy);
+
+          if (engine->isRemoteActive()) {
+            // While hidden, keep the cursor inside a safe center box so it
+            // never hits macOS screen edges, Dock, Menu Bar, or Hot Corners
+            // when OpenSynergy is in the background.
+            auto [curPx, curPy] = engine->parkPoint();
+            double distX = p.x - double(curPx);
+            double distY = p.y - double(curPy);
+            double maxDrift = std::max(kRecenterMinDriftPx,
+                                       std::min(double(curPx), double(curPy)) * 0.35);
+            if ((!cap->pendingWarp || nowMs() - cap->warpMs > 150) &&
+                (std::abs(distX) > maxDrift || std::abs(distY) > maxDrift)) {
+              cap->pendingWarp = true;
+              cap->warpDx = -distX;
+              cap->warpDy = -distY;
+              cap->warpMs = nowMs();
+              CGAssociateMouseAndMouseCursorPosition(false);
+              CGWarpMouseCursorPosition(CGPointMake(curPx, curPy));
+            }
+          } else {
             cap->fracX = 0.0;
             cap->fracY = 0.0;
+            cap->pendingWarp = false;
           }
-          return consumed ? nullptr : event;
+          return nullptr;
         }
         cap->fracX = 0.0;
         cap->fracY = 0.0;
+        cap->pendingWarp = false;
         CGPoint p = CGEventGetLocation(event);
         bool consumed = engine->localMouseMove(int(std::floor(p.x)), int(std::floor(p.y)));
-        if (consumed && engine->isRemoteActive()) cap->enterRemoteMs = nowMs();
-        return consumed ? nullptr : event;
+        if (!consumed) return event;
+        if (engine->isRemoteActive()) cap->enterRemoteMs = nowMs();
+        return nullptr;
       }
       case kCGEventLeftMouseDown:
       case kCGEventLeftMouseUp:

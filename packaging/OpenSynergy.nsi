@@ -25,6 +25,10 @@ UninstPage uninstConfirm
 UninstPage instfiles
 
 Section "OpenSynergy" SecMain
+  ; Stop existing background service before overwriting executables on upgrade.
+  IfFileExists "$INSTDIR\open-synergy-cli.exe" 0 +2
+    ExecWait '"$INSTDIR\open-synergy-cli.exe" --stop-service'
+
   SetOutPath "$INSTDIR"
   File "${SRCDIR}\OpenSynergy.exe"
   File "${SRCDIR}\open-synergy-cli.exe"
@@ -47,6 +51,9 @@ Section "OpenSynergy" SecMain
 SectionEnd
 
 Section "Uninstall"
+  IfFileExists "$INSTDIR\open-synergy-cli.exe" 0 +2
+    ExecWait '"$INSTDIR\open-synergy-cli.exe" --uninstall-service'
+
   Delete "$INSTDIR\OpenSynergy.exe"
   Delete "$INSTDIR\open-synergy-cli.exe"
   Delete "$INSTDIR\Uninstall.exe"
