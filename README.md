@@ -6,7 +6,7 @@
 
 OpenSynergy is a lightweight, open-source keyboard and mouse sharing tool (software KVM) for local networks. Connect a physical keyboard and mouse to one host computer and control multiple macOS and Windows computers with it: move the pointer to a shared screen edge and focus switches to the adjacent computer.
 
-It is an independent, from-scratch C++17 implementation of a Synergy-style core feature set, with no third-party dependencies. Current version: **0.1.0 (MVP)**.
+It is an independent, from-scratch C++17 implementation of a Synergy-style core feature set, with no third-party dependencies. Current version: **0.0.1 (MVP)**.
 
 ## Contents
 
@@ -111,12 +111,12 @@ On macOS: `brew install mingw-w64 cmake nsis zip`. On Debian/Ubuntu the build sc
 What the scripts do:
 
 - **`build-windows-cross.sh` (Win7 x86)** configures with `cmake/mingw-i686-win7.cmake` (`_WIN32_WINNT=0x0601`, subsystem version 6.1, static `libgcc`/`libstdc++`/`libwinpthread`, system `msvcrt.dll` CRT). Before packaging it audits the PE headers: x86 machine, subsystem 6.1, and no `api-ms-win-*` / VC++ / libstdc++ / libwinpthread imports. Outputs:
-  - `dist/OpenSynergy-0.1.0-win7-x86-setup.exe` — NSIS installer (admin install, Start Menu shortcuts, uninstall entry)
-  - `dist/OpenSynergy-0.1.0-win32-portable.zip` — portable build
+  - `dist/OpenSynergy-0.0.1-win7-x86-setup.exe` — NSIS installer (admin install, Start Menu shortcuts, uninstall entry)
+  - `dist/OpenSynergy-0.0.1-win32-portable.zip` — portable build
 - **`build-windows-cross-x64.sh` (Win10/11 x64)** configures with `cmake/mingw-x86_64-win10.cmake`, static `libgcc`/`libstdc++`/`libwinpthread`, subsystem version 6.1. PE audit: x86_64, subsystem 6.1, no `VCRUNTIME` / `MSVCP` / libstdc++ / libwinpthread imports (UCRT `api-ms-win-crt-*` imports are allowed; Windows 10/11 ship them). Outputs:
-  - `dist/OpenSynergy-0.1.0-win10-x64-setup.exe` — NSIS installer (installs to `Program Files\OpenSynergy`, 64-bit registry view; silently removes an old 32-bit Win7 install first)
-  - `dist/OpenSynergy-0.1.0-win64-portable.zip` — portable build
-- Both scripts accept `VERSION=<version>` (default `0.1.0`) and `SKIP_PACKAGE=1` (skip NSIS/zip) and print SHA-256 checksums of the packages.
+  - `dist/OpenSynergy-0.0.1-win10-x64-setup.exe` — NSIS installer (installs to `Program Files\OpenSynergy`, 64-bit registry view; silently removes an old 32-bit Win7 install first)
+  - `dist/OpenSynergy-0.0.1-win64-portable.zip` — portable build
+- Both scripts accept `VERSION=<version>` (default `0.0.1`) and `SKIP_PACKAGE=1` (skip NSIS/zip) and print SHA-256 checksums of the packages.
 
 Manual cross-configure if you prefer not to use the wrapper scripts:
 
@@ -324,7 +324,7 @@ Coverage includes: frame encoding/decoding (fragmented feeds and bad data), layo
 
 ## Security notes
 
-The 0.1.0 MVP uses a **plaintext TCP protocol** on the LAN. Use it only on trusted home or office networks and never expose the port (default 24800) to the public internet. There is no TLS encryption, pairing or authentication yet. Clipboard transfer covers text, images and files; it is skipped on the Windows secure desktop.
+The 0.0.1 MVP uses a **plaintext TCP protocol** on the LAN. Use it only on trusted home or office networks and never expose the port (default 24800) to the public internet. There is no TLS encryption, pairing or authentication yet. Clipboard transfer covers text, images and files; it is skipped on the Windows secure desktop.
 
 ## Roadmap
 

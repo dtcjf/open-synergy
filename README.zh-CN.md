@@ -6,7 +6,7 @@
 
 OpenSynergy 是一款轻量级、开源的局域网键鼠共享工具（软件 KVM）。把一套物理键盘鼠标接在主机上，即可用它控制多台 macOS 与 Windows 电脑：光标移动到共享屏幕边缘时，焦点自动切换到相邻电脑。
 
-本项目是采用 C++17 从零实现的独立项目，复刻 Synergy 风格的核心功能集，不依赖第三方库。当前版本：**0.1.0（MVP）**。
+本项目是采用 C++17 从零实现的独立项目，复刻 Synergy 风格的核心功能集，不依赖第三方库。当前版本：**0.0.1（MVP）**。
 
 ## 目录
 
@@ -111,12 +111,12 @@ macOS：`brew install mingw-w64 cmake nsis zip`。在 Debian/Ubuntu 上，构建
 脚本工作内容：
 
 - **`build-windows-cross.sh`（Win7 x86）** 使用 `cmake/mingw-i686-win7.cmake` 配置（`_WIN32_WINNT=0x0601`、子系统版本 6.1、静态链接 `libgcc`/`libstdc++`/`libwinpthread`、使用系统 `msvcrt.dll` CRT）。打包前会审计 PE 头：x86 机器类型、子系统版本 6.1、无 `api-ms-win-*` / VC++ / libstdc++ / libwinpthread 导入。产物：
-  - `dist/OpenSynergy-0.1.0-win7-x86-setup.exe` —— NSIS 安装包（管理员安装、开始菜单快捷方式、卸载项）
-  - `dist/OpenSynergy-0.1.0-win32-portable.zip` —— 免安装版
+  - `dist/OpenSynergy-0.0.1-win7-x86-setup.exe` —— NSIS 安装包（管理员安装、开始菜单快捷方式、卸载项）
+  - `dist/OpenSynergy-0.0.1-win32-portable.zip` —— 免安装版
 - **`build-windows-cross-x64.sh`（Win10/11 x64）** 使用 `cmake/mingw-x86_64-win10.cmake` 配置，静态链接 `libgcc`/`libstdc++`/`libwinpthread`，子系统版本 6.1。PE 审计：x86_64、子系统 6.1、无 `VCRUNTIME` / `MSVCP` / libstdc++ / libwinpthread 导入（允许 UCRT `api-ms-win-crt-*` 导入，Windows 10/11 自带）。产物：
-  - `dist/OpenSynergy-0.1.0-win10-x64-setup.exe` —— NSIS 安装包（安装到 `Program Files\OpenSynergy`，使用 64 位注册表视图；检测到旧的 32 位 Win7 版会先静默卸载）
-  - `dist/OpenSynergy-0.1.0-win64-portable.zip` —— 免安装版
-- 两个脚本都支持 `VERSION=<version>`（默认 `0.1.0`）与 `SKIP_PACKAGE=1`（跳过 NSIS/zip 打包），并打印安装包的 SHA-256 校验值。
+  - `dist/OpenSynergy-0.0.1-win10-x64-setup.exe` —— NSIS 安装包（安装到 `Program Files\OpenSynergy`，使用 64 位注册表视图；检测到旧的 32 位 Win7 版会先静默卸载）
+  - `dist/OpenSynergy-0.0.1-win64-portable.zip` —— 免安装版
+- 两个脚本都支持 `VERSION=<version>`（默认 `0.0.1`）与 `SKIP_PACKAGE=1`（跳过 NSIS/zip 打包），并打印安装包的 SHA-256 校验值。
 
 如果不使用封装脚本，也可手动交叉配置：
 
@@ -322,7 +322,7 @@ MSVC 构建请使用：`ctest --test-dir build-win -C Release --output-on-failur
 
 ## 安全说明
 
-0.1.0 MVP 使用**局域网明文 TCP 协议**。请仅在可信的家庭或办公内网使用，切勿将端口（默认 24800）暴露到公网。当前没有 TLS 加密、配对或认证机制。剪贴板传输涵盖文字、图片与文件；在 Windows 安全桌面上会跳过剪贴板同步。
+0.0.1 MVP 使用**局域网明文 TCP 协议**。请仅在可信的家庭或办公内网使用，切勿将端口（默认 24800）暴露到公网。当前没有 TLS 加密、配对或认证机制。剪贴板传输涵盖文字、图片与文件；在 Windows 安全桌面上会跳过剪贴板同步。
 
 ## 路线图
 

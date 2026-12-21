@@ -1513,7 +1513,7 @@ static NSString* g_configPath = nil;
 - (void)showAboutAction:(id)sender {
   (void)sender;
   NSAlert* alert = [[[NSAlert alloc] init] autorelease];
-  alert.messageText = @"OpenSynergy 0.1.0";
+  alert.messageText = @"OpenSynergy 0.0.1";
   alert.informativeText = [NSString stringWithFormat:@"%@\n\n配置文件：%@",
                            nsUtf8(osyn::ui::kAppSubtitle), [self defaultConfigPath]];
   [alert runModal];

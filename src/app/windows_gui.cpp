@@ -2043,7 +2043,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case kIdAbout:
           MessageBoxW(
               hwnd,
-              utf8ToWide(std::string(u8"OpenSynergy 0.1.0\n") + osyn::ui::kAppSubtitle +
+              utf8ToWide(std::string(u8"OpenSynergy 0.0.1\n") + osyn::ui::kAppSubtitle +
                          u8"\n\n配置文件：" + g_configPathDisplay).c_str(),
               utf8ToWide(u8"关于 OpenSynergy").c_str(),
               MB_OK | MB_ICONINFORMATION);

@@ -7,7 +7,7 @@
   !define SRCDIR "build-win-cross"
 !endif
 !ifndef VERSION
-  !define VERSION "0.1.0"
+  !define VERSION "0.0.1"
 !endif
 
 ; -DX64 selects the native 64-bit Windows 10/11 installer.
