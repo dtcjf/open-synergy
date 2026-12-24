@@ -1,17 +1,17 @@
 #include "Config.h"
 #include "Engine.h"
-#include "Logger.h"
 #include "KeyMap.h"
+#include "Logger.h"
 #ifdef _WIN32
 #include <windows.h>
 #include <shellapi.h>
 #include "windows/WinService.h"
 #endif
-#include <cstdlib>
 #include <atomic>
 #include <chrono>
 #include <csignal>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <thread>
 
@@ -21,7 +21,7 @@ void onSignal(int) { g_stop = true; }
 
 void printHelp() {
   std::printf(
-      "OpenSynergy CLI\n"
+      "OpenSynergy CLI (v0.1.0)\n"
       "Usage: open-synergy-cli [options]\n"
       "  --config <path>        config file (default: open-synergy.conf; created if missing)\n"
       "  --role server|client   override config role\n"
@@ -31,6 +31,12 @@ void printHelp() {
       "  --listen-host <ip>     listen address (server role)\n"
       "  --backend real|null    input backend (null = no real capture/inject, for testing)\n"
       "  --no-clipboard         disable clipboard sync (text / images / files)\n"
+      "  --no-encryption        disable Noise_XX E2E encryption (plaintext debug mode)\n"
+      "  --require-pairing      require PIN or trusted peer fingerprint\n"
+      "  --pin <6-digits>       pairing PIN (server expected PIN / client PIN)\n"
+      "  --no-discovery         disable UDP LAN auto-discovery\n"
+      "  --dead-corner <px>     dead corner pixels at screen edges (default 32)\n"
+      "  --switch-delay <ms>    dwell delay before edge switching (ms)\n"
       "  --client <name>=<x>,<y>,<w>,<h>@<ip>[:<port>]   add a client screen at layout coords\n"
       "  --demo                 synthesize mouse/keyboard events (null backend integration demo)\n"
 #ifdef _WIN32
@@ -46,7 +52,6 @@ void printHelp() {
 }
 
 bool parseClient(const char* text, osyn::ScreenRect& out) {
-  // name=x,y,w,h@ip[:port]
   std::string s(text);
   auto eq = s.find('=');
   auto at = s.find('@');
@@ -87,7 +92,8 @@ int main(int argc, char** argv) {
   std::vector<osyn::ScreenRect> extraClients;
   osyn::AppConfig cfg = osyn::defaultConfig();
   bool hasRole = false, hasName = false, hasPort = false, hasServer = false, hasListen = false, hasBackend = false;
-  bool noClipboard = false;
+  bool noClipboard = false, noEnc = false, reqPair = false, noDisc = false;
+  bool hasPin = false, hasDeadCorner = false, hasDelay = false;
 #ifdef _WIN32
   bool runService = false, runServiceWorker = false;
   bool installSvc = false, uninstallSvc = false, startSvc = false, stopSvc = false, restartSvc = false;
@@ -111,6 +117,12 @@ int main(int argc, char** argv) {
     else if (a == "--client") { osyn::ScreenRect s; if (!parseClient(next("--client"), s)) { std::fprintf(stderr, "bad --client format\n"); return 2; } extraClients.push_back(s); }
     else if (a == "--demo") demo = true;
     else if (a == "--no-clipboard") noClipboard = true;
+    else if (a == "--no-encryption") noEnc = true;
+    else if (a == "--require-pairing") reqPair = true;
+    else if (a == "--pin") { cfg.pairingPin = next("--pin"); hasPin = true; }
+    else if (a == "--no-discovery") noDisc = true;
+    else if (a == "--dead-corner") { cfg.deadCornerPx = std::atoi(next("--dead-corner")); hasDeadCorner = true; }
+    else if (a == "--switch-delay") { cfg.switchDelayMs = std::atoi(next("--switch-delay")); hasDelay = true; }
 #ifdef _WIN32
     else if (a == "--service") runService = true;
     else if (a == "--service-worker") runServiceWorker = true;
@@ -131,8 +143,6 @@ int main(int argc, char** argv) {
     bool ok = false;
     if (installSvc) {
       std::string cfgArg;
-      // Read --config from the wide command line as UTF-8 so non-ASCII Windows
-      // usernames (e.g. Chinese) copy cleanly into %ProgramData%\OpenSynergy.
       int wargc = 0;
       LPWSTR* wargv = CommandLineToArgvW(GetCommandLineW(), &wargc);
       if (wargv) {
@@ -188,6 +198,9 @@ int main(int argc, char** argv) {
       if (hasServer) loaded.serverHost = cfg.serverHost;
       if (hasListen) loaded.listenHost = cfg.listenHost;
       if (hasBackend) loaded.backend = cfg.backend;
+      if (hasPin) loaded.pairingPin = cfg.pairingPin;
+      if (hasDeadCorner) loaded.deadCornerPx = cfg.deadCornerPx;
+      if (hasDelay) loaded.switchDelayMs = cfg.switchDelayMs;
       cfg = loaded;
     } else {
       for (auto& s : cfg.screens) if (s.isHost) s.name = cfg.name;
@@ -198,6 +211,9 @@ int main(int argc, char** argv) {
   }
   for (auto& s : cfg.screens) if (s.isHost) s.name = cfg.name;
   if (noClipboard) cfg.clipboardSync = false;
+  if (noEnc) cfg.encryptionEnabled = false;
+  if (reqPair) cfg.requirePairing = true;
+  if (noDisc) cfg.discoveryEnabled = false;
   if (cfg.hostScreen() == nullptr) cfg.screens.push_back(osyn::ScreenRect{cfg.name, 0, 0, 1920, 1080, "", cfg.port, true});
   for (auto& c : extraClients) {
     bool replaced = false;
@@ -211,29 +227,26 @@ int main(int argc, char** argv) {
   osyn::Engine engine(cfg);
   if (demo) engine.config().backend = osyn::Backend::Null;
   if (!engine.start()) { std::fprintf(stderr, "failed to start\n"); return 1; }
-  std::printf("OpenSynergy running as %s (%s), Ctrl+C to stop\n",
-              osyn::roleToString(engine.config().role).c_str(), engine.config().name.c_str());
+  std::printf("OpenSynergy running as %s (%s), FP=%s, Ctrl+C to stop\n",
+              osyn::roleToString(engine.config().role).c_str(),
+              engine.config().name.c_str(),
+              engine.localFingerprint().c_str());
 
   std::thread demoThread;
   if (demo && engine.config().role == osyn::Role::Server) {
     demoThread = std::thread([&engine]() {
       const osyn::ScreenRect* host = engine.config().hostScreen();
-      int hx = host ? host->x : 0, hy = host ? host->y : 0;
       int hw = host ? host->w : 1920, hh = host ? host->h : 1080;
       using namespace std::chrono_literals;
       while (!g_stop.load()) {
         std::this_thread::sleep_for(400ms);
-        // Walk right in host-screen coords; crossing the edge hands over to the client.
         for (int step = 0; step < 5 && !g_stop.load(); ++step) {
           engine.localMouseMove(hw - 200 + step * 60, hh / 2);
           std::this_thread::sleep_for(200ms);
         }
         engine.localKey(osyn::hid::kA, true);
         engine.localKey(osyn::hid::kA, false);
-        auto [px, py] = std::pair<int,int>{hw / 2, hh / 2};
-        // Move back left in client space: big negative delta crosses back to host.
-        engine.localMouseMove(px - 2000, py);
-        (void)hx; (void)hy;
+        engine.localMouseMove(hw / 2 - 2000, hh / 2);
       }
     });
   }

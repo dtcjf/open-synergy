@@ -1,0 +1,58 @@
+name: CI & Release Build
+
+on:
+  push:
+    branches: [ main ]
+    tags: [ 'v*' ]
+  pull_request:
+    branches: [ main ]
+
+jobs:
+  macos:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+      - name: Configure & Build (Universal arm64 + x86_64)
+        run: |
+          cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPEN_SYNC_MACOS_UNIVERSAL=ON
+          cmake --build build -j
+      - name: Run Unit & Integration Tests
+        run: ctest --test-dir build --output-on-failure
+      - name: Package macOS Bundle
+        run: |
+          UNIVERSAL=1 ./scripts/package-macos.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-universal
+          path: dist/OpenSynergy-*-macOS-*.zip
+
+  linux:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install X11 Dev Libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake g++ libx11-dev libxtst-dev libxrandr-dev libxfixes-dev
+      - name: Configure, Build & Test (Linux X11)
+        run: |
+          cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release
+          cmake --build build-linux -j
+          ctest --test-dir build-linux --output-on-failure
+
+  windows-cross:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Cross-Build & PE-Audit Windows 7 SP1 x86
+        run: ./scripts/build-windows-cross.sh
+      - name: Cross-Build & PE-Audit Windows 10/11 x64
+        run: ./scripts/build-windows-cross-x64.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows-packages
+          path: |
+            dist/OpenSynergy-*-win7-x86-setup.exe
+            dist/OpenSynergy-*-win32-portable.zip
+            dist/OpenSynergy-*-win10-x64-setup.exe
+            dist/OpenSynergy-*-win64-portable.zip

@@ -1,9 +1,7 @@
 // Windows clipboard backend (Windows 7 SP1 compatible): CF_UNICODETEXT,
-// images (registered "PNG" format + CF_DIB) and Explorer file copies
-// (CF_HDROP). GDI+ (shipped with every Windows since XP) is loaded
-// dynamically for PNG <-> DIB conversion; without it images travel as BMP.
-// All calls happen on the engine's clipboard worker thread, which owns a
-// message-only window used as clipboard owner.
+// images (registered "PNG" format + CF_DIB) and zero-RAM streaming Explorer
+// file copies (CF_HDROP). Automatically re-attaches to Default desktop when
+// running as LocalSystem service after pre-logon boot.
 #ifndef UNICODE
 #define UNICODE
 #endif
@@ -58,7 +56,6 @@ bool bytesFromGlobal(HANDLE h, std::vector<uint8_t>& out) {
   return true;
 }
 
-// Mirrors DROPFILES from <shlobj.h> without pulling in the whole shell headers.
 struct DropFilesHeader {
   DWORD pFiles;
   POINT pt;
@@ -66,7 +63,6 @@ struct DropFilesHeader {
   BOOL fWide;
 };
 
-// ---- GDI+ flat API, resolved at runtime ----
 struct GdiplusStartupInputX {
   UINT32 GdiplusVersion;
   void* DebugEventCallback;
@@ -80,7 +76,6 @@ using FnSaveImageToStream = int(WINAPI*)(void*, IStream*, const CLSID*, const vo
 using FnCreateHBITMAPFromBitmap = int(WINAPI*)(void*, HBITMAP*, DWORD);
 using FnDisposeImage = int(WINAPI*)(void*);
 
-// image/png encoder: {557CF406-1A04-11D3-9A73-0000F81EF32E}
 const CLSID kPngEncoder = {0x557CF406, 0x1A04, 0x11D3, {0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E}};
 
 struct Gdiplus {
@@ -95,7 +90,7 @@ struct Gdiplus {
 
   bool init() {
     if (ok) return true;
-    if (dll) return false;  // already failed once
+    if (dll) return false;
     dll = LoadLibraryW(L"gdiplus.dll");
     if (!dll) return false;
     auto startup = reinterpret_cast<FnStartup>(reinterpret_cast<void*>(GetProcAddress(dll, "GdiplusStartup")));
@@ -138,7 +133,6 @@ bool bytesFromStream(IStream* s, std::vector<uint8_t>& out) {
   return true;
 }
 
-// CF_DIB (BITMAPINFOHEADER + optional masks/palette + bits) -> .bmp file bytes.
 bool dibToBmpFile(const std::vector<uint8_t>& dib, std::vector<uint8_t>& bmp) {
   if (dib.size() < sizeof(BITMAPINFOHEADER)) return false;
   BITMAPINFOHEADER bih;
@@ -148,7 +142,7 @@ bool dibToBmpFile(const std::vector<uint8_t>& dib, std::vector<uint8_t>& bmp) {
   size_t masks = 0;
   if (bih.biSize == sizeof(BITMAPINFOHEADER)) {
     if (bih.biCompression == BI_BITFIELDS) masks = 12;
-    else if (bih.biCompression == 6 /* BI_ALPHABITFIELDS */) masks = 16;
+    else if (bih.biCompression == 6) masks = 16;
   }
   size_t off = 14 + bih.biSize + masks + colors * 4;
   if (off > 14 + dib.size()) return false;
@@ -188,14 +182,20 @@ bool isRunningAsSystem() {
   return cached != 0;
 }
 
+std::wstring getDesktopName(HDESK d) {
+  if (!d) return L"";
+  wchar_t name[128] = {};
+  DWORD needed = 0;
+  if (!GetUserObjectInformationW(d, UOI_NAME, name, sizeof(name), &needed)) return L"";
+  return std::wstring(name);
+}
+
 bool isDefaultInputDesktop() {
   HDESK d = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
   if (!d) return false;
-  wchar_t name[128] = {};
-  DWORD needed = 0;
-  bool ok = GetUserObjectInformationW(d, UOI_NAME, name, sizeof(name), &needed) != FALSE;
+  std::wstring name = getDesktopName(d);
   CloseDesktop(d);
-  return ok && _wcsicmp(name, L"Default") == 0;
+  return _wcsicmp(name.c_str(), L"Default") == 0;
 }
 
 std::string windowsClipboardReceiveRoot() {
@@ -210,9 +210,37 @@ std::string windowsClipboardReceiveRoot() {
 
 struct WinClipboard : IClipboard {
   HWND hwnd = nullptr;
+  HDESK ownedDesk = nullptr;
   Gdiplus gdip;
   UINT cfPng = RegisterClipboardFormatW(L"PNG");
   UINT cfDropEffect = RegisterClipboardFormatW(L"Preferred DropEffect");
+
+  // P0 fix: if worker booted on Winlogon before user login, actively re-attach
+  // the clipboard thread to Default desktop once user logs in!
+  bool ensureOnDefaultDesktop() {
+    if (!isDefaultInputDesktop()) return false;
+    std::wstring cur = getDesktopName(GetThreadDesktop(GetCurrentThreadId()));
+    if (_wcsicmp(cur.c_str(), L"Default") == 0) return true;
+
+    HDESK defDesk = OpenDesktopW(L"Default", 0, FALSE,
+                                 DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS |
+                                     DESKTOP_CREATEWINDOW | DESKTOP_ENUMERATE);
+    if (!defDesk) defDesk = OpenDesktopW(L"Default", 0, FALSE, MAXIMUM_ALLOWED);
+    if (!defDesk) return false;
+
+    if (hwnd) {
+      DestroyWindow(hwnd);
+      hwnd = nullptr;
+    }
+    if (!SetThreadDesktop(defDesk)) {
+      CloseDesktop(defDesk);
+      return false;
+    }
+    if (ownedDesk) CloseDesktop(ownedDesk);
+    ownedDesk = defDesk;
+    OSYN_LOGI("clipboard thread attached to Default desktop");
+    return true;
+  }
 
   void ensureWindow() {
     if (hwnd) return;
@@ -221,11 +249,12 @@ struct WinClipboard : IClipboard {
     wc.lpfnWndProc = DefWindowProcW;
     wc.hInstance = inst;
     wc.lpszClassName = L"OpenSynergyClipboardOwner";
-    RegisterClassW(&wc);  // may already be registered: harmless
+    RegisterClassW(&wc);
     hwnd = CreateWindowExW(0, wc.lpszClassName, L"", 0, 0, 0, 0, 0, HWND_MESSAGE, nullptr, inst, nullptr);
   }
 
   bool openClipboard() {
+    if (!ensureOnDefaultDesktop()) return false;
     ensureWindow();
     for (int i = 0; i < 20; ++i) {
       if (OpenClipboard(hwnd)) return true;
@@ -234,12 +263,15 @@ struct WinClipboard : IClipboard {
     return false;
   }
 
-  uint64_t changeCount() override { return uint64_t(GetClipboardSequenceNumber()); }
+  std::string receiveRoot() const override { return windowsClipboardReceiveRoot(); }
+
+  uint64_t changeCount() override {
+    if (!ensureOnDefaultDesktop()) return 0;
+    return uint64_t(GetClipboardSequenceNumber());
+  }
 
   void pump(int timeoutMs) override {
     if (hwnd) {
-      // Other apps SendMessage the clipboard owner (WM_DESTROYCLIPBOARD); keep
-      // servicing messages so they never stall waiting for us.
       MsgWaitForMultipleObjects(0, nullptr, FALSE, DWORD(timeoutMs), QS_ALLINPUT);
       MSG msg;
       while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
@@ -254,13 +286,15 @@ struct WinClipboard : IClipboard {
   void threadShutdown() override {
     if (hwnd) DestroyWindow(hwnd);
     hwnd = nullptr;
+    if (ownedDesk) CloseDesktop(ownedDesk);
+    ownedDesk = nullptr;
     gdip.term();
   }
 
   std::vector<uint8_t> dibToPng(const std::vector<uint8_t>& dib) {
     std::vector<uint8_t> bmp;
     if (!dibToBmpFile(dib, bmp)) return {};
-    if (!gdip.init()) return bmp;  // receiver decodes BMP too
+    if (!gdip.init()) return bmp;
     std::vector<uint8_t> png;
     IStream* in = streamFromBytes(bmp);
     if (!in) return bmp;
@@ -277,7 +311,6 @@ struct WinClipboard : IClipboard {
     return png.empty() ? bmp : png;
   }
 
-  // Encoded image (PNG/BMP/...) -> CF_DIB bytes (24-bit, bottom-up).
   std::vector<uint8_t> imageToDib(const std::vector<uint8_t>& img) {
     if (looksLikeBmp(img)) return std::vector<uint8_t>(img.begin() + 14, img.end());
     if (!gdip.init()) return {};
@@ -287,7 +320,7 @@ struct WinClipboard : IClipboard {
     void* bitmap = nullptr;
     HBITMAP hbm = nullptr;
     if (gdip.fromStream(in, &bitmap) == 0 && bitmap) {
-      gdip.toHbitmap(bitmap, &hbm, 0xFFFFFFFF);  // composite alpha over white
+      gdip.toHbitmap(bitmap, &hbm, 0xFFFFFFFF);
       gdip.dispose(bitmap);
     }
     in->Release();
@@ -315,15 +348,17 @@ struct WinClipboard : IClipboard {
     return dib;
   }
 
-  bool read(ClipboardContent& out, size_t maxBytes, std::string& note) override {
-    if (!isDefaultInputDesktop()) return false;
+  bool readFiltered(ClipboardContent& out, size_t maxBytes,
+                    bool allowText, bool allowImage, bool allowFiles,
+                    std::string& note) override {
+    if (!ensureOnDefaultDesktop()) return false;
     std::vector<std::string> paths;
     std::vector<uint8_t> png, dib;
     if (!openClipboard()) {
       note = "clipboard is busy (held by another application)";
       return false;
     }
-    if (IsClipboardFormatAvailable(CF_HDROP)) {
+    if (allowFiles && IsClipboardFormatAvailable(CF_HDROP)) {
       HDROP drop = static_cast<HDROP>(GetClipboardData(CF_HDROP));
       if (drop) {
         UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
@@ -336,7 +371,7 @@ struct WinClipboard : IClipboard {
       }
     }
     if (paths.empty()) {
-      if (IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+      if (allowText && IsClipboardFormatAvailable(CF_UNICODETEXT)) {
         HANDLE h = GetClipboardData(CF_UNICODETEXT);
         const wchar_t* w = h ? static_cast<const wchar_t*>(GlobalLock(h)) : nullptr;
         if (w) {
@@ -347,42 +382,44 @@ struct WinClipboard : IClipboard {
           GlobalUnlock(h);
         }
       }
-      if (out.text.empty()) {
+      // P2: preserve image alongside text when both exist.
+      if (allowImage) {
         if (cfPng && IsClipboardFormatAvailable(cfPng)) bytesFromGlobal(GetClipboardData(cfPng), png);
         if (png.empty() && IsClipboardFormatAvailable(CF_DIB)) bytesFromGlobal(GetClipboardData(CF_DIB), dib);
       }
     }
-    CloseClipboard();  // never hold the clipboard while reading files / encoding
+    CloseClipboard();
 
+    // Zero-RAM streaming: hand paths directly to ClipStreamEncoder without loading files into RAM!
     if (!paths.empty()) {
-      std::string err;
-      if (!collectClipboardFiles(paths, maxBytes, out.files, err)) {
-        note = err;
-        out = ClipboardContent{};
-        return false;
-      }
-      return !out.files.empty();
+      out.filePaths = std::move(paths);
+      return true;
     }
     if (out.text.size() > maxBytes) {
       note = "copied text exceeds the clipboard size limit, not synced";
       out.text.clear();
     }
-    if (out.text.empty()) {
-      if (looksLikePng(png)) out.image = std::move(png);
-      else if (!dib.empty()) out.image = dibToPng(dib);
-      if (out.image.size() > maxBytes) {
-        note = "copied image exceeds the clipboard size limit, not synced";
-        out.image.clear();
+    if (allowImage) {
+      std::vector<uint8_t> encoded;
+      if (looksLikePng(png)) encoded = std::move(png);
+      else if (!dib.empty()) encoded = dibToPng(dib);
+      if (encoded.size() > maxBytes) {
+        if (out.text.empty()) note = "copied image exceeds the clipboard size limit, not synced";
+      } else if (!encoded.empty() && out.text.size() + encoded.size() <= maxBytes) {
+        out.image = std::move(encoded);
       }
     }
     return !out.empty();
   }
 
+  bool read(ClipboardContent& out, size_t maxBytes, std::string& note) override {
+    return readFiltered(out, maxBytes, true, true, true, note);
+  }
+
   bool write(const ClipboardContent& in, std::string& note) override {
-    if (!isDefaultInputDesktop()) return false;
-    // Prepare everything before opening the clipboard.
-    std::vector<std::string> top;
-    if (!in.files.empty()) {
+    if (!ensureOnDefaultDesktop()) return false;
+    std::vector<std::string> top = in.filePaths;
+    if (top.empty() && !in.files.empty()) {
       std::string err;
       materializeClipboardFiles(in.files, windowsClipboardReceiveRoot(), top, err);
       if (!err.empty()) note = err;

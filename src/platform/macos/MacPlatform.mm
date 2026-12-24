@@ -1,8 +1,8 @@
-// macOS platform layer: CGEventTap capture, CGEvent injection, screen info.
-// Apple Silicon (arm64). Requires Accessibility trust for BOTH server capture
-// and client injection (CGEventTap + CGEventPost).
+// macOS platform layer: CGEventTap capture, CGEvent injection, multi-monitor
+// screen info, smooth scrolling, media keys, Mouse 4/5, wake-on-enter, visual cue.
 #import <ApplicationServices/ApplicationServices.h>
 #import <Cocoa/Cocoa.h>
+#import <IOKit/pwr_mgt/IOPMLib.h>
 #include "Engine.h"
 #include "KeyMap.h"
 #include "Logger.h"
@@ -16,10 +16,25 @@
 #include <set>
 #include <thread>
 
+// Visual switch-cue overlay view (brief fading green/gold ring on client entry).
+@interface OsynCueView : NSView
+@end
+@implementation OsynCueView
+- (void)drawRect:(NSRect)dirtyRect {
+  (void)dirtyRect;
+  NSRect b = NSInsetRect([self bounds], 4, 4);
+  NSBezierPath* outer = [NSBezierPath bezierPathWithOvalInRect:b];
+  [[NSColor colorWithCalibratedRed:0.25 green:0.95 blue:0.48 alpha:0.25] setFill];
+  [outer fill];
+  [[NSColor colorWithCalibratedRed:0.28 green:0.96 blue:0.48 alpha:0.95] setStroke];
+  outer.lineWidth = 3.5;
+  [outer stroke];
+}
+@end
+
 namespace osyn {
 namespace {
 
-// Device-dependent modifier flag bits from <IOKit/hidsystem/IOLLEvent.h>.
 constexpr uint64_t kDevLCtl   = 0x00000001ULL;
 constexpr uint64_t kDevLShift = 0x00000002ULL;
 constexpr uint64_t kDevRShift = 0x00000004ULL;
@@ -29,17 +44,10 @@ constexpr uint64_t kDevLAlt   = 0x00000020ULL;
 constexpr uint64_t kDevRAlt   = 0x00000040ULL;
 constexpr uint64_t kDevRCtl   = 0x00002000ULL;
 
-// Right after entering remote mode, the cursor warp from the host edge to the
-// park point can contaminate the next event's kCGMouseEventDeltaX/Y with a huge
-// jump (e.g. -959 px). Drop/limit such deltas so they cannot trigger an
-// immediate switch back to the host.
 constexpr int64_t kRemoteEnterGuardMs = 100;
 constexpr double kMaxRemoteDeltaPx = 256.0;
 constexpr double kRecenterMinDriftPx = 100.0;
 
-// Allow a background app to hide the cursor (private but long-standing
-// WindowServer connection property, resolved dynamically so a missing symbol
-// only disables hiding). Also drop the legacy warp suppression interval.
 void enableBackgroundCursorControl() {
   static std::once_flag once;
   std::call_once(once, [] {
@@ -58,22 +66,72 @@ void enableBackgroundCursorControl() {
   });
 }
 
-struct MacScreenInfo : IScreenInfo {
-  int width() const override {
+// Compute union virtual bounds across all active macOS displays.
+MonitorRect queryMacVirtualBounds(std::vector<MonitorRect>* outMons = nullptr) {
+  CGDirectDisplayID displays[16];
+  uint32_t count = 0;
+  if (CGGetActiveDisplayList(16, displays, &count) != kCGErrorSuccess || count == 0) {
     CGRect b = CGDisplayBounds(CGMainDisplayID());
-    return int(std::lround(b.size.width));
+    MonitorRect m{int(std::lround(b.origin.x)), int(std::lround(b.origin.y)),
+                  std::max(1, int(std::lround(b.size.width))),
+                  std::max(1, int(std::lround(b.size.height))), true};
+    if (outMons) outMons->assign(1, m);
+    return m;
   }
-  int height() const override {
-    CGRect b = CGDisplayBounds(CGMainDisplayID());
-    return int(std::lround(b.size.height));
+  CGDirectDisplayID mainId = CGMainDisplayID();
+  double minX = 1e9, minY = 1e9, maxX = -1e9, maxY = -1e9;
+  std::vector<MonitorRect> mons;
+  mons.reserve(count);
+  for (uint32_t i = 0; i < count; ++i) {
+    CGRect b = CGDisplayBounds(displays[i]);
+    minX = std::min(minX, double(b.origin.x));
+    minY = std::min(minY, double(b.origin.y));
+    maxX = std::max(maxX, double(b.origin.x + b.size.width));
+    maxY = std::max(maxY, double(b.origin.y + b.size.height));
+    mons.push_back(MonitorRect{
+        int(std::lround(b.origin.x)), int(std::lround(b.origin.y)),
+        std::max(1, int(std::lround(b.size.width))),
+        std::max(1, int(std::lround(b.size.height))),
+        displays[i] == mainId});
+  }
+  if (outMons) *outMons = std::move(mons);
+  return MonitorRect{
+      int(std::lround(minX)), int(std::lround(minY)),
+      std::max(1, int(std::lround(maxX - minX))),
+      std::max(1, int(std::lround(maxY - minY))), true};
+}
+
+int64_t queryDoubleClickMsThreadSafe() {
+  CFPropertyListRef val = CFPreferencesCopyAppValue(CFSTR("com.apple.mouse.doubleClickThreshold"),
+                                                    kCFPreferencesAnyApplication);
+  if (val) {
+    double secs = 0.5;
+    if (CFGetTypeID(val) == CFNumberGetTypeID()) {
+      CFNumberGetValue(static_cast<CFNumberRef>(val), kCFNumberDoubleType, &secs);
+    }
+    CFRelease(val);
+    if (secs > 0.05 && secs < 5.0) return int64_t(secs * 1000.0);
+  }
+  return 500;
+}
+
+struct MacScreenInfo : IScreenInfo {
+  int width() const override { return virtualBounds().w; }
+  int height() const override { return virtualBounds().h; }
+  MonitorRect virtualBounds() const override { return queryMacVirtualBounds(nullptr); }
+  std::vector<MonitorRect> monitors() const override {
+    std::vector<MonitorRect> mons;
+    queryMacVirtualBounds(&mons);
+    return mons;
   }
   bool cursorPos(int& x, int& y) const override {
     CGEventRef e = CGEventCreate(nullptr);
     if (!e) return false;
     CGPoint p = CGEventGetLocation(e);
     CFRelease(e);
-    x = int(std::floor(p.x));
-    y = int(std::floor(p.y));
+    MonitorRect vb = virtualBounds();
+    x = int(std::floor(p.x)) - vb.x;
+    y = int(std::floor(p.y)) - vb.y;
     return true;
   }
 };
@@ -101,12 +159,11 @@ struct MacInjector : IInputInjector {
   CGEventSourceRef source = nullptr;
   std::set<uint16_t> pressedKeys;
   std::set<int> pressedButtons;
-  int curX = 0, curY = 0;
+  int curX = 0, curY = 0;  // global CG coordinates
   bool hasPos = false;
   bool cursorHidden = false;
   bool remoteDisassociated = false;
 
-  // Double/triple click tracking (macOS requires explicit kCGMouseEventClickState).
   int64_t doubleClickMs = 500;
   int64_t lastClickMs = 0;
   int lastClickBtn = 0;
@@ -116,10 +173,7 @@ struct MacInjector : IInputInjector {
   MacInjector() {
     source = CGEventSourceCreate(kCGEventSourceStatePrivate);
     if (!source) source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
-    if ([NSThread isMainThread]) {
-      double iv = [NSEvent doubleClickInterval];
-      if (iv > 0.05 && iv < 5.0) doubleClickMs = int64_t(iv * 1000.0);
-    }
+    doubleClickMs = queryDoubleClickMsThreadSafe();
   }
   ~MacInjector() {
     std::lock_guard<std::mutex> lk(mu);
@@ -163,18 +217,20 @@ struct MacInjector : IInputInjector {
     return CGPointMake(curX, curY);
   }
 
-  // Client-side mouse move: post real CGEventMouseMoved / *Dragged so hover,
-  // text selection, and window dragging work properly in macOS apps.
   void moveTo(int x, int y) override {
     std::lock_guard<std::mutex> lk(mu);
-    int prevX = hasPos ? curX : x;
-    int prevY = hasPos ? curY : y;
-    curX = x;
-    curY = y;
+    MonitorRect vb = queryMacVirtualBounds();
+    int gx = vb.x + x;
+    int gy = vb.y + y;
+    int prevX = hasPos ? curX : gx;
+    int prevY = hasPos ? curY : gy;
+    curX = gx;
+    curY = gy;
     hasPos = true;
 
     CGEventType type = kCGEventMouseMoved;
     CGMouseButton btn = kCGMouseButtonLeft;
+    int otherBtnNum = -1;
     if (pressedButtons.count(1)) {
       type = kCGEventLeftMouseDragged;
       btn = kCGMouseButtonLeft;
@@ -184,12 +240,22 @@ struct MacInjector : IInputInjector {
     } else if (pressedButtons.count(3)) {
       type = kCGEventOtherMouseDragged;
       btn = kCGMouseButtonCenter;
+      otherBtnNum = 2;
+    } else if (pressedButtons.count(4)) {
+      type = kCGEventOtherMouseDragged;
+      btn = CGMouseButton(3);
+      otherBtnNum = 3;
+    } else if (pressedButtons.count(5)) {
+      type = kCGEventOtherMouseDragged;
+      btn = CGMouseButton(4);
+      otherBtnNum = 4;
     }
 
-    CGEventRef e = CGEventCreateMouseEvent(source, type, CGPointMake(x, y), btn);
+    CGEventRef e = CGEventCreateMouseEvent(source, type, CGPointMake(gx, gy), btn);
     if (e) {
-      CGEventSetIntegerValueField(e, kCGMouseEventDeltaX, x - prevX);
-      CGEventSetIntegerValueField(e, kCGMouseEventDeltaY, y - prevY);
+      CGEventSetIntegerValueField(e, kCGMouseEventDeltaX, gx - prevX);
+      CGEventSetIntegerValueField(e, kCGMouseEventDeltaY, gy - prevY);
+      if (otherBtnNum >= 0) CGEventSetIntegerValueField(e, kCGMouseEventButtonNumber, otherBtnNum);
       CGEventSetFlags(e, currentModFlagsLocked());
       CGEventPost(kCGHIDEventTap, e);
       CFRelease(e);
@@ -211,37 +277,43 @@ struct MacInjector : IInputInjector {
   void beginRemoteCapture(int parkX, int parkY) override {
     std::lock_guard<std::mutex> lk(mu);
     enableBackgroundCursorControl();
-    // Disassociate before warping to avoid the 250 ms local-event suppression
-    // stall (and natively freeze the cursor whenever OpenSynergy is frontmost).
+    MonitorRect vb = queryMacVirtualBounds();
+    int gx = vb.x + parkX;
+    int gy = vb.y + parkY;
     CGAssociateMouseAndMouseCursorPosition(false);
-    CGWarpMouseCursorPosition(CGPointMake(parkX, parkY));
+    CGWarpMouseCursorPosition(CGPointMake(gx, gy));
     hideCursorLocked();
     remoteDisassociated = true;
-    curX = parkX;
-    curY = parkY;
+    curX = gx;
+    curY = gy;
     hasPos = true;
   }
 
   void endRemoteCapture(int returnX, int returnY) override {
     std::lock_guard<std::mutex> lk(mu);
-    // Warp BEFORE re-associating to avoid the 250 ms suppression stall.
-    CGWarpMouseCursorPosition(CGPointMake(returnX, returnY));
+    MonitorRect vb = queryMacVirtualBounds();
+    int gx = vb.x + returnX;
+    int gy = vb.y + returnY;
+    CGWarpMouseCursorPosition(CGPointMake(gx, gy));
     CGAssociateMouseAndMouseCursorPosition(true);
     showCursorLocked();
     remoteDisassociated = false;
-    curX = returnX;
-    curY = returnY;
+    curX = gx;
+    curY = gy;
     hasPos = true;
   }
 
   void warpLocal(int x, int y) override {
     std::lock_guard<std::mutex> lk(mu);
+    MonitorRect vb = queryMacVirtualBounds();
+    int gx = vb.x + x;
+    int gy = vb.y + y;
     bool wasDisassociated = remoteDisassociated;
     if (!wasDisassociated) CGAssociateMouseAndMouseCursorPosition(false);
-    CGWarpMouseCursorPosition(CGPointMake(x, y));
+    CGWarpMouseCursorPosition(CGPointMake(gx, gy));
     if (!wasDisassociated) CGAssociateMouseAndMouseCursorPosition(true);
-    curX = x;
-    curY = y;
+    curX = gx;
+    curY = gy;
     hasPos = true;
   }
 
@@ -264,19 +336,36 @@ struct MacInjector : IInputInjector {
       lastClickY = curY;
     }
 
-    CGMouseButton btn = (which == 2) ? kCGMouseButtonRight
-                      : (which == 3) ? kCGMouseButtonCenter
-                                     : kCGMouseButtonLeft;
-    CGEventType type;
+    CGMouseButton btn = kCGMouseButtonLeft;
+    CGEventType type = down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp;
+    int otherBtnNum = -1;
     switch (which) {
-      case 2: type = down ? kCGEventRightMouseDown : kCGEventRightMouseUp; break;
-      case 3: type = down ? kCGEventOtherMouseDown : kCGEventOtherMouseUp; break;
-      default: type = down ? kCGEventLeftMouseDown : kCGEventLeftMouseUp; break;
+      case 2:
+        btn = kCGMouseButtonRight;
+        type = down ? kCGEventRightMouseDown : kCGEventRightMouseUp;
+        break;
+      case 3:
+        btn = kCGMouseButtonCenter;
+        type = down ? kCGEventOtherMouseDown : kCGEventOtherMouseUp;
+        otherBtnNum = 2;
+        break;
+      case 4:
+        btn = CGMouseButton(3);
+        type = down ? kCGEventOtherMouseDown : kCGEventOtherMouseUp;
+        otherBtnNum = 3;
+        break;
+      case 5:
+        btn = CGMouseButton(4);
+        type = down ? kCGEventOtherMouseDown : kCGEventOtherMouseUp;
+        otherBtnNum = 4;
+        break;
+      default:
+        break;
     }
     CGEventRef e = CGEventCreateMouseEvent(source, type, pt, btn);
     if (e) {
       CGEventSetIntegerValueField(e, kCGMouseEventClickState, clickCount);
-      if (which == 3) CGEventSetIntegerValueField(e, kCGMouseEventButtonNumber, 2);
+      if (otherBtnNum >= 0) CGEventSetIntegerValueField(e, kCGMouseEventButtonNumber, otherBtnNum);
       CGEventSetFlags(e, currentModFlagsLocked());
       CGEventPost(kCGHIDEventTap, e);
       CFRelease(e);
@@ -290,8 +379,9 @@ struct MacInjector : IInputInjector {
 
   void wheel(int dx, int dy) override {
     std::lock_guard<std::mutex> lk(mu);
-    // 1 notch == 3 lines in macOS line-unit scroll events.
-    CGEventRef e = CGEventCreateScrollWheelEvent(source, kCGScrollEventUnitLine, 2, dy * 3, dx * 3);
+    // Protocol convention: +dx = right, +dy = up.
+    // macOS CGEventCreateScrollWheelEvent axis2 positive = left, so negate dx!
+    CGEventRef e = CGEventCreateScrollWheelEvent(source, kCGScrollEventUnitLine, 2, dy * 3, -dx * 3);
     if (e) {
       CGEventSetFlags(e, currentModFlagsLocked());
       CGEventPost(kCGHIDEventTap, e);
@@ -299,7 +389,43 @@ struct MacInjector : IInputInjector {
     }
   }
 
+  void wheelSmooth(int dx120, int dy120) override {
+    std::lock_guard<std::mutex> lk(mu);
+    int py = int(std::lround(double(dy120) / 10.0));
+    int px = int(std::lround(double(-dx120) / 10.0));
+    if (py == 0 && dy120 != 0) py = (dy120 > 0) ? 1 : -1;
+    if (px == 0 && dx120 != 0) px = (-dx120 > 0) ? 1 : -1;
+    CGEventRef e = CGEventCreateScrollWheelEvent(source, kCGScrollEventUnitPixel, 2, py, px);
+    if (e) {
+      CGEventSetFlags(e, currentModFlagsLocked());
+      CGEventPost(kCGHIDEventTap, e);
+      CFRelease(e);
+    }
+  }
+
+  void injectMediaKeyLocked(int nxKeyType, bool down) {
+    @autoreleasepool {
+      NSInteger data1 = (NSInteger(nxKeyType) << 16) | (down ? 0x0A00 : 0x0B00);
+      NSEvent* ev = [NSEvent otherEventWithType:NSEventTypeSystemDefined
+                                       location:NSZeroPoint
+                                  modifierFlags:(down ? 0x0A00 : 0x0B00)
+                                      timestamp:0
+                                   windowNumber:0
+                                        context:nil
+                                        subtype:8
+                                          data1:data1
+                                          data2:-1];
+      CGEventRef cg = [ev CGEvent];
+      if (cg) CGEventPost(kCGHIDEventTap, cg);
+    }
+  }
+
   void keyLocked(uint16_t hidUsage, bool down) {
+    if (isMediaHid(hidUsage)) {
+      int nx = macMediaKeyFromHid(hidUsage);
+      if (nx >= 0) injectMediaKeyLocked(nx, down);
+      return;
+    }
     int vk = macVkFromHid(hidUsage);
     if (vk < 0) return;
     if (down) pressedKeys.insert(hidUsage);
@@ -311,7 +437,6 @@ struct MacInjector : IInputInjector {
     if (isModifierHid(hidUsage)) {
       CGEventSetType(e, kCGEventFlagsChanged);
     }
-    // Always set flags explicitly (including 0) so stale source flags don't leak.
     CGEventSetFlags(e, f);
     CGEventPost(kCGHIDEventTap, e);
     CFRelease(e);
@@ -320,6 +445,66 @@ struct MacInjector : IInputInjector {
   void key(uint16_t hidUsage, bool down) override {
     std::lock_guard<std::mutex> lk(mu);
     keyLocked(hidUsage, down);
+  }
+
+  void keyUnicode(uint32_t codepoint, bool down) override {
+    std::lock_guard<std::mutex> lk(mu);
+    UniChar chars[2];
+    UniCharCount len = 0;
+    if (codepoint <= 0xFFFF) {
+      chars[0] = UniChar(codepoint);
+      len = 1;
+    } else if (codepoint <= 0x10FFFF) {
+      uint32_t cp = codepoint - 0x10000;
+      chars[0] = UniChar(0xD800 + (cp >> 10));
+      chars[1] = UniChar(0xDC00 + (cp & 0x3FF));
+      len = 2;
+    } else {
+      return;
+    }
+    CGEventRef e = CGEventCreateKeyboardEvent(source, 0, down);
+    if (e) {
+      CGEventKeyboardSetUnicodeString(e, len, chars);
+      CGEventSetFlags(e, currentModFlagsLocked());
+      CGEventPost(kCGHIDEventTap, e);
+      CFRelease(e);
+    }
+  }
+
+  void wakeDisplay() override {
+    IOPMAssertionID aid = 0;
+    IOPMAssertionDeclareUserActivity(CFSTR("OpenSynergy remote control"), kIOPMUserActiveLocal, &aid);
+  }
+
+  void showSwitchCue(int x, int y) override {
+    MonitorRect vb = queryMacVirtualBounds();
+    double gx = double(vb.x + x);
+    double gy = double(vb.y + y);
+    CGRect mainB = CGDisplayBounds(CGMainDisplayID());
+    double mainH = mainB.size.height;
+    dispatch_async(dispatch_get_main_queue(), ^{
+      if (!NSApp) return;
+      double sz = 54.0;
+      double cocoaY = mainH - gy - sz * 0.5;
+      NSRect frame = NSMakeRect(gx - sz * 0.5, cocoaY, sz, sz);
+      NSWindow* w = [[NSWindow alloc] initWithContentRect:frame
+                                                styleMask:NSWindowStyleMaskBorderless
+                                                  backing:NSBackingStoreBuffered
+                                                    defer:NO];
+      w.opaque = NO;
+      w.backgroundColor = [NSColor clearColor];
+      w.ignoresMouseEvents = YES;
+      w.level = NSStatusWindowLevel;
+      w.hasShadow = NO;
+      w.collectionBehavior = NSWindowCollectionBehaviorCanJoinAllSpaces | NSWindowCollectionBehaviorTransient;
+      OsynCueView* v = [[[OsynCueView alloc] initWithFrame:NSMakeRect(0, 0, sz, sz)] autorelease];
+      w.contentView = v;
+      [w orderFrontRegardless];
+      dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(0.32 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [w orderOut:nil];
+        [w release];
+      });
+    });
   }
 
   void releaseAll() override {
@@ -339,12 +524,8 @@ struct MacCapture : IInputCapture {
   bool stopping = false;
   std::thread thread;
 
-  // Sub-pixel / continuous trackpad accumulators (accessed only on tap thread).
   double fracX = 0.0, fracY = 0.0;
-  double scrollAccumX = 0.0, scrollAccumY = 0.0;
   int64_t enterRemoteMs = 0;
-  // Tracks an in-flight re-center warp when macOS ignores disassociation in
-  // background, so any warp vector folded into kCGMouseEventDeltaX/Y is stripped.
   bool pendingWarp = false;
   double warpDx = 0.0, warpDy = 0.0;
   int64_t warpMs = 0;
@@ -371,6 +552,7 @@ struct MacCapture : IInputCapture {
       mask |= CGEventMaskBit(kCGEventRightMouseDown) | CGEventMaskBit(kCGEventRightMouseUp) | CGEventMaskBit(kCGEventRightMouseDragged);
       mask |= CGEventMaskBit(kCGEventOtherMouseDown) | CGEventMaskBit(kCGEventOtherMouseUp) | CGEventMaskBit(kCGEventOtherMouseDragged);
       mask |= CGEventMaskBit(kCGEventScrollWheel);
+      mask |= CGEventMaskBit(14);  // NX_SYSDEFINED (media keys)
 
       tap = CGEventTapCreate(kCGSessionEventTap, kCGHeadInsertEventTap, kCGEventTapOptionDefault, mask, tapCallback, this);
       if (!tap) {
@@ -390,9 +572,7 @@ struct MacCapture : IInputCapture {
         alreadyStopping = stopping;
       }
       startedPromise->set_value(true);
-      if (!alreadyStopping) {
-        CFRunLoopRun();
-      }
+      if (!alreadyStopping) CFRunLoopRun();
 
       {
         std::lock_guard<std::mutex> lk(rlMu);
@@ -427,7 +607,7 @@ struct MacCapture : IInputCapture {
   static bool modifierDownFromFlags(uint16_t hid, CGEventFlags flags) {
     auto checkPair = [&](CGEventFlags genericMask, uint64_t devThis, uint64_t devOther) -> bool {
       if ((flags & genericMask) == 0) return false;
-      if ((flags & (devThis | devOther)) == 0) return true;  // synthetic event without device bits
+      if ((flags & (devThis | devOther)) == 0) return true;
       return (flags & devThis) != 0;
     };
     switch (hid) {
@@ -454,6 +634,27 @@ struct MacCapture : IInputCapture {
       return event;
     }
 
+    // Media keys come through NX_SYSDEFINED (type 14), subtype 8.
+    if (int(type) == 14) {
+      if (!engine->isRemoteActive()) return event;
+      @autoreleasepool {
+        NSEvent* nsEv = [NSEvent eventWithCGEvent:event];
+        if (nsEv && nsEv.subtype == 8) {
+          NSInteger d1 = nsEv.data1;
+          int keyCode = int((d1 & 0xFFFF0000) >> 16);
+          int keyFlags = int(d1 & 0x0000FFFF);
+          int keyState = (keyFlags & 0xFF00) >> 8;  // 0x0A = down, 0x0B = up
+          if (keyState == 0x0A || keyState == 0x0B) {
+            uint16_t h = hidFromMacMediaKey(keyCode);
+            if (h != hid::kNone) {
+              if (engine->localKey(h, keyState == 0x0A)) return nullptr;
+            }
+          }
+        }
+      }
+      return event;
+    }
+
     switch (type) {
       case kCGEventKeyDown:
       case kCGEventKeyUp: {
@@ -469,7 +670,6 @@ struct MacCapture : IInputCapture {
         if (h == hid::kNone) return event;
         if (h == hid::kCapsLock) {
           if (!engine->isRemoteActive()) return event;
-          // macOS fires FlagsChanged once per CapsLock toggle; send press+release so remote toggles cleanly.
           engine->localKey(hid::kCapsLock, true);
           engine->localKey(hid::kCapsLock, false);
           return nullptr;
@@ -483,17 +683,15 @@ struct MacCapture : IInputCapture {
       case kCGEventLeftMouseDragged:
       case kCGEventRightMouseDragged:
       case kCGEventOtherMouseDragged: {
+        MonitorRect vb = queryMacVirtualBounds();
+        CGPoint p = CGEventGetLocation(event);
         if (engine->isRemoteActive()) {
-          // Use per-event hardware deltas (kCGMouseEventDeltaX/Y) rather than
-          // (p - parkPoint): CGWarpMouseCursorPosition is asynchronous, so
-          // subtracting parkPoint across queued events double-counts motion
-          // and causes runaway speed and reversed micro-adjustments.
           auto [px, py] = engine->parkPoint();
-          CGPoint p = CGEventGetLocation(event);
+          double gpx = double(vb.x + px);
+          double gpy = double(vb.y + py);
           double rawDx = CGEventGetDoubleValueField(event, kCGMouseEventDeltaX);
           double rawDy = CGEventGetDoubleValueField(event, kCGMouseEventDeltaY);
 
-          // Discard warp-polluted jump right after entering remote mode.
           if (nowMs() - cap->enterRemoteMs < kRemoteEnterGuardMs &&
               (std::abs(rawDx) > kMaxRemoteDeltaPx || std::abs(rawDy) > kMaxRemoteDeltaPx)) {
             cap->fracX = 0.0;
@@ -502,8 +700,6 @@ struct MacCapture : IInputCapture {
             return nullptr;
           }
 
-          // If a background re-center warp is in flight, strip its jump if
-          // macOS folded the warp displacement into this event's delta.
           if (cap->pendingWarp) {
             double remX = rawDx - cap->warpDx;
             double remY = rawDy - cap->warpDy;
@@ -513,14 +709,11 @@ struct MacCapture : IInputCapture {
               rawDx = remX;
               rawDy = remY;
               cap->pendingWarp = false;
-            } else if (std::abs(p.x - double(px)) < 40.0 && std::abs(p.y - double(py)) < 40.0) {
-              // Warp landed cleanly without contaminating kCGMouseEventDeltaX/Y.
+            } else if (std::abs(p.x - gpx) < 40.0 && std::abs(p.y - gpy) < 40.0) {
               cap->pendingWarp = false;
             } else {
-              // Still processing pre-warp queued events; keep expected warp
-              // vector aligned with the latest cursor position.
-              cap->warpDx = double(px) - p.x;
-              cap->warpDy = double(py) - p.y;
+              cap->warpDx = gpx - p.x;
+              cap->warpDy = gpy - p.y;
             }
           }
 
@@ -535,14 +728,13 @@ struct MacCapture : IInputCapture {
           if (dx != 0 || dy != 0) engine->localMouseDelta(dx, dy);
 
           if (engine->isRemoteActive()) {
-            // While hidden, keep the cursor inside a safe center box so it
-            // never hits macOS screen edges, Dock, Menu Bar, or Hot Corners
-            // when OpenSynergy is in the background.
             auto [curPx, curPy] = engine->parkPoint();
-            double distX = p.x - double(curPx);
-            double distY = p.y - double(curPy);
+            double cgpx = double(vb.x + curPx);
+            double cgpy = double(vb.y + curPy);
+            double distX = p.x - cgpx;
+            double distY = p.y - cgpy;
             double maxDrift = std::max(kRecenterMinDriftPx,
-                                       std::min(double(curPx), double(curPy)) * 0.35);
+                                       std::min(double(vb.w), double(vb.h)) * 0.2);
             if ((!cap->pendingWarp || nowMs() - cap->warpMs > 150) &&
                 (std::abs(distX) > maxDrift || std::abs(distY) > maxDrift)) {
               cap->pendingWarp = true;
@@ -550,7 +742,7 @@ struct MacCapture : IInputCapture {
               cap->warpDy = -distY;
               cap->warpMs = nowMs();
               CGAssociateMouseAndMouseCursorPosition(false);
-              CGWarpMouseCursorPosition(CGPointMake(curPx, curPy));
+              CGWarpMouseCursorPosition(CGPointMake(cgpx, cgpy));
             }
           } else {
             cap->fracX = 0.0;
@@ -562,8 +754,9 @@ struct MacCapture : IInputCapture {
         cap->fracX = 0.0;
         cap->fracY = 0.0;
         cap->pendingWarp = false;
-        CGPoint p = CGEventGetLocation(event);
-        bool consumed = engine->localMouseMove(int(std::floor(p.x)), int(std::floor(p.y)));
+        int relX = int(std::floor(p.x)) - vb.x;
+        int relY = int(std::floor(p.y)) - vb.y;
+        bool consumed = engine->localMouseMove(relX, relY);
         if (!consumed) return event;
         if (engine->isRemoteActive()) cap->enterRemoteMs = nowMs();
         return nullptr;
@@ -577,36 +770,31 @@ struct MacCapture : IInputCapture {
       case kCGEventOtherMouseDown:
       case kCGEventOtherMouseUp: {
         int64_t btnNum = CGEventGetIntegerValueField(event, kCGMouseEventButtonNumber);
-        if (btnNum == 2) {
-          return engine->localMouseButton(3, type == kCGEventOtherMouseDown) ? nullptr : event;
-        }
+        bool down = (type == kCGEventOtherMouseDown);
+        if (btnNum == 2) return engine->localMouseButton(3, down) ? nullptr : event;
+        if (btnNum == 3) return engine->localMouseButton(4, down) ? nullptr : event;
+        if (btnNum == 4) return engine->localMouseButton(5, down) ? nullptr : event;
         return engine->isRemoteActive() ? nullptr : event;
       }
       case kCGEventScrollWheel: {
-        if (!engine->isRemoteActive()) {
-          cap->scrollAccumX = 0.0;
-          cap->scrollAccumY = 0.0;
-          return event;
-        }
+        if (!engine->isRemoteActive()) return event;
         bool continuous = CGEventGetIntegerValueField(event, kCGScrollWheelEventIsContinuous) != 0;
-        int dx = 0, dy = 0;
         if (continuous) {
-          // Trackpad / Magic Mouse smooth scroll: accumulate points into notches.
-          constexpr double kPointsPerNotch = 12.0;
-          cap->scrollAccumY += CGEventGetDoubleValueField(event, kCGScrollWheelEventPointDeltaAxis1);
-          cap->scrollAccumX += CGEventGetDoubleValueField(event, kCGScrollWheelEventPointDeltaAxis2);
-          dy = int(std::trunc(cap->scrollAccumY / kPointsPerNotch));
-          dx = int(std::trunc(cap->scrollAccumX / kPointsPerNotch));
-          cap->scrollAccumY -= dy * kPointsPerNotch;
-          cap->scrollAccumX -= dx * kPointsPerNotch;
+          // Trackpad / Magic Mouse smooth scroll: send high-res 1/120th notch deltas.
+          // Negate Axis 2 so wire convention is +dx = right!
+          double ptY = CGEventGetDoubleValueField(event, kCGScrollWheelEventPointDeltaAxis1);
+          double ptX = -CGEventGetDoubleValueField(event, kCGScrollWheelEventPointDeltaAxis2);
+          int dy120 = int(std::lround(ptY * 10.0));
+          int dx120 = int(std::lround(ptX * 10.0));
+          if (dx120 != 0 || dy120 != 0) engine->localMouseWheelSmooth(dx120, dy120);
         } else {
           int64_t rawY = CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis1);
-          int64_t rawX = CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis2);
-          // Discrete wheel: clamp large macOS accelerated line deltas to smooth notch steps.
-          dy = int(std::max<int64_t>(-5, std::min<int64_t>(5, rawY)));
-          dx = int(std::max<int64_t>(-5, std::min<int64_t>(5, rawX)));
+          // Negate Axis 2 so wire convention is +dx = right (matches Windows WM_MOUSEHWHEEL)!
+          int64_t rawX = -CGEventGetIntegerValueField(event, kCGScrollWheelEventDeltaAxis2);
+          int dy = int(std::max<int64_t>(-5, std::min<int64_t>(5, rawY)));
+          int dx = int(std::max<int64_t>(-5, std::min<int64_t>(5, rawX)));
+          engine->localMouseWheel(dx, dy);
         }
-        engine->localMouseWheel(dx, dy);
         return nullptr;
       }
       default:

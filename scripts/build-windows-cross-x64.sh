@@ -13,7 +13,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
-VERSION="${VERSION:-0.0.1}"
+VERSION="${VERSION:-0.1.0}"
 BUILD_DIR="build-win-cross-x64"
 DIST="dist"
 JOBS="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"

@@ -1,6 +1,8 @@
 #pragma once
 #include "Clipboard.h"
 #include "Config.h"
+#include "Crypto.h"
+#include "Discovery.h"
 #include "Layout.h"
 #include "Net.h"
 #include "Platform.h"
@@ -15,6 +17,28 @@
 
 namespace osyn {
 
+// Unknown or untrusted client awaiting one-click host approval in GUI (P2).
+struct PendingClientRequest {
+  std::string name;
+  std::string ip;
+  std::string fingerprint;
+  int screenW = 1920;
+  int screenH = 1080;
+  bool unknownScreen = true;
+  bool untrustedKey = false;
+  int64_t requestedAtMs = 0;
+};
+
+// Metadata of a lazy clipboard offer waiting to be pulled on demand (P2).
+struct PendingClipOffer {
+  bool available = false;
+  uint32_t metaId = 0;
+  uint64_t totalBytes = 0;
+  uint8_t flags = 0;
+  std::string from;
+  std::string summary;
+};
+
 class Engine {
  public:
   explicit Engine(AppConfig cfg);
@@ -28,36 +52,59 @@ class Engine {
   bool captureActive() const { return captureOk_.load(std::memory_order_acquire); }
   bool permissionOk() const { return permissionOk_.load(std::memory_order_acquire); }
   bool isRemoteActive() const { return remoteActive_.load(std::memory_order_acquire); }
+  bool isScreenLocked() const { return screenLocked_.load(std::memory_order_acquire); }
+  void setScreenLocked(bool locked);
   int boundPort() const { return listener_ ? listener_->boundPort() : cfg_.port; }
   bool connected() const;
+  bool connectionEncrypted() const;
+  std::string localFingerprint() const { return identity_.fingerprint(); }
+  std::string activePairingPin() const;
+  std::string peerFingerprint(const std::string& clientName = "") const;
+
   std::vector<std::string> connectedClients() const;
   std::string activeScreen() const;  // "" = this machine is the active (host) screen
   std::pair<int, int> parkPoint() const;
-  // Where the host's real cursor must sit right now: the park point while a
-  // client is controlled, otherwise the last host cursor position.
   std::pair<int, int> localCursorTarget() const;
   std::vector<ScreenRect> screensSnapshot() const;
   void updateScreens(const std::vector<ScreenRect>& screens);
+
+  // Live runtime controls (P1/P2):
+  void switchToScreen(const std::string& name);
+  void returnToHost();
+  void setClipboardSyncLive(bool enabled);
+  void cancelClipboardTransfer();
+  ClipTransferProgress clipboardProgress() const;
+  PendingClipOffer pendingClipboardOffer() const;
+  void pullPendingClipboard();
+
+  // Discovery & One-click client approval (P2):
+  std::vector<DiscoveredServer> discoveredServers() const;
+  void refreshDiscovery();
+  std::vector<PendingClientRequest> pendingClientRequests() const;
+  bool approvePendingClient(const std::string& name, bool trustKey = true);
+  void rejectPendingClient(const std::string& name);
+
   AppConfig& config() { return cfg_; }
   const AppConfig& config() const { return cfg_; }
   NullInjector* nullInjector() { return dynamic_cast<NullInjector*>(injector_.get()); }
   NullClipboard* nullClipboard() { return dynamic_cast<NullClipboard*>(clipboard_.get()); }
 
   // Local input entry points (called by platform capture, and by tests/demo).
-  // Coordinates are host-screen pixels (top-left origin, y down).
-  // Return true when the event was consumed (forwarded, not applied locally).
   bool localMouseMove(int x, int y);
-  // Relative mouse movement entry point used while controlling a remote client
-  // (macOS disassociated delta / Windows WH_MOUSE_LL relative delta).
   bool localMouseDelta(int dx, int dy);
   bool localMouseButton(int button, bool down);
   bool localMouseWheel(int dx, int dy);
+  bool localMouseWheelSmooth(int dx120, int dy120);
   bool localKey(uint16_t hid, bool down);
+  bool localKeyUnicode(uint32_t codepoint, bool down);
 
  private:
   struct ClientInfo {
     std::shared_ptr<TcpConnection> conn;
     std::string name;
+    std::string ip;
+    std::string fingerprint;
+    bool encrypted = false;
     int64_t lastSeenMs = 0;
   };
   struct ClientWorker {
@@ -70,11 +117,28 @@ class Engine {
     TransitionKind kind = TransitionKind::None;
     int x = 0, y = 0;
   };
-  // Work items for the clipboard worker thread (see EngineClipboard.cpp).
   struct ClipEvent {
-    enum Kind { Deliver, ClientLeave, Remote, ClientConnected, ClientGone } kind = Deliver;
-    std::string name;                               // client screen name (server role)
-    std::shared_ptr<std::vector<uint8_t>> blob;     // Remote: serialized content
+    enum Kind {
+      Deliver,
+      ClientLeave,
+      RemoteBlob,
+      RemoteContent,
+      RemoteMeta,
+      PeerRequest,
+      PullOffer,
+      ClientConnected,
+      ClientGone,
+      DragFiles,
+    } kind = Deliver;
+    std::string name;
+    std::shared_ptr<std::vector<uint8_t>> blob;
+    std::shared_ptr<ClipboardContent> content;
+    uint32_t metaId = 0;
+    uint64_t totalBytes = 0;
+    uint8_t flags = 0;
+    std::string summary;
+    std::vector<std::string> dragPaths;
+    int dropX = 0, dropY = 0;
   };
 
   void acceptLoop();
@@ -84,7 +148,7 @@ class Engine {
   void connectLoop();                                        // client role (reconnect)
   void heartbeatLoop();
   void onClientDisconnected(const std::string& name, const std::shared_ptr<TcpConnection>& conn);
-  bool dispatchClientFrame(const Frame& f);                  // client role: inject; false = Bye/close
+  bool dispatchClientFrame(const Frame& f, ClipStreamDecoder& streamDec, ClipStreamDecoder& dragDec);
   bool sendTo(const std::string& screenName, MsgType t, const std::vector<uint8_t>& payload);
   void broadcast(MsgType t, const std::vector<uint8_t>& payload);
   void switchToClientLocked(const std::string& name, int virtualX, int virtualY, TransitionAction& act);
@@ -93,31 +157,54 @@ class Engine {
   void executeTransition(const TransitionAction& act);
   void releaseAllLocked();
   std::pair<int, int> parkPointLocked() const;
+  bool handleServerHotkeyLocked(uint16_t hid, bool down, TransitionAction& act);
+  bool checkEdgeGuardsLocked(const ScreenRect& host, int x, int y, Direction dir);
+  void sendLocalGeometry(const std::shared_ptr<TcpConnection>& conn);
+  void handleScreenGeometryFrame(const Frame& f, const std::string& clientName);
 
-  // Clipboard sync (EngineClipboard.cpp).
+  // Clipboard & Drag-Drop sync (EngineClipboard.cpp).
   void clipboardLoop();
   void postClipEvent(ClipEvent ev);
   void onClipboardChunk(const Frame& f, ClipAssembler& assembler, const std::string& origin);
-  bool sendClipboardBlob(const std::shared_ptr<TcpConnection>& conn, const std::vector<uint8_t>& blob);
+  void onClipboardStreamFrame(const Frame& f, ClipStreamDecoder& dec, const std::string& origin);
+  void onDragDropFrame(const Frame& f, ClipStreamDecoder& dec);
+  bool sendClipboardStream(const std::shared_ptr<TcpConnection>& conn, const ClipboardContent& content,
+                           const std::string& peerName, uint64_t& outHash);
+  bool sendDragDropFiles(const std::shared_ptr<TcpConnection>& conn, const std::vector<std::string>& paths,
+                         const std::string& peerName, int dropX, int dropY);
+  void updateClipProgress(bool active, bool sending, const std::string& peer,
+                          const std::string& summary, uint64_t done, uint64_t total);
   size_t clipMaxBytes() const;
 
   AppConfig cfg_;
+  crypto::KeyPair identity_;
+  std::string runtimePin_;
   std::unique_ptr<IScreenInfo> screen_;
   std::unique_ptr<IInputInjector> injector_;
   std::unique_ptr<IInputCapture> capture_;
   std::unique_ptr<IClipboard> clipboard_;
+  LanDiscovery discovery_;
+
   std::thread clipThread_;
   std::mutex clipMu_;
   std::deque<ClipEvent> clipEvents_;
   std::atomic<bool> clipRunning_{false};
+  std::atomic<bool> clipEnabledLive_{true};
+  std::atomic<bool> clipCancelFlag_{false};
   uint32_t clipNextId_ = 0;  // clipboard worker thread only
+  mutable std::mutex clipProgressMu_;
+  ClipTransferProgress clipProgress_;
+  PendingClipOffer pendingOffer_;
 
   std::atomic<bool> running_{false};
   std::atomic<bool> captureOk_{false};
   std::atomic<bool> permissionOk_{true};
   std::atomic<bool> remoteActive_{false};
+  std::atomic<bool> screenLocked_{false};
   std::shared_ptr<TcpConnection> listener_;
   std::shared_ptr<TcpConnection> serverConn_;  // client role
+  std::string serverFingerprint_;
+  bool serverEncrypted_ = false;
   mutable std::mutex serverConnMu_;
 
   std::thread acceptThread_, netThread_, heartbeatThread_;
@@ -126,15 +213,28 @@ class Engine {
 
   mutable std::mutex clientsMu_;
   std::map<std::string, ClientInfo> clients_;  // server role, by screen name
+  mutable std::mutex pendingMu_;
+  std::map<std::string, PendingClientRequest> pendingClients_;
 
   mutable std::mutex stateMu_;
-  std::string active_;              // server role: "" = host, else client screen name
-  int virtualX_ = 0, virtualY_ = 0; // server role: cursor pos in layout coords
-  std::set<uint16_t> pressedKeys_;
+  std::string active_;                        // server role: "" = host, else client screen name
+  int virtualX_ = 0, virtualY_ = 0;           // server role: cursor pos in layout coords
+  double scaleFracX_ = 0.0, scaleFracY_ = 0.0;// fractional delta accumulator for mouseScale
+  std::set<uint16_t> hostHeldKeys_;           // physical keys currently held on host (for hotkeys/mod guards)
+  std::map<uint16_t, uint16_t> pressedKeys_;  // physical HID -> remapped HID sent to active client
   std::set<int> pressedButtons_;
-  int64_t lastFrameMs_ = 0;         // client role: last frame received from server
-  int64_t lastReturnToHostMs_ = 0;  // server role: anti-bounce guard after returning to host
-  int64_t lastEnterClientMs_ = 0;   // server role: anti-bounce guard after entering a client
+  int64_t lastFrameMs_ = 0;                   // client role: last frame received from server
+  int64_t lastReturnToHostMs_ = 0;
+  int64_t lastEnterClientMs_ = 0;
+  // Edge switch delay / double-tap tracking
+  Direction edgeDwellDir_ = Direction::None;
+  int64_t edgeDwellStartMs_ = 0;
+  Direction doubleTapDir_ = Direction::None;
+  int64_t doubleTapFirstMs_ = 0;
+  bool doubleTapLeftEdge_ = false;
+  // Last reported client virtual geometry (to detect hot monitor/resolution changes)
+  MonitorRect lastReportedBounds_{0, 0, 0, 0, true};
+  size_t lastReportedMonCount_ = 0;
 };
 
 int64_t nowMs();

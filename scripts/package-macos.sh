@@ -1,14 +1,22 @@
 #!/bin/sh
-# Build the macOS arm64 release bundle and zip it for distribution.
+# Build the macOS release bundle (arm64 by default, or Universal with UNIVERSAL=1) and zip it.
 set -eu
 cd "$(dirname "$0")/.."
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+VERSION="${VERSION:-0.1.0}"
+UNIV_FLAG="OFF"
+ARCH_TAG="arm64"
+if [ "${UNIVERSAL:-0}" = "1" ]; then
+  UNIV_FLAG="ON"
+  ARCH_TAG="universal"
+fi
+cmake -S . -B build -DCMAKE_BUILD_TYPE=Release -DOPEN_SYNC_MACOS_UNIVERSAL="$UNIV_FLAG"
 cmake --build build -j
 ./build/synergy-tests
 codesign --force --deep --sign - build/OpenSynergy.app
 mkdir -p dist
-rm -rf dist/OpenSynergy.app dist/OpenSynergy-macOS-arm64.zip
+OUTZIP="dist/OpenSynergy-${VERSION}-macOS-${ARCH_TAG}.zip"
+rm -rf dist/OpenSynergy.app "$OUTZIP"
 ditto build/OpenSynergy.app dist/OpenSynergy.app
-ditto -c -k --keepParent build/OpenSynergy.app dist/OpenSynergy-macOS-arm64.zip
-echo "Wrote dist/OpenSynergy-macOS-arm64.zip and dist/OpenSynergy.app"
-echo "Note: bundle is ad-hoc signed. Enable OpenSynergy under System Settings > Privacy & Security > Accessibility (for both Server and Client)."
+ditto -c -k --keepParent build/OpenSynergy.app "$OUTZIP"
+shasum -a 256 "$OUTZIP"
+echo "Wrote $OUTZIP and dist/OpenSynergy.app"

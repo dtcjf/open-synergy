@@ -356,10 +356,15 @@ void updateScreenSizePreserveAdjacency(std::vector<ScreenRect>& screens,
     shiftChain(tidx, Direction::Right, dw, 0);
     shiftChain(tidx, Direction::Down, 0, dh);
   } else {
-    // Check if this client was anchored to the Left or Above another screen (prefer host).
+    // Anchor to Right/Down ONLY if attached directly to Host on that side, or not
+    // already anchored on Left/Up (so in `Host | ClientA | ClientB`, resizing ClientA
+    // keeps ClientA flush with Host and pushes ClientB outward rather than overlapping Host).
+    bool hasLeft = false, hasUp = false;
     bool anchoredRight = false, anchoredDown = false;
     size_t anchorRightIdx = tidx, anchorDownIdx = tidx;
     for (auto& l : links) {
+      if (l.from == tidx && l.dir == Direction::Left) hasLeft = true;
+      if (l.from == tidx && l.dir == Direction::Up) hasUp = true;
       if (l.from == tidx && l.dir == Direction::Right) {
         if (!anchoredRight || screens[l.to].isHost) { anchoredRight = true; anchorRightIdx = l.to; }
       }
@@ -367,14 +372,16 @@ void updateScreenSizePreserveAdjacency(std::vector<ScreenRect>& screens,
         if (!anchoredDown || screens[l.to].isHost) { anchoredDown = true; anchorDownIdx = l.to; }
       }
     }
-    if (anchoredRight) {
+    bool anchorOnRight = anchoredRight && (screens[anchorRightIdx].isHost || !hasLeft);
+    bool anchorOnDown = anchoredDown && (screens[anchorDownIdx].isHost || !hasUp);
+    if (anchorOnRight) {
       // Target is to the left of anchor: keep target's right edge flush with anchor's left edge.
       t.x = screens[anchorRightIdx].x - newW;
       shiftChain(tidx, Direction::Left, -dw, 0);
     } else {
       shiftChain(tidx, Direction::Right, dw, 0);
     }
-    if (anchoredDown) {
+    if (anchorOnDown) {
       // Target is above anchor: keep target's bottom edge flush with anchor's top edge.
       t.y = screens[anchorDownIdx].y - newH;
       shiftChain(tidx, Direction::Up, 0, -dh);

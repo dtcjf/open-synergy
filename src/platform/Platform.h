@@ -20,20 +20,39 @@ struct IScreenInfo {
   virtual ~IScreenInfo() = default;
   virtual int width() const = 0;
   virtual int height() const = 0;
-  virtual bool cursorPos(int& x, int& y) const = 0;  // host screen coords, top-left origin
+  virtual bool cursorPos(int& x, int& y) const = 0;  // virtual desktop coords, top-left origin
+  // Multi-monitor geometry (P2). Defaults to single primary monitor at (0,0).
+  virtual MonitorRect virtualBounds() const { return MonitorRect{0, 0, width(), height(), true}; }
+  virtual std::vector<MonitorRect> monitors() const { return {virtualBounds()}; }
 };
 
 struct IInputInjector {
   virtual ~IInputInjector() = default;
-  virtual void moveTo(int x, int y) = 0;                 // absolute, this screen's pixel coords
-  virtual void button(int which, bool down) = 0;         // 1=left 2=right 3=middle
-  virtual void wheel(int dx, int dy) = 0;                // notches
+  virtual void moveTo(int x, int y) = 0;                 // absolute, virtual-bounds-relative pixels
+  virtual void button(int which, bool down) = 0;         // 1=left 2=right 3=middle 4=x1 5=x2
+  virtual void wheel(int dx, int dy) = 0;                // notches (+right, +up)
+  virtual void wheelSmooth(int dx120, int dy120) {       // 1/120th notch high-res scroll
+    int nx = dx120 / 120;
+    int ny = dy120 / 120;
+    if (nx == 0 && dx120 != 0) nx = (dx120 > 0) ? 1 : -1;
+    if (ny == 0 && dy120 != 0) ny = (dy120 > 0) ? 1 : -1;
+    if (nx != 0 || ny != 0) wheel(nx, ny);
+  }
   virtual void key(uint16_t hid, bool down) = 0;
+  virtual void keyUnicode(uint32_t codepoint, bool down) { (void)codepoint; (void)down; }
   virtual void releaseAll() = 0;
-  virtual void warpLocal(int x, int y) { moveTo(x, y); }  // server-side parking/return warp
-  // Server-side remote capture transitions (e.g. macOS disassociates cursor while remote).
+  virtual void warpLocal(int x, int y) { moveTo(x, y); }
+  // Server-side remote capture transitions (hide + park cursor while controlling client).
   virtual void beginRemoteCapture(int parkX, int parkY) { warpLocal(parkX, parkY); }
   virtual void endRemoteCapture(int returnX, int returnY) { warpLocal(returnX, returnY); }
+  // Wake display/screensaver when focus enters this client (P2).
+  virtual void wakeDisplay() {}
+  // Brief visual highlight at cursor entry point (P3).
+  virtual void showSwitchCue(int x, int y) { (void)x; (void)y; }
+  // Notify user / OS after cross-machine drag-and-drop files arrive (P3).
+  virtual void notifyDroppedFiles(const std::vector<std::string>& paths, int x, int y) {
+    (void)paths; (void)x; (void)y;
+  }
   // Verify OS permissions for injection (e.g. macOS Accessibility for client).
   virtual bool checkPermission(std::string& reason) const { (void)reason; return true; }
 };
@@ -48,20 +67,29 @@ struct IInputCapture {
 // clipboard worker thread (Windows needs a thread-affine owner window).
 struct IClipboard {
   virtual ~IClipboard() = default;
-  // Cheap counter that changes whenever the clipboard content changes.
   virtual uint64_t changeCount() = 0;
-  // Snapshot supported content (text / image / files). `note` receives a
-  // human-readable reason when something was skipped (e.g. over maxBytes).
   virtual bool read(ClipboardContent& out, size_t maxBytes, std::string& note) = 0;
-  // Replace the clipboard with `in` (files are written to a local folder first).
+  // Streaming-friendly read: may populate `out.filePaths` without loading files into RAM,
+  // and respects per-type filters. Default delegates to `read`.
+  virtual bool readFiltered(ClipboardContent& out, size_t maxBytes,
+                            bool allowText, bool allowImage, bool allowFiles,
+                            std::string& note) {
+    if (!read(out, maxBytes, note)) return false;
+    if (!allowText) out.text.clear();
+    if (!allowImage) out.image.clear();
+    if (!allowFiles) { out.files.clear(); out.filePaths.clear(); }
+    return !out.empty();
+  }
   virtual bool write(const ClipboardContent& in, std::string& note) = 0;
-  // Wait up to timeoutMs, servicing platform messages (Windows clipboard owner).
+  // Directory where streaming decoder writes received files ("" = keep in-memory, for tests).
+  virtual std::string receiveRoot() const { return defaultClipboardReceiveRoot(); }
+  // Optional: query files currently being dragged with the mouse (for cross-machine Drag & Drop).
+  virtual bool readDragFiles(std::vector<std::string>& paths) { (void)paths; return false; }
   virtual void pump(int timeoutMs) { std::this_thread::sleep_for(std::chrono::milliseconds(timeoutMs)); }
-  // Release thread-affine resources; called on the worker thread before it exits.
   virtual void threadShutdown() {}
 };
 
-// Factories implemented per platform (macOS / Windows) plus the null backend.
+// Factories implemented per platform (macOS / Windows / Linux) plus the null backend.
 std::unique_ptr<IScreenInfo> createScreenInfo(Backend backend, int fallbackW, int fallbackH);
 std::unique_ptr<IInputInjector> createInjector(Backend backend);
 std::unique_ptr<IInputCapture> createCapture(Backend backend, Engine& engine);
@@ -84,14 +112,23 @@ class NullClipboard : public IClipboard {
     ++remoteWrites_;
     return true;
   }
+  std::string receiveRoot() const override { return ""; }  // decode into memory for test inspection
+  bool readDragFiles(std::vector<std::string>& paths) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (dragPaths_.empty()) return false;
+    paths = dragPaths_;
+    return true;
+  }
   void pump(int timeoutMs) override { std::this_thread::sleep_for(std::chrono::milliseconds(std::min(timeoutMs, 10))); }
-  // Simulate the user copying something on this machine.
   void setLocal(const ClipboardContent& c) { std::lock_guard<std::mutex> lk(mu_); content_ = c; ++seq_; }
+  void setDragPaths(const std::vector<std::string>& p) { std::lock_guard<std::mutex> lk(mu_); dragPaths_ = p; }
   ClipboardContent content() const { std::lock_guard<std::mutex> lk(mu_); return content_; }
   int remoteWrites() const { std::lock_guard<std::mutex> lk(mu_); return remoteWrites_; }
+
  private:
   mutable std::mutex mu_;
   ClipboardContent content_;
+  std::vector<std::string> dragPaths_;
   uint64_t seq_ = 0;
   int remoteWrites_ = 0;
 };
@@ -99,35 +136,89 @@ class NullClipboard : public IClipboard {
 // Recording injector used by the null backend and tests.
 class NullInjector : public IInputInjector {
  public:
-  void moveTo(int x, int y) override { moves_.push_back({x, y}); }
+  void moveTo(int x, int y) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    moves_.push_back({x, y});
+  }
   void button(int which, bool down) override {
+    std::lock_guard<std::mutex> lk(mu_);
     buttons_.push_back({which, down});
     if (down) pressedButtons_.insert(which); else pressedButtons_.erase(which);
   }
-  void wheel(int dx, int dy) override { wheels_.push_back({dx, dy}); }
+  void wheel(int dx, int dy) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    wheels_.push_back({dx, dy});
+  }
+  void wheelSmooth(int dx120, int dy120) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    smoothWheels_.push_back({dx120, dy120});
+  }
   void key(uint16_t hid, bool down) override {
+    std::lock_guard<std::mutex> lk(mu_);
     keys_.push_back({hid, down});
     if (down) pressedKeys_.insert(hid); else pressedKeys_.erase(hid);
   }
-  void releaseAll() override { pressedKeys_.clear(); pressedButtons_.clear(); ++releaseAllCount_; }
-  void warpLocal(int x, int y) override { warps_.push_back({x, y}); }
+  void keyUnicode(uint32_t cp, bool down) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    unicodeKeys_.push_back({cp, down});
+  }
+  void releaseAll() override {
+    std::lock_guard<std::mutex> lk(mu_);
+    pressedKeys_.clear();
+    pressedButtons_.clear();
+    ++releaseAllCount_;
+  }
+  void warpLocal(int x, int y) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    warps_.push_back({x, y});
+  }
+  void wakeDisplay() override {
+    std::lock_guard<std::mutex> lk(mu_);
+    ++wakeCount_;
+  }
+  void showSwitchCue(int x, int y) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    ++switchCueCount_;
+    lastCue_ = {x, y};
+  }
+  void notifyDroppedFiles(const std::vector<std::string>& paths, int x, int y) override {
+    std::lock_guard<std::mutex> lk(mu_);
+    droppedFiles_ = paths;
+    lastDropPos_ = {x, y};
+  }
 
-  const std::vector<std::pair<int,int>>& moves() const { return moves_; }
-  const std::vector<std::pair<int,int>>& warps() const { return warps_; }
-  const std::vector<std::pair<uint16_t,bool>>& keys() const { return keys_; }
-  const std::vector<std::pair<int,bool>>& buttons() const { return buttons_; }
-  const std::vector<std::pair<int,int>>& wheels() const { return wheels_; }
-  bool keyDown(uint16_t h) const { return pressedKeys_.count(h) != 0; }
-  bool buttonDown(int b) const { return pressedButtons_.count(b) != 0; }
-  int releaseAllCount() const { return releaseAllCount_; }
-  void clearRecords() { moves_.clear(); warps_.clear(); keys_.clear(); buttons_.clear(); wheels_.clear(); }
+  std::vector<std::pair<int, int>> moves() const { std::lock_guard<std::mutex> lk(mu_); return moves_; }
+  std::vector<std::pair<int, int>> warps() const { std::lock_guard<std::mutex> lk(mu_); return warps_; }
+  std::vector<std::pair<uint16_t, bool>> keys() const { std::lock_guard<std::mutex> lk(mu_); return keys_; }
+  std::vector<std::pair<uint32_t, bool>> unicodeKeys() const { std::lock_guard<std::mutex> lk(mu_); return unicodeKeys_; }
+  std::vector<std::pair<int, bool>> buttons() const { std::lock_guard<std::mutex> lk(mu_); return buttons_; }
+  std::vector<std::pair<int, int>> wheels() const { std::lock_guard<std::mutex> lk(mu_); return wheels_; }
+  std::vector<std::pair<int, int>> smoothWheels() const { std::lock_guard<std::mutex> lk(mu_); return smoothWheels_; }
+  bool keyDown(uint16_t h) const { std::lock_guard<std::mutex> lk(mu_); return pressedKeys_.count(h) != 0; }
+  bool buttonDown(int b) const { std::lock_guard<std::mutex> lk(mu_); return pressedButtons_.count(b) != 0; }
+  int releaseAllCount() const { std::lock_guard<std::mutex> lk(mu_); return releaseAllCount_; }
+  int wakeCount() const { std::lock_guard<std::mutex> lk(mu_); return wakeCount_; }
+  int switchCueCount() const { std::lock_guard<std::mutex> lk(mu_); return switchCueCount_; }
+  std::vector<std::string> droppedFiles() const { std::lock_guard<std::mutex> lk(mu_); return droppedFiles_; }
+  void clearRecords() {
+    std::lock_guard<std::mutex> lk(mu_);
+    moves_.clear(); warps_.clear(); keys_.clear(); unicodeKeys_.clear();
+    buttons_.clear(); wheels_.clear(); smoothWheels_.clear(); droppedFiles_.clear();
+  }
+
  private:
-  std::vector<std::pair<int,int>> moves_, warps_, wheels_;
-  std::vector<std::pair<uint16_t,bool>> keys_;
-  std::vector<std::pair<int,bool>> buttons_;
+  mutable std::mutex mu_;
+  std::vector<std::pair<int, int>> moves_, warps_, wheels_, smoothWheels_;
+  std::vector<std::pair<uint16_t, bool>> keys_;
+  std::vector<std::pair<uint32_t, bool>> unicodeKeys_;
+  std::vector<std::pair<int, bool>> buttons_;
   std::set<uint16_t> pressedKeys_;
   std::set<int> pressedButtons_;
+  std::vector<std::string> droppedFiles_;
+  std::pair<int, int> lastCue_{0, 0}, lastDropPos_{0, 0};
   int releaseAllCount_ = 0;
+  int wakeCount_ = 0;
+  int switchCueCount_ = 0;
 };
 
 class NullScreenInfo : public IScreenInfo {
@@ -136,7 +227,8 @@ class NullScreenInfo : public IScreenInfo {
   int width() const override { return w_; }
   int height() const override { return h_; }
   bool cursorPos(int& x, int& y) const override { x = w_ / 2; y = h_ / 2; return true; }
- private: int w_, h_;
+ private:
+  int w_, h_;
 };
 
 class NullCapture : public IInputCapture {

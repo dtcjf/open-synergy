@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="packaging/assets/OpenSynergy-logo.png" width="128" height="128" alt="OpenSynergy Logo">
+</p>
+
 # OpenSynergy
 
 [English](README.md) | [简体中文](README.zh-CN.md)
@@ -6,7 +10,7 @@
 
 OpenSynergy 是一款轻量级、开源的局域网键鼠共享工具（软件 KVM）。把一套物理键盘鼠标接在主机上，即可用它控制多台 macOS 与 Windows 电脑：光标移动到共享屏幕边缘时，焦点自动切换到相邻电脑。
 
-本项目是采用 C++17 从零实现的独立项目，复刻 Synergy 风格的核心功能集，不依赖第三方库。当前版本：**0.0.1（MVP）**。
+本项目是采用 C++17 从零实现的独立项目，复刻 Synergy 风格的核心功能集，不依赖第三方库。当前版本：**0.1.0**。
 
 ## 目录
 
@@ -26,21 +30,23 @@ OpenSynergy 是一款轻量级、开源的局域网键鼠共享工具（软件 K
 
 ## 功能
 
-- **键鼠共享** —— 转发鼠标移动、点击、拖拽、滚轮，以及键盘全键（含修饰键组合）。
-- **可视化布局与边缘切换** —— 在画布上围绕主机排列各屏幕方块：拖动即可磁吸对齐，也可用快捷定位按钮一键贴边；可穿越的边缘以亮绿色粗边标示。共享运行期间修改布局或控制机器列表会立即生效。
-- **主机管理** —— 按名称与 IP 添加被控机；网络中断或主机重启后，被控机会以指数退避自动重连；切换或断线时会强制释放所有已按下的按键，防止卡键。
-- **剪贴板同步** —— 支持纯文本（自动转换换行符）、图片（PNG），以及访达/资源管理器中复制的文件与文件夹；默认开启；单次同步上限 100 MB（可配置，最大 1024 MB）。
-- **双向角色** —— macOS 与 Windows 均可作为主机（Server）或被控机（Client）。
-- **Windows 锁屏支持** —— 可选的 `LocalSystem` 后台服务让 Windows 电脑在锁屏、登录界面及 UAC 弹窗下仍可被控制。
-- **GUI 与 CLI** —— 原生 GUI（macOS 为 AppKit，Windows 为 Win32），以及与其共用同一 INI 配置格式的无界面 `open-synergy-cli`。`null` 输入后端可在不申请任何输入权限的情况下测试网络与跨屏切换。
+- **键鼠共享与扩展设备支持** —— 转发鼠标移动、左/右/中键及**侧键（Mouse 4/5 前进后退）**、拖拽、**高精度平滑滚轮（修正 macOS ↔ Windows 水平滚轮方向）**，以及全键盘、**F13–F24、菜单键与多媒体键（音量/静音/播放暂停/切歌）**。
+- **跨平台效率增强** —— 支持按被控机独立配置 **Ctrl ↔ Cmd 互换（macOS ↔ Windows 无缝复制粘贴）**、垂直/水平滚轮翻转、指针速度倍率；提供**死角保护（Dead Corners）**、**边缘切换延迟**、**按住 Alt/Ctrl 切屏**、**双击边缘切屏**，以及全局快捷键（`ScrollLock` 锁定屏幕、`Ctrl+Alt+Esc` 紧急回主机、`Ctrl+Alt+1..9` / 方向键直切屏幕）。
+- **端到端加密与零配置局域网发现** —— 内置零依赖 **Noise_XX（X25519 + ChaCha20-Poly1305 + SHA-256）端到端加密**与持久化设备指纹，支持 **6 位 PIN 配对 / TOFU 信任列表**及主机端**新设备一键批准加入**；支持 **UDP 局域网自动发现**与 DHCP IP 变化自动追踪。
+- **流式零内存放大剪贴板与跨机文件拖拽** —— 文本、图片（支持图文共存）及大文件直接从磁盘流式分块传输（峰值内存仅约 2 MB，32 位 Windows 7 也可稳定传输数百 MB 文件）；支持按类型过滤、传输进度与取消、可选 **按需延迟拉取（Lazy）** 模式，以及**跨机文件拖拽**。
+- **多显示器与视觉辅助** —— 支持 macOS / Windows / Linux 多显示器虚拟桌面与热插拔分辨率实时同步、切入自动唤醒黑屏、切屏光环视觉提示，以及 Windows 主机切出时自动隐藏本地光标。
+- **常驻托盘、开机自启与双语界面** —— macOS 顶部状态栏与 Windows 系统托盘常驻、关闭隐藏到托盘、登录开机自启、打开软件自动共享、中英双语（`zh-CN` / `en-US`）实时切换、日志时间戳与分级导出。
+- **Windows 锁屏与 UAC 服务** —— 可选 `LocalSystem` 后台服务，支持锁屏、登录界面及 UAC 弹窗下继续控制（含 GUI 一键启停与卸载）。
+- **跨平台支持** —— 支持 macOS（Apple Silicon 及 Universal `arm64+x86_64`）、Windows 7 SP1 x86、Windows 10/11 x64 与 Linux（X11/XTest/XRandR/XFixes CLI）。
 
 ## 支持的平台
 
 | 平台 | 架构 | 说明 |
 | --- | --- | --- |
-| macOS 11+ | Apple Silicon (arm64) | 原生 `.app`；`CGEventTap` 捕获输入、`CGEvent` 注入；需要「辅助功能」权限 |
-| Windows 7 SP1 | 32 位 (x86) | 低级钩子（`WH_KEYBOARD_LL` / `WH_MOUSE_LL`）捕获、`SendInput` 注入；静态 CRT，免运行库 |
+| macOS 11+ | arm64 / Universal (`arm64+x86_64`) | 原生 `.app`（含菜单栏常驻与 `.icns` 图标）；`CGEventTap` 捕获、`CGEvent` 注入、多显示器支持；需要「辅助功能」权限 |
+| Windows 7 SP1 | 32 位 (x86) | 低级钩子（`WH_KEYBOARD_LL` / `WH_MOUSE_LL`）捕获、`SendInput`（含 `MOUSEEVENTF_VIRTUALDESK` 多屏）注入；静态 CRT，含 ComCtl32 v6 清单与托盘 |
 | Windows 10 / 11 | 64 位 (x64) | 同一套代码；UCRT 随系统自带 |
+| Linux | x86_64 / arm64 | X11（`XTest` / `XRandR` / `XFixes`）CLI 后端（无 X11 开发库时自动回退为 `null` 测试后端） |
 
 macOS 与 Windows 都支持主机和被控机两种角色。
 
@@ -322,11 +328,13 @@ MSVC 构建请使用：`ctest --test-dir build-win -C Release --output-on-failur
 
 ## 安全说明
 
-0.0.1 MVP 使用**局域网明文 TCP 协议**。请仅在可信的家庭或办公内网使用，切勿将端口（默认 24800）暴露到公网。当前没有 TLS 加密、配对或认证机制。剪贴板传输涵盖文字、图片与文件；在 Windows 安全桌面上会跳过剪贴板同步。
+自 **0.1.0** 起，OpenSynergy 默认启用**零依赖端到端加密（Noise_XX：X25519 密钥交换 + ChaCha20-Poly1305 AEAD 认证加密 + SHA-256 持久化指纹）**，保护键鼠输入与剪贴板/文件传输免受局域网窃听与篡改。建议在共享网络环境中同时开启「PIN 配对 / 信任验证」模式，并通过设备指纹确认对方身份。调试排错时可通过配置 `encryption=0` 或 CLI `--no-encryption` 退回明文模式。
 
 ## 路线图
 
-后续版本规划（尚未实现）：跨机文件拖拽、TLS 加密与配对、自动发现、主机多显示器支持。
+已在 0.1.0 完成：端到端加密与 PIN 配对、局域网自动发现与一键批准、多显示器与热分辨率同步、Ctrl↔Cmd 互换与单机调优、死角保护与边缘延迟、全局快捷键、系统托盘与开机自启、流式零内存放大剪贴板与按需拉取、跨机文件拖拽、Linux X11 后端、双语界面及 GitHub Actions CI。
+
+后续探索方向：Wayland 原生 `libei` / XDG RemoteDesktop Portal 后端、Linux 原生 GUI、系统原生延迟渲染剪贴板集成（`WM_RENDERFORMAT` / `NSPasteboardItemDataProvider`）。
 
 ## 免责声明
 

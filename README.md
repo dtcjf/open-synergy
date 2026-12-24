@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="packaging/assets/OpenSynergy-logo.png" width="128" height="128" alt="OpenSynergy Logo">
+</p>
+
 # OpenSynergy
 
 [English](README.md) | [简体中文](README.zh-CN.md)
@@ -6,7 +10,7 @@
 
 OpenSynergy is a lightweight, open-source keyboard and mouse sharing tool (software KVM) for local networks. Connect a physical keyboard and mouse to one host computer and control multiple macOS and Windows computers with it: move the pointer to a shared screen edge and focus switches to the adjacent computer.
 
-It is an independent, from-scratch C++17 implementation of a Synergy-style core feature set, with no third-party dependencies. Current version: **0.0.1 (MVP)**.
+It is an independent, from-scratch C++17 implementation of a Synergy-style core feature set, with zero third-party dependencies. Current version: **0.1.0**.
 
 ## Contents
 
@@ -26,21 +30,23 @@ It is an independent, from-scratch C++17 implementation of a Synergy-style core 
 
 ## Features
 
-- **Keyboard and mouse sharing** — forwards mouse movement, clicks, drags and scrolling, plus all keyboard keys including modifier combinations.
-- **Edge switching with a visual layout editor** — arrange screen blocks around the host on a canvas; drag to snap them together or use quick-place buttons; crossable edges are highlighted in bright green. Layout and machine-list changes take effect immediately while sharing is running.
-- **Machine management** — add clients by name and IP; clients reconnect automatically with exponential backoff after network loss or a host restart; all pressed keys are released when switching or disconnecting to prevent stuck keys.
-- **Clipboard sync** — plain text (with newline conversion), images (PNG), and files/folders copied in Finder or Explorer; enabled by default; 100 MB per-transfer limit (configurable, up to 1024 MB).
-- **Bidirectional roles** — macOS and Windows machines can each act as the host (Server) or a controlled client (Client).
-- **Windows lock-screen support** — an optional `LocalSystem` background service keeps the Windows machine controllable at the lock screen, the login screen and UAC prompts.
-- **GUI and CLI** — native GUI (AppKit on macOS, Win32 on Windows) and a headless `open-synergy-cli` sharing the same INI configuration format. A `null` input backend allows network and screen-switching tests without any input permissions.
+- **Keyboard, mouse & extended input sharing** — forwards mouse movement, left/right/middle + **Mouse 4/5 (Back/Forward)** buttons, dragging, **high-res smooth scrolling (with fixed macOS ↔ Windows horizontal scroll polarity)**, full keyboard, **F13–F24, Menu key, and Media keys (Volume/Mute/Play-Pause/Next/Prev)**.
+- **Cross-platform ergonomics & hotkeys** — per-client **Ctrl ↔ Cmd swap** (for seamless macOS ↔ Windows copy/paste), vertical/horizontal scroll inversion, and cursor speed scaling; **Dead Corners**, **Edge Switch Delay**, **Require Alt/Ctrl**, and **Double-Tap Edge** anti-accident switching; global hotkeys (`ScrollLock` cursor lock, `Ctrl+Alt+Esc` emergency return to host, `Ctrl+Alt+1..9` / arrow keys quick switch).
+- **Zero-dependency End-to-End Encryption & LAN Auto-Discovery** — built-in **Noise_XX (X25519 + ChaCha20-Poly1305 + SHA-256)** encryption with persistent device fingerprints, optional **6-digit PIN pairing / TOFU trusted peers**, and **one-click host approval banner** for incoming clients; **UDP LAN auto-discovery** with automatic DHCP IP following.
+- **Zero-RAM-amplification streaming clipboard & cross-machine Drag-and-Drop** — text, images (coexisting with text), and files/folders stream directly between disk and socket (~2 MB memory footprint even on 32-bit Windows 7); per-type filters, live transfer progress/cancel, optional **Lazy (metadata-first)** pull mode, and **cross-machine file drag-and-drop**.
+- **Multi-monitor & visual polish** — full multi-monitor virtual desktop support on macOS, Windows (`MOUSEEVENTF_VIRTUALDESK`), and Linux (XRandR) with hot resolution/monitor sync, Wake-on-Enter, visual switch-cue ring, and crash-safe Windows host cursor hiding.
+- **Menu bar / system tray, autostart & bilingual UI** — macOS Menu Bar & Windows System Tray with close-to-tray, launch at login, auto-start sharing, `zh-CN` / `en-US` language switching, timestamped log levels and log export.
+- **Windows lock-screen & UAC support** — optional `LocalSystem` service keeps Windows controllable on lock screens, login screens, and UAC prompts (install/start/stop/uninstall from GUI or CLI).
+- **Cross-platform targets** — macOS (`arm64` & Universal `arm64+x86_64`), Windows 7 SP1 x86, Windows 10/11 x64, and Linux (X11/XTest/XRandR/XFixes CLI).
 
 ## Supported platforms
 
 | Platform | Architecture | Notes |
 | --- | --- | --- |
-| macOS 11+ | Apple Silicon (arm64) | Native `.app`; captures input with `CGEventTap` and injects with `CGEvent`; requires Accessibility permission |
-| Windows 7 SP1 | 32-bit (x86) | Low-level hooks (`WH_KEYBOARD_LL` / `WH_MOUSE_LL`) capture, `SendInput` injects; static CRT, no runtime redistributable needed |
+| macOS 11+ | arm64 / Universal (`arm64+x86_64`) | Native `.app` with Menu Bar icon & `.icns`; `CGEventTap` capture, `CGEvent` injection, multi-monitor; requires Accessibility permission |
+| Windows 7 SP1 | 32-bit (x86) | Low-level hooks (`WH_KEYBOARD_LL` / `WH_MOUSE_LL`), `SendInput` (`MOUSEEVENTF_VIRTUALDESK` multi-monitor); static CRT, ComCtl32 v6 manifest & tray |
 | Windows 10 / 11 | 64-bit (x64) | Same code base; UCRT ships with the OS |
+| Linux | x86_64 / arm64 | X11 (`XTest` / `XRandR` / `XFixes`) CLI backend (gracefully falls back to `null` test backend when X11 dev headers are absent) |
 
 Both macOS and Windows support both roles (host and client).
 
@@ -324,11 +330,13 @@ Coverage includes: frame encoding/decoding (fragmented feeds and bad data), layo
 
 ## Security notes
 
-The 0.0.1 MVP uses a **plaintext TCP protocol** on the LAN. Use it only on trusted home or office networks and never expose the port (default 24800) to the public internet. There is no TLS encryption, pairing or authentication yet. Clipboard transfer covers text, images and files; it is skipped on the Windows secure desktop.
+Starting in **0.1.0**, OpenSynergy enables **zero-dependency End-to-End Encryption (Noise_XX: X25519 key exchange + ChaCha20-Poly1305 AEAD + SHA-256 persistent fingerprints)** by default for all keyboard, mouse, clipboard, and drag-and-drop traffic. Enable Pairing Mode (`requirePairing=1` / `--require-pairing`) on shared networks to require a 6-digit PIN or explicit TOFU fingerprint approval. For debugging, plaintext mode can still be opted into via `encryption=0` or `--no-encryption`.
 
 ## Roadmap
 
-Planned for later versions, not yet implemented: file drag-and-drop between machines, TLS encryption and pairing, automatic discovery, and multi-monitor host support.
+Shipped in **0.1.0**: Noise_XX E2E encryption & PIN pairing, UDP LAN auto-discovery & one-click host approval, multi-monitor support & hot geometry sync, per-client Ctrl↔Cmd swap / scroll inversion / mouse speed, dead corners & edge switch delay, global hotkeys, Menu Bar / System Tray & launch at login, zero-RAM streaming clipboard & lazy pull, cross-machine file drag-and-drop, Linux X11 CLI backend, bilingual zh/en UI, and GitHub Actions CI.
+
+Future exploration: native Wayland (`libei` / XDG RemoteDesktop Portal), native Linux GUI, and OS-level delayed clipboard rendering (`WM_RENDERFORMAT` / `NSPasteboardItemDataProvider`).
 
 ## Disclaimer
 

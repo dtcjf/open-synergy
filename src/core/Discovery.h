@@ -1,0 +1,77 @@
+#pragma once
+#include <atomic>
+#include <cstdint>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <vector>
+
+namespace osyn {
+
+struct DiscoveredServer {
+  std::string name;
+  std::string ip;
+  int tcpPort = 24800;
+  bool encrypted = true;
+  bool requirePairing = false;
+  std::string fingerprint;
+  int screenW = 1920;
+  int screenH = 1080;
+  int64_t lastSeenMs = 0;
+};
+
+// Zero-dependency UDP LAN beacon for server advertisement and client discovery.
+class LanDiscovery {
+ public:
+  LanDiscovery() = default;
+  ~LanDiscovery();
+  LanDiscovery(const LanDiscovery&) = delete;
+  LanDiscovery& operator=(const LanDiscovery&) = delete;
+
+  // Start advertising a server on UDP `discoveryPort`.
+  bool startServerBeacon(int discoveryPort, const std::string& serverName, int tcpPort,
+                         bool encrypted, bool requirePairing, const std::string& fingerprint,
+                         int screenW, int screenH);
+
+  // Start listening for server beacons (and periodically sending probes).
+  bool startClientBrowser(int discoveryPort);
+
+  // Send an immediate discovery probe (client browser mode).
+  void sendProbeNow();
+
+  void stop();
+
+  // Return servers heard within the last 10 seconds.
+  std::vector<DiscoveredServer> servers() const;
+
+  // Encode/decode helpers (exposed for unit tests).
+  static std::vector<uint8_t> encodeBeacon(const std::string& name, int tcpPort, bool encrypted,
+                                           bool requirePairing, const std::string& fingerprint,
+                                           int screenW, int screenH);
+  static bool decodeBeacon(const uint8_t* data, size_t len, const std::string& srcIp, DiscoveredServer& out);
+
+ private:
+  void beaconLoop();
+  void browserLoop();
+  void sendBroadcastPacket(intptr_t sock, int port, const uint8_t* data, size_t len);
+
+  std::atomic<bool> running_{false};
+  int discoveryPort_ = 24801;
+  bool isServer_ = false;
+  intptr_t sock_ = -1;
+
+  // Server beacon info
+  std::string serverName_;
+  int tcpPort_ = 24800;
+  bool encrypted_ = true;
+  bool requirePairing_ = false;
+  std::string fingerprint_;
+  int screenW_ = 1920;
+  int screenH_ = 1080;
+
+  std::thread thread_;
+  mutable std::mutex mu_;
+  std::vector<DiscoveredServer> discovered_;
+};
+
+}  // namespace osyn

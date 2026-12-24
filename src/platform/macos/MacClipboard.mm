@@ -1,5 +1,5 @@
-// macOS clipboard backend (NSPasteboard): plain text, images (PNG/TIFF) and
-// Finder file copies. Used only from the engine's clipboard worker thread.
+// macOS clipboard backend (NSPasteboard): plain text, images (PNG/TIFF),
+// zero-RAM streaming Finder file copies, and Drag pasteboard inspection.
 #import <Cocoa/Cocoa.h>
 #include "Clipboard.h"
 #include "Logger.h"
@@ -20,49 +20,49 @@ bool looksLikePng(const std::vector<uint8_t>& b) {
 }
 
 struct MacClipboard : IClipboard {
+  NSInteger lastDragChangeCount = -1;
+
   uint64_t changeCount() override {
     @autoreleasepool {
       return uint64_t([[NSPasteboard generalPasteboard] changeCount]);
     }
   }
 
-  bool read(ClipboardContent& out, size_t maxBytes, std::string& note) override {
+  bool readFiltered(ClipboardContent& out, size_t maxBytes,
+                    bool allowText, bool allowImage, bool allowFiles,
+                    std::string& note) override {
     @autoreleasepool {
       NSPasteboard* pb = [NSPasteboard generalPasteboard];
 
-      // 1) Files copied in Finder (file URLs). They take precedence: Finder
-      //    also puts the file name as text and the icon as an image.
-      NSArray* urls = [pb readObjectsForClasses:@[ [NSURL class] ]
-                                        options:@{NSPasteboardURLReadingFileURLsOnlyKey : @YES}];
-      if (urls.count > 0) {
-        std::vector<std::string> paths;
-        for (NSURL* u in urls) {
-          NSURL* fp = [u filePathURL] ?: u;
-          const char* p = [[fp path] UTF8String];
-          if (p && *p) paths.emplace_back(p);
+      // 1) Files copied in Finder: return lightweight file paths for streaming (zero full-file RAM!).
+      if (allowFiles) {
+        NSArray* urls = [pb readObjectsForClasses:@[ [NSURL class] ]
+                                          options:@{NSPasteboardURLReadingFileURLsOnlyKey : @YES}];
+        if (urls.count > 0) {
+          for (NSURL* u in urls) {
+            NSURL* fp = [u filePathURL] ?: u;
+            const char* p = [[fp path] UTF8String];
+            if (p && *p) out.filePaths.emplace_back(p);
+          }
+          if (!out.filePaths.empty()) return true;
         }
-        std::string err;
-        if (!collectClipboardFiles(paths, maxBytes, out.files, err)) {
-          note = err;
-          out = ClipboardContent{};
-          return false;
-        }
-        if (!out.files.empty()) return true;
       }
 
       // 2) Plain text.
-      NSString* s = [pb stringForType:NSPasteboardTypeString];
-      if (s) {
-        const char* u = [s UTF8String];
-        if (u) out.text = normalizeNewlinesLF(u);
-        if (out.text.size() > maxBytes) {
-          note = "copied text exceeds the clipboard size limit, not synced";
-          out.text.clear();
+      if (allowText) {
+        NSString* s = [pb stringForType:NSPasteboardTypeString];
+        if (s) {
+          const char* u = [s UTF8String];
+          if (u) out.text = normalizeNewlinesLF(u);
+          if (out.text.size() > maxBytes) {
+            note = "copied text exceeds the clipboard size limit, not synced";
+            out.text.clear();
+          }
         }
       }
 
-      // 3) Image (only when no text: e.g. screenshots, images copied from apps).
-      if (out.text.empty()) {
+      // 3) Image (preserved alongside text when both exist, e.g. rich app copies).
+      if (allowImage) {
         NSData* png = [pb dataForType:NSPasteboardTypePNG];
         if (!png) {
           NSData* tiff = [pb dataForType:NSPasteboardTypeTIFF];
@@ -72,8 +72,8 @@ struct MacClipboard : IClipboard {
           }
         }
         if (png.length > maxBytes) {
-          note = "copied image exceeds the clipboard size limit, not synced";
-        } else if (png.length > 0) {
+          if (out.text.empty()) note = "copied image exceeds the clipboard size limit, not synced";
+        } else if (png.length > 0 && out.text.size() + png.length <= maxBytes) {
           const uint8_t* b = static_cast<const uint8_t*>(png.bytes);
           out.image.assign(b, b + png.length);
         }
@@ -82,9 +82,41 @@ struct MacClipboard : IClipboard {
     }
   }
 
+  bool read(ClipboardContent& out, size_t maxBytes, std::string& note) override {
+    return readFiltered(out, maxBytes, true, true, true, note);
+  }
+
+  bool readDragFiles(std::vector<std::string>& paths) override {
+    paths.clear();
+    @autoreleasepool {
+      NSPasteboard* dpb = [NSPasteboard pasteboardWithName:NSPasteboardNameDrag];
+      if (!dpb) return false;
+      NSInteger cc = [dpb changeCount];
+      if (cc == lastDragChangeCount) return false;
+      NSArray* urls = [dpb readObjectsForClasses:@[ [NSURL class] ]
+                                         options:@{NSPasteboardURLReadingFileURLsOnlyKey : @YES}];
+      if (urls.count == 0) return false;
+      lastDragChangeCount = cc;
+      for (NSURL* u in urls) {
+        NSURL* fp = [u filePathURL] ?: u;
+        const char* p = [[fp path] UTF8String];
+        if (p && *p) paths.emplace_back(p);
+      }
+      return !paths.empty();
+    }
+  }
+
   bool write(const ClipboardContent& in, std::string& note) override {
     @autoreleasepool {
       NSPasteboard* pb = [NSPasteboard generalPasteboard];
+
+      // Already streamed to disk by ClipStreamDecoder:
+      if (!in.filePaths.empty()) {
+        NSMutableArray* items = [NSMutableArray arrayWithCapacity:in.filePaths.size()];
+        for (auto& p : in.filePaths) [items addObject:[NSURL fileURLWithPath:toNS(p)]];
+        [pb clearContents];
+        return [pb writeObjects:items];
+      }
 
       if (!in.files.empty()) {
         std::vector<std::string> top;
