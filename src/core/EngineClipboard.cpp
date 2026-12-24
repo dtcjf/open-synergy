@@ -12,6 +12,7 @@
 #include "Engine.h"
 #include "Logger.h"
 #include <algorithm>
+#include <cstddef>
 
 namespace osyn {
 
@@ -370,12 +371,12 @@ void Engine::clipboardLoop() {
     std::vector<uint8_t> key;
     key.insert(key.end(), c.text.begin(), c.text.end());
     size_t imgSample = std::min<size_t>(c.image.size(), 4096);
-    key.insert(key.end(), c.image.begin(), c.image.begin() + ptrdiff_t(imgSample));
+    key.insert(key.end(), c.image.begin(), c.image.begin() + std::ptrdiff_t(imgSample));
     for (const auto& p : c.filePaths) key.insert(key.end(), p.begin(), p.end());
     for (const auto& f : c.files) {
       key.insert(key.end(), f.relPath.begin(), f.relPath.end());
       size_t fs = std::min<size_t>(f.data.size(), 1024);
-      key.insert(key.end(), f.data.begin(), f.data.begin() + ptrdiff_t(fs));
+      key.insert(key.end(), f.data.begin(), f.data.begin() + std::ptrdiff_t(fs));
     }
     uint64_t h = hashBytes(key) ^ (outWireSize * 1099511628211ULL);
     return h ? h : 1ULL;

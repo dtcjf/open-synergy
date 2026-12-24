@@ -2,7 +2,7 @@
 # Build the macOS release bundle (arm64 by default, or Universal with UNIVERSAL=1) and zip it.
 set -eu
 cd "$(dirname "$0")/.."
-VERSION="${VERSION:-0.1.0}"
+VERSION="${VERSION:-0.0.2}"
 UNIV_FLAG="OFF"
 ARCH_TAG="arm64"
 if [ "${UNIVERSAL:-0}" = "1" ]; then

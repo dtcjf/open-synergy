@@ -1906,7 +1906,7 @@ static NSString* g_configPath = nil;
 - (void)showAboutAction:(id)sender {
   (void)sender;
   NSAlert* alert = [[[NSAlert alloc] init] autorelease];
-  alert.messageText = @"OpenSynergy 0.1.0";
+  alert.messageText = @"OpenSynergy 0.0.2";
   alert.informativeText = [NSString stringWithFormat:@"%@\n\nConfig: %@",
                            nsTr(osyn::ui::kAppSubtitle, "Cross-Platform LAN Software KVM (macOS / Windows / Linux)"),
                            [self defaultConfigPath]];
@@ -2295,7 +2295,7 @@ static NSString* g_configPath = nil;
 
   [self refreshLanIps:NO];
   [self refreshAllViews];
-  [self appendLog:[NSString stringWithFormat:@"OpenSynergy 0.1.0 ready. Config: %@", [self defaultConfigPath]]];
+  [self appendLog:[NSString stringWithFormat:@"OpenSynergy 0.0.2 ready. Config: %@", [self defaultConfigPath]]];
 
   statusTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
                                                  target:self
@@ -2333,7 +2333,7 @@ static NSString* g_configPath = nil;
 int main(int argc, const char* argv[]) {
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
-      std::printf("OpenSynergy 0.1.0 (macOS GUI). Headless runs: use open-synergy-cli --help\n");
+      std::printf("OpenSynergy 0.0.2 (macOS GUI). Headless runs: use open-synergy-cli --help\n");
       return 0;
     }
     if (std::strcmp(argv[i], "--config") == 0 && i + 1 < argc) {

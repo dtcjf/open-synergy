@@ -1,5 +1,6 @@
 #include "Protocol.h"
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 
 namespace osyn {
@@ -88,7 +89,7 @@ void Writer::u64(uint64_t v) { put64(b, v); }
 void Writer::str(const std::string& s) {
   size_t n = std::min<size_t>(s.size(), 255);
   u8(uint8_t(n));
-  b.insert(b.end(), s.begin(), s.begin() + ptrdiff_t(n));
+  b.insert(b.end(), s.begin(), s.begin() + std::ptrdiff_t(n));
 }
 void Writer::bytes(const uint8_t* p, size_t n) {
   if (n && p) b.insert(b.end(), p, p + n);

@@ -1966,7 +1966,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case kIdMenuMachines: showMachinesWindow(); break;
         case kIdHelp: showHelpWindow(); break;
         case kIdAbout:
-          MessageBoxW(hwnd, utf8ToWide(std::string("OpenSynergy 0.1.0\n") + tr(osyn::ui::kAppSubtitle, "Cross-Platform LAN Software KVM") + "\n\nConfig: " + g_configPathUtf8).c_str(),
+          MessageBoxW(hwnd, utf8ToWide(std::string("OpenSynergy 0.0.2\n") + tr(osyn::ui::kAppSubtitle, "Cross-Platform LAN Software KVM") + "\n\nConfig: " + g_configPathUtf8).c_str(),
                       L"OpenSynergy", MB_OK | MB_ICONINFORMATION);
           break;
         case kIdApproveAllow:
@@ -2133,7 +2133,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
   ShowWindow(g_main, nCmdShow);
   UpdateWindow(g_main);
 
-  appendLog(std::string("OpenSynergy 0.1.0 ready. Config: ") + g_configPathUtf8);
+  appendLog(std::string("OpenSynergy 0.0.2 ready. Config: ") + g_configPathUtf8);
   if (g_cfg.autoStartSharing && osyn::queryWindowsServiceState() != osyn::ServiceState::Running) {
     startStop();
   }

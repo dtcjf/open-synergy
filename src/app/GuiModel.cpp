@@ -221,7 +221,7 @@ bool applyLaunchAtLogin(bool enabled, const std::string& executablePathUtf8, std
 std::string localizedFullHelpBody() {
   if (i18n::isChinese()) return std::string(kFullHelpBody);
   return
-      "OpenSynergy 0.1.0 — User Guide\n\n"
+      "OpenSynergy 0.0.2 — User Guide\n\n"
       "[1. Overview]\n"
       "OpenSynergy is a lightweight, zero-dependency LAN software KVM for macOS, Windows (7 SP1 x86 & 10/11 x64), and Linux (X11).\n"
       "- Host (Server): The machine with your physical keyboard & mouse. Manages layout, security pairing, and switches focus at shared green edges.\n"

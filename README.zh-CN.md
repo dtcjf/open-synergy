@@ -8,9 +8,9 @@
 
 [![License: GPL v3](https://img.shields.io/badge/License-GPLv3-blue.svg)](LICENSE)
 
-OpenSynergy 是一款轻量级、开源的局域网键鼠共享工具（软件 KVM）。把一套物理键盘鼠标接在主机上，即可用它控制多台 macOS 与 Windows 电脑：光标移动到共享屏幕边缘时，焦点自动切换到相邻电脑。
+OpenSynergy 是一款轻量级、开源的局域网键鼠共享工具（软件 KVM）。把一套物理键盘鼠标接在主机上，即可用它控制多台 macOS、Windows 与 Linux 电脑：光标移动到共享屏幕边缘时，焦点自动切换到相邻电脑。
 
-本项目是采用 C++17 从零实现的独立项目，复刻 Synergy 风格的核心功能集，不依赖第三方库。当前版本：**0.1.0**。
+本项目是采用 C++17 从零实现的独立项目，复刻 Synergy 风格的核心功能集，不依赖第三方库。当前版本：**0.0.2**。
 
 ## 目录
 
@@ -30,13 +30,13 @@ OpenSynergy 是一款轻量级、开源的局域网键鼠共享工具（软件 K
 
 ## 功能
 
-- **键鼠共享与扩展设备支持** —— 转发鼠标移动、左/右/中键及**侧键（Mouse 4/5 前进后退）**、拖拽、**高精度平滑滚轮（修正 macOS ↔ Windows 水平滚轮方向）**，以及全键盘、**F13–F24、菜单键与多媒体键（音量/静音/播放暂停/切歌）**。
-- **跨平台效率增强** —— 支持按被控机独立配置 **Ctrl ↔ Cmd 互换（macOS ↔ Windows 无缝复制粘贴）**、垂直/水平滚轮翻转、指针速度倍率；提供**死角保护（Dead Corners）**、**边缘切换延迟**、**按住 Alt/Ctrl 切屏**、**双击边缘切屏**，以及全局快捷键（`ScrollLock` 锁定屏幕、`Ctrl+Alt+Esc` 紧急回主机、`Ctrl+Alt+1..9` / 方向键直切屏幕）。
-- **端到端加密与零配置局域网发现** —— 内置零依赖 **Noise_XX（X25519 + ChaCha20-Poly1305 + SHA-256）端到端加密**与持久化设备指纹，支持 **6 位 PIN 配对 / TOFU 信任列表**及主机端**新设备一键批准加入**；支持 **UDP 局域网自动发现**与 DHCP IP 变化自动追踪。
-- **流式零内存放大剪贴板与跨机文件拖拽** —— 文本、图片（支持图文共存）及大文件直接从磁盘流式分块传输（峰值内存仅约 2 MB，32 位 Windows 7 也可稳定传输数百 MB 文件）；支持按类型过滤、传输进度与取消、可选 **按需延迟拉取（Lazy）** 模式，以及**跨机文件拖拽**。
-- **多显示器与视觉辅助** —— 支持 macOS / Windows / Linux 多显示器虚拟桌面与热插拔分辨率实时同步、切入自动唤醒黑屏、切屏光环视觉提示，以及 Windows 主机切出时自动隐藏本地光标。
-- **常驻托盘、开机自启与双语界面** —— macOS 顶部状态栏与 Windows 系统托盘常驻、关闭隐藏到托盘、登录开机自启、打开软件自动共享、中英双语（`zh-CN` / `en-US`）实时切换、日志时间戳与分级导出。
-- **Windows 锁屏与 UAC 服务** —— 可选 `LocalSystem` 后台服务，支持锁屏、登录界面及 UAC 弹窗下继续控制（含 GUI 一键启停与卸载）。
+- **键鼠共享与扩展设备支持** —— 转发鼠标移动、左/右/中键及**侧键（Mouse 4/5 前进后退）**、拖拽、**高精度平滑滚轮（修正 macOS ↔ Windows 水平滚轮方向）**，以及全键盘、**F13–F24、菜单键、多媒体键（音量/静音/播放暂停/切歌）与 Unicode 字符回退**。
+- **跨平台效率增强与全局快捷键** —— 支持按被控机独立配置 **Ctrl ↔ Cmd 互换（macOS ↔ Windows 无缝复制粘贴）**、垂直/水平滚轮翻转、指针速度倍率（`0.25x`–`4.0x`）；提供**死角保护（Dead Corners）**、**边缘切换延迟**、**按住 Alt/Ctrl 切屏**、**双击边缘切屏**，以及主机全局快捷键（`ScrollLock` 锁定屏幕、`Ctrl+Alt+Esc` 紧急回主机、`Ctrl+Alt+1..9` / 方向键直切屏幕）。
+- **端到端加密与零配置局域网发现** —— 内置零依赖 **Noise_XX（X25519 + ChaCha20-Poly1305 + SHA-256/HKDF）端到端加密**与持久化设备指纹，支持 **6 位 PIN 配对 / TOFU 信任列表**及主机端**新设备一键批准加入**；支持 **UDP 局域网自动发现**与 DHCP IP 变化自动追踪。
+- **流式零内存放大剪贴板与跨机文件拖拽** —— 文本、图片（支持图文共存）及大文件直接从磁盘流式分块传输（峰值内存仅约 2 MB，32 位 Windows 7 也可稳定传输数百 MB 文件）；支持按类型过滤、传输进度与取消、可选**按需延迟拉取（Lazy）**模式，以及**跨机文件拖拽**。
+- **多显示器与视觉辅助** —— 支持 macOS / Windows（`MOUSEEVENTF_VIRTUALDESK`）/ Linux（XRandR）多显示器虚拟桌面与热插拔分辨率实时同步、切入自动唤醒黑屏、切屏光环视觉提示，以及崩溃安全的 Windows 主机光标隐藏。
+- **常驻托盘、开机自启与双语界面** —— macOS 顶部状态栏与 Windows 系统托盘常驻、关闭隐藏到托盘、登录开机自启、打开软件自动共享、中英双语（`zh-CN` / `en-US`）实时切换、日志时间戳分级与导出。
+- **Windows 锁屏与 UAC 服务** —— 可选 `LocalSystem` 后台服务，支持锁屏、登录界面及 UAC 弹窗下继续控制（含 GUI 一键启停与卸载），并在登录后自动重新附着桌面以恢复剪贴板同步。
 - **跨平台支持** —— 支持 macOS（Apple Silicon 及 Universal `arm64+x86_64`）、Windows 7 SP1 x86、Windows 10/11 x64 与 Linux（X11/XTest/XRandR/XFixes CLI）。
 
 ## 支持的平台
@@ -44,43 +44,60 @@ OpenSynergy 是一款轻量级、开源的局域网键鼠共享工具（软件 K
 | 平台 | 架构 | 说明 |
 | --- | --- | --- |
 | macOS 11+ | arm64 / Universal (`arm64+x86_64`) | 原生 `.app`（含菜单栏常驻与 `.icns` 图标）；`CGEventTap` 捕获、`CGEvent` 注入、多显示器支持；需要「辅助功能」权限 |
-| Windows 7 SP1 | 32 位 (x86) | 低级钩子（`WH_KEYBOARD_LL` / `WH_MOUSE_LL`）捕获、`SendInput`（含 `MOUSEEVENTF_VIRTUALDESK` 多屏）注入；静态 CRT，含 ComCtl32 v6 清单与托盘 |
+| Windows 7 SP1 | 32 位 (x86) | 低级钩子（`WH_KEYBOARD_LL` / `WH_MOUSE_LL`）捕获、`SendInput`（含 `MOUSEEVENTF_VIRTUALDESK` 多屏）注入；静态 CRT，含 ComCtl32 v6 清单与系统托盘 |
 | Windows 10 / 11 | 64 位 (x64) | 同一套代码；UCRT 随系统自带 |
-| Linux | x86_64 / arm64 | X11（`XTest` / `XRandR` / `XFixes`）CLI 后端（无 X11 开发库时自动回退为 `null` 测试后端） |
+| Linux | x86_64 / arm64 | X11（`XTest` / `XRandR` / `XFixes`）CLI 后端（安装 `xclip` 时支持剪贴板；无 X11 开发库时自动回退为 `null` 测试后端） |
 
-macOS 与 Windows 都支持主机和被控机两种角色。
+macOS、Windows 与 Linux（X11 CLI）均支持主机和被控机两种角色。
 
 ## 从源码构建
 
-环境要求：CMake 3.20+、C++17 编译器及对应平台 SDK。仅支持 macOS（Apple Silicon）与 Windows（x86/x64）目标。
+环境要求：CMake 3.20+、C++17 编译器及目标平台 SDK。
 
 CMake 选项：
 
 | 选项 | 默认值 | 说明 |
 | --- | --- | --- |
-| `OPEN_SYNC_BUILD_GUI` | `ON` | 构建原生 GUI 程序 |
-| `OPEN_SYNC_BUILD_TESTS` | `ON` | 构建 `synergy-tests` 测试程序 |
+| `OPEN_SYNC_BUILD_GUI` | `ON` | 构建原生 GUI 程序（macOS AppKit / Windows Win32） |
+| `OPEN_SYNC_BUILD_TESTS` | `ON` | 构建 `synergy-tests` 单元与集成测试程序 |
+| `OPEN_SYNC_MACOS_UNIVERSAL` | `OFF` | 构建 macOS 通用二进制（`arm64` + `x86_64`） |
 
-### macOS（Apple Silicon）
+### macOS（Apple Silicon / Universal）
 
 需要 Xcode Command Line Tools（`xcode-select --install`）。
 
 ```sh
 cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
 cmake --build build -j
-./build/synergy-tests        # 单元 + 回环集成测试
+./build/synergy-tests        # 单元 + 加密向量 + 回环集成测试
 open build/OpenSynergy.app
 ```
 
+如需构建通用二进制（`arm64` + `x86_64`），请传入 `-DOPEN_SYNC_MACOS_UNIVERSAL=ON`。
+
 构建产物：`build/OpenSynergy.app`（GUI）、`build/open-synergy-cli`（CLI）和 `build/synergy-tests`。
 
-生成发布包与压缩包：
+生成签名发布包与压缩包：
 
 ```sh
-scripts/package-macos.sh
+./scripts/package-macos.sh              # dist/OpenSynergy-0.0.2-macOS-arm64.zip
+UNIVERSAL=1 ./scripts/package-macos.sh  # dist/OpenSynergy-0.0.2-macOS-universal.zip
 ```
 
-脚本会执行构建与测试、对 `build/OpenSynergy.app` 做 ad-hoc 签名，并生成 `dist/OpenSynergy.app` 与 `dist/OpenSynergy-macOS-arm64.zip`。
+脚本会执行构建与测试、对 `build/OpenSynergy.app` 做 ad-hoc 签名并复制到 `dist/OpenSynergy.app`；支持通过 `VERSION=<version>` 覆盖版本号（默认 `0.0.2`）。
+
+### Linux（X11 CLI）
+
+需要 CMake、g++（或 clang++）及 X11 开发库（推荐同时安装 `xclip` 以支持剪贴板同步）：
+
+```sh
+sudo apt-get install -y cmake g++ libx11-dev libxtst-dev libxrandr-dev libxfixes-dev xclip
+cmake -S . -B build-linux -DCMAKE_BUILD_TYPE=Release
+cmake --build build-linux -j
+ctest --test-dir build-linux --output-on-failure
+```
+
+构建产物：`build-linux/open-synergy-cli` 与 `build-linux/synergy-tests`。若未安装 X11 开发头文件，CMake 会自动回退为无头 `null` 测试后端。
 
 ### Windows 7 SP1 x86（MSVC 本机构建）
 
@@ -94,7 +111,7 @@ powershell -ExecutionPolicy Bypass -File scripts/build-windows.ps1
 
 ### 交叉编译 Windows 安装包（MinGW-w64 + NSIS）
 
-在 Linux（Debian/Ubuntu 或 GitHub Codespaces）或 macOS 上，使用 MinGW-w64 与 NSIS 即可交叉编译 Windows 安装包与便携版压缩包。推荐用这种方式生成发布包。
+在 Linux（Debian/Ubuntu、GitHub Actions 或 GitHub Codespaces）或 macOS 上，使用 MinGW-w64 与 NSIS 即可交叉编译 Windows 安装包与便携版压缩包。推荐用这种方式生成发布包。
 
 依赖（Debian/Ubuntu）：
 
@@ -117,12 +134,12 @@ macOS：`brew install mingw-w64 cmake nsis zip`。在 Debian/Ubuntu 上，构建
 脚本工作内容：
 
 - **`build-windows-cross.sh`（Win7 x86）** 使用 `cmake/mingw-i686-win7.cmake` 配置（`_WIN32_WINNT=0x0601`、子系统版本 6.1、静态链接 `libgcc`/`libstdc++`/`libwinpthread`、使用系统 `msvcrt.dll` CRT）。打包前会审计 PE 头：x86 机器类型、子系统版本 6.1、无 `api-ms-win-*` / VC++ / libstdc++ / libwinpthread 导入。产物：
-  - `dist/OpenSynergy-0.0.1-win7-x86-setup.exe` —— NSIS 安装包（管理员安装、开始菜单快捷方式、卸载项）
-  - `dist/OpenSynergy-0.0.1-win32-portable.zip` —— 免安装版
+  - `dist/OpenSynergy-0.0.2-win7-x86-setup.exe` —— NSIS MUI2 安装包（管理员安装、开始菜单及可选桌面快捷方式、可选放行 Windows 防火墙 TCP 24800 / UDP 24801、卸载项）
+  - `dist/OpenSynergy-0.0.2-win32-portable.zip` —— 免安装版
 - **`build-windows-cross-x64.sh`（Win10/11 x64）** 使用 `cmake/mingw-x86_64-win10.cmake` 配置，静态链接 `libgcc`/`libstdc++`/`libwinpthread`，子系统版本 6.1。PE 审计：x86_64、子系统 6.1、无 `VCRUNTIME` / `MSVCP` / libstdc++ / libwinpthread 导入（允许 UCRT `api-ms-win-crt-*` 导入，Windows 10/11 自带）。产物：
-  - `dist/OpenSynergy-0.0.1-win10-x64-setup.exe` —— NSIS 安装包（安装到 `Program Files\OpenSynergy`，使用 64 位注册表视图；检测到旧的 32 位 Win7 版会先静默卸载）
-  - `dist/OpenSynergy-0.0.1-win64-portable.zip` —— 免安装版
-- 两个脚本都支持 `VERSION=<version>`（默认 `0.0.1`）与 `SKIP_PACKAGE=1`（跳过 NSIS/zip 打包），并打印安装包的 SHA-256 校验值。
+  - `dist/OpenSynergy-0.0.2-win10-x64-setup.exe` —— NSIS MUI2 安装包（安装到 `Program Files\OpenSynergy`，使用 64 位注册表视图；检测到旧的 32 位 Win7 版会先静默卸载）
+  - `dist/OpenSynergy-0.0.2-win64-portable.zip` —— 免安装版
+- 两个脚本都支持 `VERSION=<version>`（默认 `0.0.2`）与 `SKIP_PACKAGE=1`（跳过 NSIS/zip 打包），并打印安装包的 SHA-256 校验值。
 
 如果不使用封装脚本，也可手动交叉配置：
 
@@ -139,60 +156,89 @@ PE 审计不是运行验证 —— 发布前请在真实的 Windows 7 SP1 x86 �
 
 ### macOS
 
-1. 解压 `OpenSynergy-macOS-arm64.zip`（由 `scripts/package-macos.sh` 生成），将 `OpenSynergy.app` 拖入 `/Applications`。
+1. 解压 `OpenSynergy-<version>-macOS-universal.zip`（同时兼容 Apple Silicon 与 Intel Mac）或 `OpenSynergy-<version>-macOS-arm64.zip`，将 `OpenSynergy.app` 拖入 `/Applications`。
 2. 该应用包为 ad-hoc 签名、未经公证。若首次启动被 Gatekeeper 拦截，请右键应用选择「打开」，或在「系统设置 → 隐私与安全性」中允许打开。
 3. 授予「辅助功能」权限（参见[快速上手](#快速上手gui)）。
 
 ### Windows
 
-- **安装包：** 以管理员身份运行 `OpenSynergy-<version>-win7-x86-setup.exe`（Windows 7）或 `OpenSynergy-<version>-win10-x64-setup.exe`（Windows 10/11）。安装到 `Program Files`，创建开始菜单快捷方式，并写入「应用和功能」卸载项。x64 安装包会先卸载已有的 32 位 Win7 版本。卸载时会自动停止并移除锁屏后台服务。
+- **安装包：** 以管理员身份运行 `OpenSynergy-<version>-win7-x86-setup.exe`（Windows 7）或 `OpenSynergy-<version>-win10-x64-setup.exe`（Windows 10/11）。Modern UI 2 安装包会安装到 `Program Files`、创建开始菜单（及可选桌面）快捷方式、支持一键添加 Windows 防火墙规则（TCP 24800 / UDP 24801），并写入「应用和功能」卸载项。x64 安装包会自动卸载已有的 32 位 Win7 版本。卸载时会自动停止并移除锁屏后台服务及防火墙规则。
 - **免安装版：** 解压 `OpenSynergy-<version>-win32-portable.zip` 或 `OpenSynergy-<version>-win64-portable.zip`，直接运行 `OpenSynergy.exe`（同目录下包含 CLI `open-synergy-cli.exe`）。
+
+### Linux
+
+从源码构建 `open-synergy-cli`（见 [Linux（X11 CLI）](#linuxx11-cli)），如需 X11 剪贴板同步请安装 `xclip`。
 
 ## 使用
 
 ### 快速上手（GUI）
 
+GUI 现已支持**中英双语（`zh-CN` / `en-US`）**：默认自动跟随系统语言，也可通过菜单「**连接配置 → 界面语言 / Language**」实时切换。
+
 首次运行前：
 
-- **macOS（主机与被控机都需要）：** OpenSynergy 捕获与注入输入都需要「辅助功能」权限。请打开「系统设置 → 隐私与安全性 → 辅助功能」，启用 **OpenSynergy**，然后完全退出并重启应用。主窗口会显示权限横幅及「请求授权」「打开系统设置」按钮；「服务」菜单中也有相同操作。重新编译或覆盖 `.app` 后，请先从辅助功能列表中移除再重新勾选。
-- **Windows：** 在 Windows 防火墙中允许 OpenSynergy 访问局域网（主机需放行入站 TCP 端口 24800，被控机需能直连主机 IP）。若捕获钩子启动失败，或需要控制高权限/管理员窗口，请以管理员身份运行 OpenSynergy。
+- **macOS（主机与被控机都需要）：** OpenSynergy 捕获与注入输入都需要「辅助功能」权限。请打开「系统设置 → 隐私与安全性 → 辅助功能」，启用 **OpenSynergy**，然后完全退出并重启应用。主窗口会显示权限横幅及「请求授权」「打开系统设置」按钮；「服务」菜单中也有相同操作。重新编译或升级覆盖 `.app` 后，请先从辅助功能列表中移除再重新勾选。
+- **Windows：** 在 Windows 防火墙中放行 OpenSynergy —— 入站 TCP `24800`（数据通信）与 UDP `24801`（局域网自动发现，可选；NSIS 安装包支持勾选自动添加）。若捕获钩子启动失败，或需要控制高权限/管理员窗口，请以管理员身份运行 OpenSynergy（或启用锁屏后台服务）。
 
 配置主机：
 
-1. 两台电脑都启动 OpenSynergy。主窗口会显示**本机局域网 IP**，点击「复制 IP」即可复制。
-2. 主机端：**连接配置 → 服务端配置 (主机模式)...** —— 角色选「主机 (Server)」，填写**本机名称**（如 `MacPC`）与端口 `24800`（默认），点击「保存配置」。
-3. 主机端：**主机管理 → 控制机器列表...** —— 填入被控机名称（必须与被控机端的**本机名称**完全一致，区分大小写），点击「添加/更新」。
-4. 主机端：**主机管理 → 屏幕布局...** —— 将被控机屏幕块拖动到主机屏幕旁（松手自动磁吸对齐，不会重叠），或选中被控机后用「放主机左/右/上/下」快捷按钮一键贴边居中。亮绿色粗边表示可穿越边缘。运行期间修改布局会立即生效；主机屏幕块标有 `★`。
-5. 主机端：在主窗口点击「启动共享」（或「服务 → 启动共享」）。
+1. 两台电脑都启动 OpenSynergy。主窗口会显示**本机局域网 IP**（已自动过滤虚拟网卡/VPN 接口）以及本机持久化 **端到端加密指纹**。
+2. 主机端：**连接配置 → 服务端配置 (主机模式)...** —— 角色选「主机 (Server)」，填写**本机名称**（如 `MacPC`）与端口 `24800`（默认），按需调整安全/切屏/剪贴板选项后点击「保存配置」。
+3. 主机端：在主窗口点击「启动共享」（或「服务 → 启动共享」）。
+4. 添加被控机（二选一）：
+   - **一键批准（推荐）：** 直接在被控机端连接主机，主机主窗口顶部会弹出新设备请求横幅（显示名称、IP 与指纹），点击「批准」即可自动添加并加入信任列表。
+   - **手动添加：** 打开**主机管理 → 控制机器列表...**，填入被控机名称（必须与被控机端的**本机名称**完全一致，区分大小写），按需配置单机选项（Ctrl↔Cmd 互换、滚轮反转、指针倍率）并点击「添加/更新」。
+5. 主机端：**主机管理 → 屏幕布局...** —— 将被控机屏幕块拖动到主机屏幕旁（松手自动磁吸对齐，不会重叠），或选中被控机后用「放主机左/右/上/下」快捷按钮一键贴边居中。亮绿色粗边表示可穿越边缘。运行期间修改布局会立即生效；主机屏幕块标有 `★`。
 
 配置被控机：
 
-6. 被控机端：**连接配置 → 客户端配置 (被控机模式)...** —— 角色选「被控机 (Client)」，「本机名称」必须与主机端添加的名称一致，「主机 IP」填主机显示的局域网 IP，端口保持一致；点击「保存配置」，再点击「启动共享」。被控机会主动连接主机，连接断开后自动重连；握手成功后会向主机上报真实屏幕分辨率，主机画布会自动同步尺寸。
+6. 被控机端：**连接配置 → 客户端配置 (被控机模式)...** —— 角色选「被控机 (Client)」，在**局域网自动发现**下拉框中点击「扫描」直接选择在线主机（或手动填入主机局域网 IP），若主机开启了 PIN 配对则填入 6 位 PIN；点击「保存配置」，再点击「启动共享」。
+   - 开启自动发现时，主机 DHCP 更换 IP 后被控机会自动追踪；网络断开后按指数退避自动重连。
+   - 握手成功后会自动上报多显示器真实几何信息，分辨率或显示器热插拔时自动同步主机画布。
 
 使用：
 
-7. 把主机光标推向亮绿色边缘即可切入被控机；把光标从被控机推回对应边缘即可返回主机。控制被控机期间，主机光标被停泊在主机主屏中心并隐藏。
+7. 把主机光标推向亮绿色边缘即可切入被控机；把光标从被控机推回对应边缘即可返回主机。控制被控机期间，主机光标停泊在主机屏幕中心并隐藏（Windows 端使用崩溃安全的分层遮罩窗口隐藏光标）。
 
-### 剪贴板同步
+### 全局快捷键与效率选项
 
-在**两端**都启用「同步剪贴板（文字/图片/文件）」（菜单「连接配置 → 同步剪贴板（文字/图片/文件）」，或配置文件中的 `clipboard=1`）。该功能默认开启。
+主机端默认开启全局快捷键（`hotkeys=1`）：
 
-- 光标切入被控机时，主机剪贴板自动同步到该被控机；被控机获得焦点期间，主机上新复制的内容也会即时推送。
-- 从被控机切回主机（或切到另一台被控机）时，被控机上复制的内容同步到主机，并转发给当前受控的被控机。
-- 支持的格式：纯文本（自动转换换行符）、图片（PNG 交换；Windows 侧写入 `CF_DIB` + PNG），以及在访达/资源管理器中复制的文件和文件夹。收到的文件先写入系统临时目录下的 `OpenSynergy-Clipboard/`（只保留最近两次），再以文件形式放入剪贴板，直接「粘贴」即可。
-- 单次同步上限默认 100 MB（配置项 `clipboardMaxMB`，最大 1024），超限内容不同步并在日志中提示。传输采用低优先级分块，不影响键鼠延迟。
+| 快捷键 | 功能 |
+| --- | --- |
+| `ScrollLock` | 锁定/解锁光标在当前屏幕（防止误触切屏） |
+| `Ctrl+Alt+Esc` | 紧急返回主机并释放所有已按下按键 |
+| `Ctrl+Alt+1` … `Ctrl+Alt+9` | 直接切换到第 1 台（主机）或第 2…9 台被控机 |
+| `Ctrl+Alt+方向键` | 直接切换到指定方向的相邻屏幕 |
+
+更多实用控制（在「连接配置」与「控制机器列表」中设置）：
+
+- **单机独立调优：** `Ctrl ↔ Cmd` 互换（macOS ↔ Windows 无缝快捷键）、垂直/水平滚轮反转、指针速度倍率（`0.25x`–`4.0x`）。
+- **防误触切屏：** 死角保护（`deadCornerPx`，默认 `32` 像素）、边缘停留延迟（`switchDelayMs`）、需按住 Alt/Ctrl 切屏（`switchRequireMod`）、双击边缘切屏（`doubleTapEdge`）。
+- **托盘与常驻体验：** 关闭最小化到菜单栏/系统托盘、登录开机自启、启动软件自动开始共享、切入唤醒远程黑屏、切屏光环视觉提示，以及带时间戳与级别过滤的日志导出。
+
+### 剪贴板同步与跨机文件拖拽
+
+在**两端**都启用「同步剪贴板」（菜单「连接配置 → 同步剪贴板 (实时生效)」，或配置文件中的 `clipboard=1`）。该功能默认开启。
+
+- **流式零内存放大：** 文本、图片（PNG；Windows 侧写入 `CF_DIB` + PNG，且支持图文共存）以及文件和文件夹直接从磁盘流式分块传输（峰值内存约 2 MB，32 位 Windows 7 也可稳定传输数百 MB 大文件）。
+- **按类型过滤与传输控制：** 可分别开关文字（`clipSyncText`）、图片（`clipSyncImage`）和文件（`clipSyncFiles`）；支持查看实时传输进度并随时取消。
+- **可选按需延迟拉取（Lazy）：** 开启 `clipLazy=1` 后，超过 `clipLazyThresholdKB`（默认 `512` KB）的内容会先通告元数据，按需触发后再拉取。
+- **接收文件落盘：** 写入系统临时目录下的 `OpenSynergy-Clipboard/`（仅保留最近两次），随后以文件形式放入剪贴板，直接「粘贴」即可。
+- **跨机文件拖拽（`dragDrop=1`）：** 按住鼠标左键将文件拖过亮绿色共享边缘，即可直接流式传输到目标机。
+- **大小上限：** 单次上限默认 100 MB（`clipboardMaxMB`，最大 `1024`）。剪贴板与拖拽采用有界低优先级分块，不影响键鼠低延迟。
 - macOS 读取「桌面/文稿/下载」中的文件时，系统可能弹出文件访问授权，请允许。
 
 ### Windows 锁屏 / UAC 支持（后台服务）
 
 Windows 将锁屏、开机登录界面与 UAC 弹窗隔离在 `WinSta0\Winlogon` 安全桌面中，普通进程（即便是管理员）无法向其注入键鼠事件。如需在锁屏状态下继续控制 Windows 电脑：
 
-1. 在 Windows 端打开 OpenSynergy，配置好角色、名称、端口与主机 IP，点击「保存配置」。
-2. 选择「**服务 → 启用锁屏后台服务**」并在 UAC 弹窗中点击「是」（配置窗口中也提供服务按钮）。
+1. 在 Windows 端打开 OpenSynergy，配置好角色、名称、端口、安全选项与主机 IP，点击「保存配置」。
+2. 选择「**服务 → 启用锁屏后台服务**」并在 UAC 弹窗中点击「是」。
    - 安装的 Windows 服务名为 `OpenSynergy`（`LocalSystem`、开机自启）。
    - 服务运行在 Session 0，会自动将工作进程 `open-synergy-cli.exe --service-worker` 以 `SYSTEM` 身份启动到当前活跃交互会话（`WTSGetActiveConsoleSessionId`）。
-   - 输入捕获与注入线程通过 `OpenInputDesktop` + `SetThreadDesktop` 自动跟随 `Default` ↔ `Winlogon` 桌面切换；锁屏桌面会跳过剪贴板同步，防止内容泄露。
-   - 配置文件会复制到 `%ProgramData%\OpenSynergy\open-synergy.conf`（支持中文用户名及开机未登录状态），运行日志写入 `%ProgramData%\OpenSynergy\service.log`。
+   - 输入捕获与注入线程通过 `OpenInputDesktop` + `SetThreadDesktop` 自动跟随 `Default` ↔ `Winlogon` 桌面切换；锁屏桌面会跳过剪贴板同步以防泄露，登录后剪贴板工作线程会自动重新附着到活跃的 `Default` 桌面。
+   - 配置文件以 UTF-8 安全方式复制到 `%ProgramData%\OpenSynergy\open-synergy.conf`（支持中文用户名及开机未登录状态），运行日志写入 `%ProgramData%\OpenSynergy\service.log`。
 3. 修改配置后，请先停止再重新启动服务（「服务 → 停止锁屏后台服务」→「启动锁屏后台服务」）以应用新配置。
 4. 也可以在管理员命令行中执行相同操作：
 
@@ -210,7 +256,7 @@ Windows 将锁屏、开机登录界面与 UAC 弹窗隔离在 `WinSta0\Winlogon`
 
 ### CLI（命令行）
 
-`open-synergy-cli` 是无界面可执行文件（macOS 位于 `build/open-synergy-cli`，Windows 为 `open-synergy-cli.exe`），适合脚本调用、调试以及免权限测试。
+`open-synergy-cli` 是无界面可执行文件（macOS 为 `build/open-synergy-cli`，Linux 为 `build-linux/open-synergy-cli`，Windows 为 `open-synergy-cli.exe`），适合 Linux X11 环境、脚本调用、调试以及免权限测试。
 
 ```sh
 # 主机（演示模式：null 后端 + 合成事件，无需输入权限）
@@ -232,6 +278,12 @@ open-synergy-cli --backend null --role client --name ClientA \
 | `--listen-host <ip>` | 监听地址（主机角色，默认 `0.0.0.0`） |
 | `--backend real\|null` | 输入后端（`null` 表示不捕获/不注入真实输入，用于测试） |
 | `--no-clipboard` | 关闭剪贴板同步（文字/图片/文件） |
+| `--no-encryption` | 关闭 Noise_XX 端到端加密（明文调试模式） |
+| `--require-pairing` | 启用 PIN 配对或信任指纹验证 |
+| `--pin <6-digits>` | 配对 PIN（主机期望 PIN / 客户端连接 PIN） |
+| `--no-discovery` | 关闭 UDP 局域网自动发现 |
+| `--dead-corner <px>` | 屏幕四角防误触死区像素（默认 `32`） |
+| `--switch-delay <ms>` | 边缘停留切屏延迟（毫秒） |
 | `--client <name>=<x>,<y>,<w>,<h>@<ip>[:<port>]` | 在布局中添加或更新一台被控机 |
 | `--demo` | 合成鼠标/键盘事件（null 后端集成演示） |
 | `--install-service` / `--uninstall-service` / `--start-service` / `--stop-service` / `--restart-service` | 仅 Windows：管理锁屏后台服务（需管理员权限） |
@@ -241,7 +293,7 @@ open-synergy-cli --backend null --role client --name ClientA \
 
 ## 配置文件
 
-GUI 与 CLI 共用同一套 INI 风格格式。GUI 保存于 `~/.open-synergy.conf`（Windows 为 `%USERPROFILE%\.open-synergy.conf`）；CLI 使用 `--config` 指定的路径。
+GUI 与 CLI 共用同一套 UTF-8 原子保存的 INI 配置文件。GUI 保存于 `~/.open-synergy.conf`（Windows 为 `%USERPROFILE%\.open-synergy.conf`），持久化 X25519 身份密钥默认保存在同目录的 `.open-synergy.key`。
 
 ```ini
 [app]
@@ -254,6 +306,27 @@ serverPort=24800
 backend=real
 clipboard=1
 clipboardMaxMB=100
+clipSyncText=1
+clipSyncImage=1
+clipSyncFiles=1
+clipLazy=0
+clipLazyThresholdKB=512
+deadCornerPx=32
+switchDelayMs=0
+switchRequireMod=0
+doubleTapEdge=0
+hotkeys=1
+autoStartSharing=0
+launchAtLogin=0
+closeToTray=1
+wakeOnEnter=1
+visualSwitchCue=1
+dragDrop=1
+language=auto
+encryption=1
+requirePairing=0
+discovery=1
+discoveryPort=24801
 
 [screen "MyMac"]
 x=0
@@ -272,67 +345,98 @@ h=1080
 ip=192.168.1.20
 port=24800
 host=0
+swapCmdCtrl=1
+invertScrollV=0
+invertScrollH=0
+mouseScale=1
+
+[trusted]
+WinPC=A1B2:C3D4:E5F6:7890
 ```
 
 | 键 | 含义 |
 | --- | --- |
-| `role` | `server`（主机）或 `client`（被控机） |
-| `name` | 本机屏幕名称；区分大小写，必须与主机控制机器列表中的名称一致 |
-| `listen` | 主机监听地址（默认 `0.0.0.0`） |
-| `port` | 主机监听端口 / 屏幕默认端口（默认 `24800`） |
+| `role`、`name` | `server`（主机）或 `client`（被控机）；区分大小写的屏幕名 |
+| `listen`、`port` | 主机监听地址（`0.0.0.0`）与 TCP 端口（默认 `24800`） |
 | `serverHost`、`serverPort` | 被控机连接的主机地址与端口 |
 | `backend` | `real`（默认）或 `null`（虚拟测试后端） |
-| `clipboard` | `1` 开启剪贴板同步（默认），`0` 关闭 |
-| `clipboardMaxMB` | 单次剪贴板同步上限（MB），默认 `100`，最大 `1024` |
-| `[screen "<name>"]` | 单个屏幕矩形：`x`、`y`、`w`、`h`（虚拟桌面中的像素矩形）、`ip`（备注信息）、`port`，以及 `host=1`（唯一的主机屏幕）或 `host=0`（被控机） |
+| `clipboard`、`clipboardMaxMB` | 剪贴板同步总开关（默认 `1`）及单次上限（MB，默认 `100`，最大 `1024`） |
+| `clipSyncText`、`clipSyncImage`、`clipSyncFiles` | 剪贴板按类型过滤开关（均默认 `1`） |
+| `clipLazy`、`clipLazyThresholdKB` | 按需延迟拉取开关（默认 `0`）及阈值（KB，`16`–`65536`，默认 `512`） |
+| `deadCornerPx`、`switchDelayMs`、`switchRequireMod`、`doubleTapEdge` | 防误触切屏设置（死角 `0`–`300` px、停留 `0`–`2000` ms、需按 Alt/Ctrl、双击边缘） |
+| `hotkeys` | 主机全局快捷键开关（默认 `1`） |
+| `autoStartSharing`、`launchAtLogin`、`closeToTray` | 启动自动共享、登录开机自启、关闭最小化到托盘 |
+| `wakeOnEnter`、`visualSwitchCue`、`dragDrop` | 切入自动唤醒、切屏光环提示、跨机文件拖拽 |
+| `language` | 界面语言：`auto`（默认）、`zh` 或 `en` |
+| `encryption`、`requirePairing`、`pairingPin`、`identityKeyPath` | Noise_XX 端到端加密（默认 `1`）、配对模式、6 位 PIN、自定义身份密钥路径 |
+| `discovery`、`discoveryPort` | UDP 局域网自动发现开关（默认 `1`）及端口（默认 `24801`） |
+| `[screen "<name>"]` | 屏幕矩形（`x`、`y`、`w`、`h`、`ip`、`port`、`host=1\|0`）及单机项 `swapCmdCtrl`、`invertScrollV`、`invertScrollH`、`mouseScale`（`0.25`–`4.0`） |
+| `[trusted]` | TOFU 已信任对端指纹列表（`<对端名称>=<指纹>`） |
 
 ## 架构
 
 ```
-src/core/       协议编解码（12 字节帧头）/ TCP 网络 / 布局几何 /
-                配置 / 引擎 / HID 键码映射 / 剪贴板模型与同步
-src/platform/   平台抽象接口：IScreenInfo / IInputInjector / IInputCapture / IClipboard
-  macos/        CGEventTap 捕获、CGEvent 注入、权限检测、NSPasteboard
-  windows/      WH_KEYBOARD_LL / WH_MOUSE_LL 钩子、SendInput、剪贴板、Windows 服务
-src/app/        CLI、macOS AppKit GUI、Windows Win32 GUI、Info.plist
-tests/          协议/布局/键码/配置单测 + 双引擎回环集成测试
-cmake/          MinGW-w64 交叉编译工具链文件（Win7 i686、Win10/11 x86_64）
-scripts/        构建与打包脚本
-packaging/      NSIS 安装包脚本
-.devcontainer/  用于 Windows 交叉编译的 Codespaces 环境
+src/core/         协议编解码（12 字节帧头 + 流式 OSCB）/ Noise_XX 加密
+                  （X25519 + ChaCha20-Poly1305 + SHA-256/HKDF）/ UDP 局域网发现 /
+                  TCP 网络 / 布局几何 / 配置 / 引擎 / HID 键码映射 /
+                  流式剪贴板与跨机拖拽 / 分级日志
+src/platform/     平台抽象接口：IScreenInfo / IInputInjector / IInputCapture / IClipboard
+  macos/          CGEventTap 捕获、CGEvent 注入、多显示器、权限检测、NSPasteboard
+  windows/        WH_KEYBOARD_LL / WH_MOUSE_LL 钩子、SendInput（VIRTUALDESK）、遮罩隐藏光标、
+                  剪贴板、LocalSystem 锁屏后台服务
+  linux/          X11 / XTest / XRandR / XFixes 捕获与注入、xclip 剪贴板（无头 Null 回退）
+src/app/          CLI、共享 GuiModel 与双语 I18n、macOS AppKit GUI、Windows Win32 GUI、Info.plist
+tests/            协议、RFC 加密向量、局域网发现、布局、键码、配置、GUI 模型，以及
+                  双引擎加密回环 / 流式剪贴板 / 跨机拖拽集成测试
+cmake/            MinGW-w64 交叉编译工具链文件（Win7 i686、Win10/11 x86_64）
+scripts/          macOS 打包、MSVC 本机构建与 MinGW-w64 Windows 交叉构建脚本
+packaging/        NSIS MUI2 安装包、Windows VERSIONINFO 资源、ComCtl32 v6 清单与图标资产
+.github/workflows GitHub Actions 跨平台 CI（macOS Universal、Linux X11、Windows x86/x64）
+.devcontainer/    用于 Windows 交叉编译的 Codespaces 环境
 ```
 
-- 线协议以 USB HID 用法码为标准键码（macOS 虚拟键码与 Windows 扫描码互不兼容），两端各维护自己的映射表（`src/core/KeyMap.cpp`）。
-- 鼠标使用被控机屏幕像素空间中的绝对坐标，不受两端鼠标加速设置影响。
-- 引擎（`src/core/Engine.cpp`）是切换状态机的唯一持有者：主机以主屏原点计算虚拟桌面坐标；进入被控机后把本地光标停泊在屏幕中心，并用其位移增量推进被控机虚拟坐标，越界即切换。被控机只是无状态的注入端。
+- **统一键码映射：** 线协议以 USB HID 用法码为标准键码（`src/core/KeyMap.cpp`），并配合 Unicode 码点回退（`KeyUnicode`），让 macOS 虚拟键码、Windows 扫描码与 Linux X11 KeySym 准确互译。
+- **虚拟桌面坐标：** 鼠标使用目标屏幕虚拟桌面空间（覆盖该机全部显示器）中的绝对像素坐标，不受两端鼠标加速设置影响。
+- **加密传输层：** TCP 建立后先执行 Noise_XX 风格认证握手（X25519 + ChaCha20-Poly1305 + SHA-256/HKDF），后续所有帧均经单调 64 位 nonce 的 AEAD 分组加密传输。
+- **单状态机引擎：** `Engine`（`src/core/Engine.cpp`）唯一持有切换状态机、全局快捷键、多屏几何热更新及流式剪贴板/拖拽工作线程（`src/core/EngineClipboard.cpp`）；被控机为无状态注入端。
 
 ## 测试
 
 ```sh
 cmake --build build && ./build/synergy-tests   # macOS
-ctest --test-dir build                         # 通过 CTest 运行同样的测试
+ctest --test-dir build --output-on-failure     # 通过 CTest 运行同样的测试
 ```
 
-MSVC 构建请使用：`ctest --test-dir build-win -C Release --output-on-failure`。交叉编译产物中包含 `build-win-cross/synergy-tests.exe` 与 `build-win-cross-x64/synergy-tests.exe`。
+Linux：`ctest --test-dir build-linux --output-on-failure`。MSVC：`ctest --test-dir build-win -C Release --output-on-failure`。交叉编译产物同样包含 `build-win-cross/synergy-tests.exe` 与 `build-win-cross-x64/synergy-tests.exe`。
 
-覆盖范围：帧编解码（含分片喂入与坏数据）、布局相邻与越界判定、双平台 HID 映射、配置往返、server/client 双引擎回环（切换、按键转发、返回释放）、剪贴板序列化 / 分块重组 / 路径净化 / 文件落盘，以及双引擎剪贴板同步（切入下发、切回上传、不回环）。
+测试套件覆盖（`tests/test_main.cpp`）：
+
+- 帧编解码与增量 `FrameParser`（分片喂入、游标压缩、坏数据拒收）
+- 密码学 RFC 标准测试向量（FIPS 180-4 SHA-256、RFC 2104 HMAC-SHA256、RFC 5869 HKDF、RFC 7748 X25519、RFC 8439 ChaCha20-Poly1305）与 Noise_XX 加密握手
+- UDP 局域网发现广播帧编解码
+- 布局相邻判定、多机磁吸与缩放防重叠
+- 跨平台 HID 与 X11 键码映射
+- UTF-8 原子配置往返（含单机调优项与 `[trusted]` 信任列表）
+- 双引擎加密回环集成测试（跨屏切换、死角保护、全局快捷键、Ctrl↔Cmd 互换、滚轮反转、Unicode 按键、切回释放、新设备一键批准）
+- 流式剪贴板（`OSCB`）、按需延迟拉取、路径净化、文件落盘、防回环，以及跨机文件拖拽
+- 共享 `GuiModel` 画布计算与双语 `I18n`
+- 非阻塞 TCP 连接取消响应速度
 
 ## 已知限制
 
-- 主机光标触到屏幕边缘像素即切换（操作系统把光标钳在屏幕内，无法感知「继续往外移」）。
-- 不支持非美式键盘布局、死键及 IME 组合输入（按键以 HID 用法码 + 扫描码传输）。
-- **Windows：** 普通前台模式下，系统会拒绝向 UAC 安全桌面、锁屏/登录界面及更高完整性进程（UIPI）注入输入。安装 `LocalSystem` 锁屏后台服务（见上文）后，即可在锁屏、登录界面及 UAC 弹窗下正常控制；`Ctrl+Alt+Del` 仍受限制。若捕获钩子失败或需要控制管理员权限窗口，请以管理员身份运行。
-- **macOS：** 锁屏 / 登录窗口下不可控。
-- 超过配置上限的剪贴板内容不会同步。
-- 暂不支持多显示器主机。
+- **键盘布局与输入法：** 按键以 USB HID 用法码 + Unicode 码点回退传输，常规非 ASCII 字符可正常输入，但跨机实时 IME 候选/预编辑状态暂不同步。
+- **Windows：** 普通前台模式下，系统会拒绝向 UAC 安全桌面、锁屏/登录界面及更高完整性进程（UIPI）注入输入。安装 `LocalSystem` 锁屏后台服务（见上文）后，即可在锁屏、登录界面及 UAC 弹窗下正常控制；`Ctrl+Alt+Del` 仍受 Windows 安全策略限制。
+- **macOS：** 锁屏 / 登录窗口下不可控。发布包为 ad-hoc 签名、未经 Apple 公证（首次启动请右键 →「打开」）。
+- **Linux：** 当前仅提供 CLI 与 X11（`XTest`/`XRandR`/`XFixes`）后端；Wayland 会话需依赖 XWayland，原生 `libei` / XDG RemoteDesktop Portal 位于后续路线图。
+- **剪贴板大小：** 超过 `clipboardMaxMB`（默认 100 MB、上限 1024 MB）的内容不会同步。
 
 ## 安全说明
 
-自 **0.1.0** 起，OpenSynergy 默认启用**零依赖端到端加密（Noise_XX：X25519 密钥交换 + ChaCha20-Poly1305 AEAD 认证加密 + SHA-256 持久化指纹）**，保护键鼠输入与剪贴板/文件传输免受局域网窃听与篡改。建议在共享网络环境中同时开启「PIN 配对 / 信任验证」模式，并通过设备指纹确认对方身份。调试排错时可通过配置 `encryption=0` 或 CLI `--no-encryption` 退回明文模式。
+自 **0.0.2** 起，OpenSynergy 默认启用**零依赖端到端加密（Noise_XX：X25519 密钥交换 + ChaCha20-Poly1305 AEAD 认证加密 + SHA-256/HKDF 持久化指纹）**，保护键鼠输入与剪贴板/文件传输免受局域网窃听与篡改。建议在共享网络环境中同时开启「PIN 配对 / 信任验证」模式（`requirePairing=1` / `--require-pairing`），并通过设备指纹确认对方身份。调试排错或兼容 v0.0.1 时，可通过配置 `encryption=0` 或 CLI `--no-encryption` 退回明文模式。
 
 ## 路线图
 
-已在 0.1.0 完成：端到端加密与 PIN 配对、局域网自动发现与一键批准、多显示器与热分辨率同步、Ctrl↔Cmd 互换与单机调优、死角保护与边缘延迟、全局快捷键、系统托盘与开机自启、流式零内存放大剪贴板与按需拉取、跨机文件拖拽、Linux X11 后端、双语界面及 GitHub Actions CI。
+已在 **0.0.2** 完成：Noise_XX 端到端加密与 PIN/TOFU 配对、UDP 局域网自动发现与一键批准、多显示器虚拟桌面与热分辨率同步、Ctrl↔Cmd 互换与单机调优、死角保护与边缘延迟/修饰键/双击切屏、全局快捷键、菜单栏/系统托盘与开机自启、流式零内存放大剪贴板与按需拉取、跨机文件拖拽、Linux X11 CLI 后端、macOS Universal 通用包、双语界面、应用与托盘图标设计及 GitHub Actions CI。
 
 后续探索方向：Wayland 原生 `libei` / XDG RemoteDesktop Portal 后端、Linux 原生 GUI、系统原生延迟渲染剪贴板集成（`WM_RENDERFORMAT` / `NSPasteboardItemDataProvider`）。
 

@@ -71,7 +71,7 @@ inline constexpr const char* kClientGuideSteps =
     u8"说明：\n"
     u8"• 本机屏幕分辨率会在握手成功后自动上报给主机，主机画布将自动调整对应屏幕尺寸并保持相邻边缘对齐。\n"
     u8"• 切出或断线时会自动释放所有已按下的键盘和鼠标按键，避免出现卡键。\n"
-    u8"• 当前为局域网明文协议，请仅在可信的家庭或办公内网环境中使用。";
+    u8"• 默认启用 Noise_XX 端到端加密（X25519 + ChaCha20-Poly1305）；在共享网络中建议同时开启 PIN 配对或信任验证。";
 
 inline constexpr const char* kClientGuideStepsWin =
     u8"快速连接步骤（被控机端）：\r\n"
@@ -82,7 +82,7 @@ inline constexpr const char* kClientGuideStepsWin =
     u8"注意事项（Windows）：\r\n"
     u8"• 本机分辨率会在握手后自动上报给主机，主机画布会自动同步尺寸。\r\n"
     u8"• 请确认 Windows 防火墙允许 OpenSynergy 访问局域网；如需远程控制管理员权限窗口，请右键以「管理员身份」运行本软件。\r\n"
-    u8"• 系统安全限制：普通前台运行时，Windows 锁屏、UAC 提权弹窗与高完整性窗口无法注入。点击顶部「启用锁屏服务」安装后台服务（LocalSystem）后即可在锁屏、登录界面及 UAC 下正常使用；Ctrl+Alt+Del 仍需本地或配置系统策略后发送。当前为局域网明文协议，请仅在可信内网使用。";
+    u8"• 系统安全限制：普通前台运行时，Windows 锁屏、UAC 提权弹窗与高完整性窗口无法注入。点击顶部「启用锁屏服务」安装后台服务（LocalSystem）后即可在锁屏、登录界面及 UAC 下正常使用；Ctrl+Alt+Del 仍需本地或配置系统策略后发送。默认启用 Noise_XX 端到端加密，共享网络中建议配合 PIN 配对使用。";
 
 inline constexpr const char* kFullHelpTitle = u8"OpenSynergy 使用说明与功能介绍";
 
@@ -128,7 +128,7 @@ inline constexpr const char* kFullHelpBody =
     u8"• 日志提示 unknown client：表示被控机的「本机名称」未添加到主机，或大小写不一致，请核对两端名称。\n"
     u8"• 光标移到边缘无法切换：请检查（1）主机屏幕布局画布中两屏之间是否显示「亮绿色粗边」；（2）被控机状态是否为「● 在线」；（3）macOS 权限是否已生效。\n\n"
 
-    u8"【六、安全加密、快捷键与新特性（0.1.0）】\n"
+    u8"【六、安全加密、快捷键与新特性（0.0.2）】\n"
     u8"• 端到端加密与配对：默认启用零依赖 Noise_XX（X25519 + ChaCha20-Poly1305）加密并显示持久化指纹；可开启 PIN 配对/信任验证，新设备接入时主机顶部支持一键批准。\n"
     u8"• 局域网自动发现：客户端可在「连接配置」中直接扫描并选中在线主机，DHCP 更换 IP 后可自动追踪。\n"
     u8"• 单机效率选项与防误触：在「控制机器列表」中可按被控机单独开启 Ctrl ↔ Cmd 互换、滚轮反转与指针倍率；在「连接配置」中可设置死角保护、切屏延迟、需按 Alt/Ctrl 或双击边缘切屏。\n"
