@@ -56,7 +56,7 @@ struct AppConfig {
   bool doubleTapEdge = false;      // require touching edge twice within 350ms
 
   // Hotkeys (P1):
-  bool hotkeysEnabled = true;      // ScrollLock = lock screen, Ctrl+Alt+Esc = return host, Ctrl+Alt+1..9/Arrows = switch
+  bool hotkeysEnabled = true;      // Ctrl+Alt+Esc = return host, Ctrl+Alt+1..9/Arrows = switch
 
   // UX & Startup (P1/P2/P3):
   bool autoStartSharing = false;
@@ -65,6 +65,7 @@ struct AppConfig {
   bool wakeOnEnter = true;
   bool visualSwitchCue = true;
   bool dragDropEnabled = true;
+  bool useWindowsService = true;   // Windows: prefer LocalSystem lock-screen/UAC background service
   std::string language = "auto";   // "auto", "zh", "en"
 
   // Security & Discovery (P2):

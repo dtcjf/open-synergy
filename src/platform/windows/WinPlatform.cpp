@@ -81,7 +81,8 @@ struct ThreadDeskState {
   HDESK origDesk = nullptr;
   HDESK desk = nullptr;
   std::wstring name;
-  std::wstring lastDenied;
+  std::wstring lastErrKey;
+  DWORD lastErrCode = 0;
   int64_t lastCheckMs = 0;
   ~ThreadDeskState() {
     if (desk) {
@@ -92,23 +93,53 @@ struct ThreadDeskState {
   }
 };
 
+HDESK openActiveInputDesktopWithRecovery(DWORD& outErr) {
+  outErr = 0;
+  constexpr DWORD kDesiredAccess =
+      DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS |
+      DESKTOP_CREATEMENU | DESKTOP_CREATEWINDOW |
+      DESKTOP_ENUMERATE | DESKTOP_HOOKCONTROL |
+      DESKTOP_SWITCHDESKTOP;
+  HDESK input = OpenInputDesktop(0, FALSE, kDesiredAccess);
+  if (!input) input = OpenInputDesktop(0, FALSE, MAXIMUM_ALLOWED);
+  if (input) return input;
+  outErr = GetLastError();
+  if (outErr == ERROR_INVALID_HANDLE || outErr == ERROR_FILE_NOT_FOUND) {
+    HWINSTA ws = OpenWindowStationW(L"WinSta0", FALSE, MAXIMUM_ALLOWED);
+    if (ws) {
+      if (SetProcessWindowStation(ws)) {
+        input = OpenInputDesktop(0, FALSE, kDesiredAccess);
+        if (!input) input = OpenInputDesktop(0, FALSE, MAXIMUM_ALLOWED);
+        if (input) {
+          outErr = 0;
+          return input;
+        }
+        outErr = GetLastError();
+      } else {
+        CloseWindowStation(ws);
+      }
+    }
+  }
+  return nullptr;
+}
+
 bool syncThreadToInputDesktop(bool force) {
   thread_local ThreadDeskState st;
   int64_t now = nowMs();
-  if (!force && now - st.lastCheckMs < 150) return false;
+  if (!force && now - st.lastCheckMs < 30) return false;
   st.lastCheckMs = now;
 
-  HDESK input = OpenInputDesktop(0, FALSE,
-                                 DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS |
-                                     DESKTOP_CREATEMENU | DESKTOP_CREATEWINDOW |
-                                     DESKTOP_ENUMERATE | DESKTOP_HOOKCONTROL |
-                                     DESKTOP_SWITCHDESKTOP);
-  if (!input) input = OpenInputDesktop(0, FALSE, MAXIMUM_ALLOWED);
+  DWORD openErr = 0;
+  HDESK input = openActiveInputDesktopWithRecovery(openErr);
   if (!input) {
-    DWORD err = GetLastError();
-    if (err == ERROR_ACCESS_DENIED && st.lastDenied != L"<OpenInputDesktop>") {
-      st.lastDenied = L"<OpenInputDesktop>";
-      OSYN_LOGW("cannot open active desktop (lock screen/UAC requires the OpenSynergy background service)");
+    if (st.lastErrKey != L"<OpenInputDesktop>" || st.lastErrCode != openErr) {
+      st.lastErrKey = L"<OpenInputDesktop>";
+      st.lastErrCode = openErr;
+      if (openErr == ERROR_ACCESS_DENIED) {
+        OSYN_LOGW("cannot open active desktop (lock screen/UAC requires the OpenSynergy background service)");
+      } else {
+        OSYN_LOGW("OpenInputDesktop failed (error " + std::to_string(openErr) + ")");
+      }
     }
     return false;
   }
@@ -120,24 +151,32 @@ bool syncThreadToInputDesktop(bool force) {
   if (!target.empty() && _wcsicmp(target.c_str(), current.c_str()) == 0) {
     CloseDesktop(input);
     st.name = target;
-    st.lastDenied.clear();
+    st.lastErrKey.clear();
+    st.lastErrCode = 0;
     return false;
   }
 
   if (!SetThreadDesktop(input)) {
     DWORD err = GetLastError();
     CloseDesktop(input);
-    if (err == ERROR_ACCESS_DENIED && st.lastDenied != target) {
-      st.lastDenied = target;
-      OSYN_LOGW("cannot attach to desktop '" + narrowAscii(target) +
-                "' (enable the OpenSynergy lock-screen service to control lock screen/UAC)");
+    if (st.lastErrKey != target || st.lastErrCode != err) {
+      st.lastErrKey = target;
+      st.lastErrCode = err;
+      if (err == ERROR_ACCESS_DENIED) {
+        OSYN_LOGW("cannot attach to desktop '" + narrowAscii(target) +
+                  "' (enable the OpenSynergy lock-screen service to control lock screen/UAC)");
+      } else {
+        OSYN_LOGW("SetThreadDesktop('" + narrowAscii(target) + "') failed (error " +
+                  std::to_string(err) + ")");
+      }
     }
     return false;
   }
   if (st.desk) CloseDesktop(st.desk);
   st.desk = input;
   st.name = target;
-  st.lastDenied.clear();
+  st.lastErrKey.clear();
+  st.lastErrCode = 0;
   OSYN_LOGI("attached input thread to desktop: " + narrowAscii(target));
   return true;
 }
@@ -238,7 +277,7 @@ class WinOverlayHelper {
       HDESK origDesk = GetThreadDesktop(GetCurrentThreadId());
       HDESK ownedDesk = nullptr;
       std::wstring currentDesk = desktopName(origDesk);
-      std::wstring deniedDesk;
+      int64_t retryAfterMs = 0;
       int64_t lastDeskCheck = nowMs();
 
       createOverlays();
@@ -276,11 +315,10 @@ class WinOverlayHelper {
         if (quit || stopRequested_.load(std::memory_order_acquire)) break;
 
         int64_t now = nowMs();
-        if (now - lastDeskCheck >= 250) {
+        if (now - lastDeskCheck >= 250 && now >= retryAfterMs) {
           lastDeskCheck = now;
           std::wstring activeDesk = queryActiveInputDesktopName();
-          if (!activeDesk.empty() && _wcsicmp(activeDesk.c_str(), currentDesk.c_str()) != 0 &&
-              activeDesk != deniedDesk) {
+          if (!activeDesk.empty() && _wcsicmp(activeDesk.c_str(), currentDesk.c_str()) != 0) {
             HDESK nextDesk = OpenInputDesktop(0, FALSE,
                                               DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS |
                                                   DESKTOP_CREATEWINDOW | DESKTOP_ENUMERATE);
@@ -291,9 +329,9 @@ class WinOverlayHelper {
                 if (ownedDesk) CloseDesktop(ownedDesk);
                 ownedDesk = nextDesk;
                 currentDesk = activeDesk;
-                deniedDesk.clear();
+                retryAfterMs = 0;
               } else {
-                deniedDesk = activeDesk;
+                retryAfterMs = now + 500;
                 CloseDesktop(nextDesk);
               }
               createOverlays();
@@ -302,7 +340,7 @@ class WinOverlayHelper {
                              SWP_NOACTIVATE | SWP_SHOWWINDOW);
               }
             } else {
-              deniedDesk = activeDesk;
+              retryAfterMs = now + 500;
             }
           }
         }
@@ -425,8 +463,8 @@ struct WinInjector : IInputInjector {
   }
   ~WinInjector() override { overlay.stop(); }
 
-  static void send(const INPUT& in) {
-    syncThreadToInputDesktop(false);
+  static void send(const INPUT& in, bool forceSync = false) {
+    syncThreadToInputDesktop(forceSync);
     INPUT tagged = in;
     if (tagged.type == INPUT_MOUSE) tagged.mi.dwExtraInfo = kOsynInjectedTag;
     else if (tagged.type == INPUT_KEYBOARD) tagged.ki.dwExtraInfo = kOsynInjectedTag;
@@ -435,6 +473,10 @@ struct WinInjector : IInputInjector {
         SendInput(1, &tagged, sizeof(INPUT));
       }
     }
+  }
+
+  void syncActiveDesktop() override {
+    syncThreadToInputDesktop(true);
   }
 
   void moveTo(int x, int y) override {
@@ -451,11 +493,11 @@ struct WinInjector : IInputInjector {
       in.mi.dy = LONG(std::min<int64_t>(65535, std::max<int64_t>(0, dy)));
     }
     in.mi.dwFlags = MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE | MOUSEEVENTF_VIRTUALDESK;
-    send(in);
+    send(in, false);
   }
 
   void beginRemoteCapture(int parkX, int parkY) override {
-    syncThreadToInputDesktop(false);
+    syncThreadToInputDesktop(true);
     MonitorRect vb = queryWinVirtualBounds();
     int gx = vb.x + parkX;
     int gy = vb.y + parkY;
@@ -463,7 +505,7 @@ struct WinInjector : IInputInjector {
     overlay.showCursorShield(gx, gy);
   }
   void endRemoteCapture(int returnX, int returnY) override {
-    syncThreadToInputDesktop(false);
+    syncThreadToInputDesktop(true);
     overlay.hideCursorShield();
     MonitorRect vb = queryWinVirtualBounds();
     SetCursorPos(vb.x + returnX, vb.y + returnY);
@@ -475,11 +517,23 @@ struct WinInjector : IInputInjector {
   }
 
   void wakeDisplay() override {
+    syncThreadToInputDesktop(true);
     SetThreadExecutionState(ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
-    INPUT in{};
-    in.type = INPUT_MOUSE;
-    in.mi.dwFlags = MOUSEEVENTF_MOVE;
-    send(in);
+    // Tiny non-zero relative nudge reliably wakes sleeping monitors & unhides the lock-screen cursor.
+    INPUT nudge[2]{};
+    nudge[0].type = INPUT_MOUSE;
+    nudge[0].mi.dx = 1;
+    nudge[0].mi.dy = 0;
+    nudge[0].mi.dwFlags = MOUSEEVENTF_MOVE;
+    nudge[0].mi.dwExtraInfo = kOsynInjectedTag;
+    nudge[1].type = INPUT_MOUSE;
+    nudge[1].mi.dx = -1;
+    nudge[1].mi.dy = 0;
+    nudge[1].mi.dwFlags = MOUSEEVENTF_MOVE;
+    nudge[1].mi.dwExtraInfo = kOsynInjectedTag;
+    if (SendInput(2, nudge, sizeof(INPUT)) == 0 && syncThreadToInputDesktop(true)) {
+      SendInput(2, nudge, sizeof(INPUT));
+    }
   }
 
   void showSwitchCue(int x, int y) override {
@@ -505,7 +559,7 @@ struct WinInjector : IInputInjector {
         break;
       default: in.mi.dwFlags = down ? MOUSEEVENTF_LEFTDOWN : MOUSEEVENTF_LEFTUP; break;
     }
-    send(in);
+    send(in, true);
   }
 
   void button(int which, bool down) override {
@@ -551,7 +605,7 @@ struct WinInjector : IInputInjector {
       in.ki.wVk = WORD(vk);
       in.ki.dwFlags = down ? 0 : KEYEVENTF_KEYUP;
     }
-    send(in);
+    send(in, true);
   }
 
   void key(uint16_t hidUsage, bool down) override {
@@ -566,7 +620,7 @@ struct WinInjector : IInputInjector {
       in.type = INPUT_KEYBOARD;
       in.ki.wScan = u;
       in.ki.dwFlags = KEYEVENTF_UNICODE | (down ? 0 : KEYEVENTF_KEYUP);
-      send(in);
+      send(in, true);
     };
     if (codepoint <= 0xFFFF) {
       sendUnit(WORD(codepoint));
@@ -749,7 +803,8 @@ struct WinCapture : IInputCapture {
       HDESK origDesk = GetThreadDesktop(GetCurrentThreadId());
       HDESK ownedDesk = nullptr;
       std::wstring currentDesk = desktopName(origDesk);
-      std::wstring deniedDesk;
+      std::wstring lastWarnDesk;
+      int64_t retryAfterMs = 0;
       int64_t lastDeskCheck = nowMs();
       startedPromise->set_value(true);
 
@@ -764,17 +819,12 @@ struct WinCapture : IInputCapture {
         if (quit || stopRequested.load(std::memory_order_acquire)) break;
 
         int64_t now = nowMs();
-        if (now - lastDeskCheck >= 150) {
+        if (now - lastDeskCheck >= 150 && now >= retryAfterMs) {
           lastDeskCheck = now;
           std::wstring activeDesk = queryActiveInputDesktopName();
-          if (!activeDesk.empty() && _wcsicmp(activeDesk.c_str(), currentDesk.c_str()) != 0 &&
-              activeDesk != deniedDesk) {
-            HDESK nextDesk = OpenInputDesktop(0, FALSE,
-                                              DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS |
-                                                  DESKTOP_CREATEMENU | DESKTOP_CREATEWINDOW |
-                                                  DESKTOP_ENUMERATE | DESKTOP_HOOKCONTROL |
-                                                  DESKTOP_SWITCHDESKTOP);
-            if (!nextDesk) nextDesk = OpenInputDesktop(0, FALSE, MAXIMUM_ALLOWED);
+          if (!activeDesk.empty() && _wcsicmp(activeDesk.c_str(), currentDesk.c_str()) != 0) {
+            DWORD openErr = 0;
+            HDESK nextDesk = openActiveInputDesktopWithRecovery(openErr);
             if (nextDesk) {
               if (hKeyboard) { UnhookWindowsHookEx(hKeyboard); hKeyboard = nullptr; }
               if (hMouse) { UnhookWindowsHookEx(hMouse); hMouse = nullptr; }
@@ -782,17 +832,29 @@ struct WinCapture : IInputCapture {
                 if (ownedDesk) CloseDesktop(ownedDesk);
                 ownedDesk = nextDesk;
                 currentDesk = activeDesk;
-                deniedDesk.clear();
+                lastWarnDesk.clear();
+                retryAfterMs = 0;
                 if (enginePtr) enginePtr->resetHostHeldKeys();
                 OSYN_LOGI("capture hook attached to desktop: " + narrowAscii(activeDesk));
               } else {
-                deniedDesk = activeDesk;
+                DWORD err = GetLastError();
+                if (lastWarnDesk != activeDesk) {
+                  lastWarnDesk = activeDesk;
+                  OSYN_LOGW("capture SetThreadDesktop('" + narrowAscii(activeDesk) +
+                            "') failed (error " + std::to_string(err) + ")");
+                }
+                retryAfterMs = now + 500;
                 CloseDesktop(nextDesk);
               }
               hKeyboard = SetWindowsHookExA(WH_KEYBOARD_LL, keyboardHook, GetModuleHandleA(nullptr), 0);
               hMouse = SetWindowsHookExA(WH_MOUSE_LL, mouseHook, GetModuleHandleA(nullptr), 0);
             } else {
-              deniedDesk = activeDesk;
+              if (lastWarnDesk != activeDesk) {
+                lastWarnDesk = activeDesk;
+                OSYN_LOGW("capture OpenInputDesktop('" + narrowAscii(activeDesk) +
+                          "') failed (error " + std::to_string(openErr) + ")");
+              }
+              retryAfterMs = now + 500;
             }
           } else if (!hKeyboard || !hMouse) {
             // Retry hook installation if a previous desktop transition transiently failed.

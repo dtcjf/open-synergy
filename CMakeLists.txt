@@ -15,7 +15,7 @@ if(APPLE)
   endif()
 endif()
 
-project(open-synergy VERSION 0.0.3 LANGUAGES CXX)
+project(open-synergy VERSION 0.0.4 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)

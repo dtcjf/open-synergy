@@ -70,23 +70,44 @@ static std::string trimNS(NSString* s) {
   std::string activeScreenName;
   BOOL engineRunning;
   int selectedIndex;
-  int draggingIndex;
-  NSPoint lastPoint;
-  osyn::ui::CanvasTransform dragTf;
+  osyn::ui::LayoutDragSession dragSession;
   id controller;
 }
+- (void)cancelDragIfNeeded;
 @end
 
 @implementation LayoutView
 - (instancetype)initWithFrame:(NSRect)f {
   self = [super initWithFrame:f];
   selectedIndex = -1;
-  draggingIndex = -1;
+  dragSession.reset();
   engineRunning = NO;
   return self;
 }
 - (BOOL)isFlipped { return YES; }
+- (BOOL)acceptsFirstMouse:(NSEvent*)event {
+  (void)event;
+  return YES;
+}
 - (double)legendHeight { return 24.0; }
+
+- (void)resetCursorRects {
+  [super resetCursorRects];
+  NSRect b = [self bounds];
+  NSRect canvasRect = NSMakeRect(0, 0, b.size.width, std::max(0.0, b.size.height - [self legendHeight]));
+  if (canvasRect.size.width > 0 && canvasRect.size.height > 0) {
+    [self addCursorRect:canvasRect
+                 cursor:(dragSession.active() ? [NSCursor closedHandCursor] : [NSCursor openHandCursor])];
+  }
+}
+
+- (void)cancelDragIfNeeded {
+  if (screensPtr && dragSession.active()) {
+    dragSession.cancel(*screensPtr);
+    [[self window] invalidateCursorRectsForView:self];
+    [self setNeedsDisplay:YES];
+  }
+}
 
 - (osyn::ui::CanvasTransform)currentTransform {
   NSRect b = [self bounds];
@@ -122,7 +143,7 @@ static std::string trimNS(NSString* s) {
   [grid stroke];
 
   if (screensPtr) {
-    osyn::ui::CanvasTransform tf = (draggingIndex >= 0 && dragTf.scale > 0) ? dragTf : [self currentTransform];
+    osyn::ui::CanvasTransform tf = (dragSession.active() && dragSession.tf.scale > 0) ? dragSession.tf : [self currentTransform];
     const double pad = 14.0;
     const double scale = tf.scale;
     const int ox = tf.ox, oy = tf.oy;
@@ -171,22 +192,23 @@ static std::string trimNS(NSString* s) {
       NSForegroundColorAttributeName: [NSColor colorWithCalibratedRed:0.12 green:0.10 blue:0.02 alpha:1.0]
     };
 
-    for (size_t i = 0; i < screensPtr->size(); ++i) {
+    auto drawScreenCard = [&](size_t i) {
       auto& s = (*screensPtr)[i];
       bool online = !s.isHost && connectedNames.count(s.name) != 0;
       bool isActive = engineRunning && ((s.isHost && activeScreenName.empty()) ||
                                         (!s.isHost && activeScreenName == s.name));
       bool isSelected = (int(i) == selectedIndex);
-      bool isDragging = (int(i) == draggingIndex);
+      bool isDragging = (int(i) == dragSession.draggingIndex);
 
       NSRect r = NSMakeRect(pad + (s.x - ox) * scale,
                             pad + (s.y - oy) * scale,
                             std::max(24.0, s.w * scale),
                             std::max(24.0, s.h * scale));
+      CGFloat fillAlpha = isDragging ? 0.88 : 1.0;
       NSColor* fill = s.isHost
-          ? [NSColor colorWithCalibratedRed:0.17 green:0.43 blue:0.74 alpha:1.0]
-          : (online ? [NSColor colorWithCalibratedRed:0.18 green:0.56 blue:0.35 alpha:1.0]
-                    : [NSColor colorWithCalibratedRed:0.33 green:0.39 blue:0.44 alpha:1.0]);
+          ? [NSColor colorWithCalibratedRed:0.17 green:0.43 blue:0.74 alpha:fillAlpha]
+          : (online ? [NSColor colorWithCalibratedRed:0.18 green:0.56 blue:0.35 alpha:fillAlpha]
+                    : [NSColor colorWithCalibratedRed:0.33 green:0.39 blue:0.44 alpha:fillAlpha]);
       NSBezierPath* card = [NSBezierPath bezierPathWithRoundedRect:r xRadius:4 yRadius:4];
       [fill setFill];
       [card fill];
@@ -259,6 +281,14 @@ static std::string trimNS(NSString* s) {
         [pill drawAtPoint:NSMakePoint(pr.origin.x + 5, pr.origin.y + 2) withAttributes:badgeAttrs];
       }
       [NSGraphicsContext restoreGraphicsState];
+    };
+
+    for (size_t i = 0; i < screensPtr->size(); ++i) {
+      if (int(i) == dragSession.draggingIndex) continue;
+      drawScreenCard(i);
+    }
+    if (dragSession.active() && size_t(dragSession.draggingIndex) < screensPtr->size()) {
+      drawScreenCard(size_t(dragSession.draggingIndex));
     }
 
     auto edges = osyn::sharedEdges(*screensPtr);
@@ -320,10 +350,12 @@ static std::string trimNS(NSString* s) {
 - (void)mouseDown:(NSEvent*)event {
   NSPoint viewPt = [self convertPoint:event.locationInWindow fromView:nil];
   if (viewPt.y > [self bounds].size.height - [self legendHeight]) return;
-  dragTf = [self currentTransform];
-  draggingIndex = screensPtr ? osyn::ui::hitTestCanvas(*screensPtr, dragTf, 14.0, viewPt.x, viewPt.y) : -1;
-  if (draggingIndex >= 0) selectedIndex = draggingIndex;
-  lastPoint = viewPt;
+  osyn::ui::CanvasTransform tf = [self currentTransform];
+  int hit = screensPtr ? dragSession.begin(*screensPtr, tf, 14.0, viewPt.x, viewPt.y, 24.0) : -1;
+  if (hit >= 0) {
+    selectedIndex = hit;
+    [[NSCursor closedHandCursor] set];
+  }
   [self setNeedsDisplay:YES];
   if ([controller respondsToSelector:@selector(layoutSelectionChanged:)]) {
     [controller performSelector:@selector(layoutSelectionChanged:) withObject:@(selectedIndex)];
@@ -331,24 +363,19 @@ static std::string trimNS(NSString* s) {
 }
 
 - (void)mouseDragged:(NSEvent*)event {
-  if (draggingIndex < 0 || !screensPtr || size_t(draggingIndex) >= screensPtr->size() || dragTf.scale <= 0) return;
+  if (!screensPtr || !dragSession.active()) return;
   NSPoint cur = [self convertPoint:event.locationInWindow fromView:nil];
-  auto& s = (*screensPtr)[size_t(draggingIndex)];
-  s.x += int(std::lround((cur.x - lastPoint.x) / dragTf.scale));
-  s.y += int(std::lround((cur.y - lastPoint.y) / dragTf.scale));
-  osyn::snapScreenToNeighbors(*screensPtr, size_t(draggingIndex), 90, false);
-  lastPoint = cur;
-  [self setNeedsDisplay:YES];
+  if (dragSession.update(*screensPtr, cur.x, cur.y)) {
+    [self setNeedsDisplay:YES];
+  }
 }
 
 - (void)mouseUp:(NSEvent*)event {
   (void)event;
-  if (draggingIndex >= 0 && screensPtr && size_t(draggingIndex) < screensPtr->size()) {
-    osyn::snapScreenToNeighbors(*screensPtr, size_t(draggingIndex), 150, true);
-  }
-  draggingIndex = -1;
+  bool changed = screensPtr ? dragSession.finish(*screensPtr) : false;
+  [[self window] invalidateCursorRectsForView:self];
   [self setNeedsDisplay:YES];
-  if ([controller respondsToSelector:@selector(layoutDidChange)]) {
+  if (changed && [controller respondsToSelector:@selector(layoutDidChange)]) {
     [controller performSelector:@selector(layoutDidChange)];
   }
 }
@@ -379,7 +406,6 @@ static NSString* g_configPath = nil;
   NSMenu* trayMenu;
   NSMenuItem* trayStatusItem;
   NSMenuItem* trayStartItem;
-  NSMenuItem* trayLockItem;
   NSMenuItem* trayReturnHostItem;
   NSMenuItem* trayClipItem;
   NSMenuItem* trayLangAutoItem;
@@ -389,7 +415,6 @@ static NSString* g_configPath = nil;
 
   // Menus
   NSMenuItem* menuStartItem;
-  NSMenuItem* menuLockItem;
   NSMenuItem* menuClipSyncItem;
   NSMenuItem* menuCopyIpItem;
   NSMenuItem* menuLangAutoItem;
@@ -405,7 +430,6 @@ static NSString* g_configPath = nil;
   NSTextField* infoSummaryLabel;
   NSTextField* subInfoLabel;
   NSButton* startButton;
-  NSButton* lockButton;
   NSButton* copyIpButton;
   NSPopUpButton* mainLangPopup;
 
@@ -676,18 +700,9 @@ static NSString* g_configPath = nil;
 
 - (void)syncTrayAndMenus {
   BOOL running = (engine != nullptr);
-  BOOL locked = (engine && engine->isScreenLocked());
   NSString* startTitle = running ? nsTr("停止共享", "Stop Sharing") : nsTr("启动共享", "Start Sharing");
   if (menuStartItem) menuStartItem.title = startTitle;
   if (trayStartItem) trayStartItem.title = startTitle;
-  if (menuLockItem) {
-    menuLockItem.title = locked ? nsTr("解锁光标 (恢复跨屏)", "Unlock Cursor") : nsTr("锁定光标在当前屏幕", "Lock Cursor to Screen");
-    menuLockItem.enabled = running && cfg.role == osyn::Role::Server;
-  }
-  if (trayLockItem) {
-    trayLockItem.title = menuLockItem.title;
-    trayLockItem.enabled = running && cfg.role == osyn::Role::Server;
-  }
   if (trayReturnHostItem) trayReturnHostItem.enabled = running && cfg.role == osyn::Role::Server;
   if (menuClipSyncItem) {
     menuClipSyncItem.state = cfg.clipboardSync ? NSControlStateValueOn : NSControlStateValueOff;
@@ -710,10 +725,10 @@ static NSString* g_configPath = nil;
       img.size = NSMakeSize(18, 18);
       statusItem.button.image = img;
       statusItem.button.imagePosition = NSImageLeft;
-      statusItem.button.title = running ? (locked ? @" 🔒" : (activeScreenName.empty() ? @" ●" : @" ▶")) : @"";
+      statusItem.button.title = running ? (activeScreenName.empty() ? @" ●" : @" ▶") : @"";
     } else {
       NSString* badge = @"⇄";
-      if (running) badge = locked ? @"🔒" : (activeScreenName.empty() ? @"●" : @"▶");
+      if (running) badge = activeScreenName.empty() ? @"●" : @"▶";
       statusItem.button.title = [NSString stringWithFormat:@"OS %@", badge];
     }
   }
@@ -729,10 +744,6 @@ static NSString* g_configPath = nil;
           ? nsTr("被控机：已连接", "Client: Connected")
           : nsTr("被控机：连接中...", "Client: Connecting...");
     }
-  }
-  if (lockButton) {
-    lockButton.hidden = !(running && cfg.role == osyn::Role::Server);
-    lockButton.title = locked ? nsTr("🔒 已锁定", "🔒 Locked") : nsTr("🔓 锁屏", "🔓 Lock");
   }
 }
 
@@ -1066,13 +1077,6 @@ static NSString* g_configPath = nil;
   [self updateStatusTick:nil];
 }
 
-- (void)toggleLockAction:(id)sender {
-  (void)sender;
-  if (!engine || cfg.role != osyn::Role::Server) return;
-  engine->setScreenLocked(!engine->isScreenLocked());
-  [self syncTrayAndMenus];
-}
-
 - (void)returnHostAction:(id)sender {
   (void)sender;
   if (engine && cfg.role == osyn::Role::Server) engine->returnToHost();
@@ -1249,7 +1253,7 @@ static NSString* g_configPath = nil;
     delayLabel.stringValue = nsTr("切屏延迟(ms)", "Switch Delay(ms)");
     reqModCheck.title = nsTr("需按 Alt/Ctrl 切屏", "Require Alt/Ctrl");
     doubleTapCheck.title = nsTr("双击边缘切屏", "Double-Tap Edge");
-    hotkeysCheck.title = nsTr("全局快捷键(ScrollLock锁屏/Ctrl+Alt+数字)", "Hotkeys (ScrollLock / Ctrl+Alt+1..9)");
+    hotkeysCheck.title = nsTr("全局快捷键(Ctrl+Alt+Esc/数字/方向键)", "Hotkeys (Ctrl+Alt+Esc / 1..9 / Arrows)");
     dragDropCheck.title = nsTr("跨机文件拖拽", "Cross-Machine Drag & Drop");
     wakeCheck.title = nsTr("切入自动唤醒屏幕", "Wake Display on Enter");
     visualCueCheck.title = nsTr("切屏光环视觉提示", "Visual Switch Cue");
@@ -1506,6 +1510,7 @@ static NSString* g_configPath = nil;
   int idx = osyn::ui::addOrUpdateClientScreen(cfg, n, ip, updated, err);
   if (idx < 0) { [self appendLog:nsStr(err)]; return; }
   selectedScreenIndex = idx;
+  if (layoutView) layoutView->dragSession.reset();
   if (!updated) { newNameField.stringValue = @""; newIpField.stringValue = @""; }
   [self layoutDidChange];
   [self appendLog:[NSString stringWithFormat:@"%@「%@」",
@@ -1522,7 +1527,7 @@ static NSString* g_configPath = nil;
     return;
   }
   selectedScreenIndex = -1;
-  if (layoutView) layoutView->draggingIndex = -1;
+  if (layoutView) layoutView->dragSession.reset();
   [self layoutDidChange];
   [self appendLog:[NSString stringWithFormat:@"%@「%@」", nsTr("已移除被控机", "Removed client"), nsStr(removedName)]];
 }
@@ -1577,7 +1582,7 @@ static NSString* g_configPath = nil;
                                         nsStr(req.name), nsStr(req.ip), req.screenW, req.screenH, nsStr(req.fingerprint)];
     }
 
-    if (!layoutView || layoutView->draggingIndex < 0) {
+    if (!layoutView || !layoutView->dragSession.active()) {
       auto snap = engine->screensSnapshot();
       if (snap.size() == cfg.screens.size()) {
         for (size_t i = 0; i < snap.size(); ++i) {
@@ -1600,12 +1605,11 @@ static NSString* g_configPath = nil;
                          text:nsTr("主机运行异常：未获得辅助功能权限", "Host error: Accessibility permission required")];
     } else {
       NSString* activeDesc = act.empty() ? nsTr("本机", "Host") : nsStr(act);
-      NSString* lockTag = engine->isScreenLocked() ? nsTr(" · 🔒已锁定", " · 🔒Locked") : @"";
       [self setStatusDotColor:[NSColor systemGreenColor]
-                         text:[NSString stringWithFormat:@"%@ · %@ %d · %zu %@ · %@：%@%@",
+                         text:[NSString stringWithFormat:@"%@ · %@ %d · %zu %@ · %@：%@",
                                nsTr("主机运行中", "Host Running"), nsTr("端口", "Port"),
                                engine->boundPort(), clients.size(), nsTr("在线", "online"),
-                               nsTr("控制", "Active"), activeDesc, lockTag]];
+                               nsTr("控制", "Active"), activeDesc]];
     }
   } else {
     auto [srvHost, srvPort] = engine->connectedServerEndpoint();
@@ -1813,7 +1817,7 @@ static NSString* g_configPath = nil;
     doubleTapCheck = [self mkCheck:nsTr("双击边缘切屏", "Double-Tap Edge") action:@selector(configControlChanged:)];
     [bv addSubview:doubleTapCheck];
 
-    hotkeysCheck = [self mkCheck:nsTr("全局快捷键(ScrollLock锁屏/Ctrl+Alt+数字)", "Hotkeys (ScrollLock / Ctrl+Alt+1..9)") action:@selector(configControlChanged:)];
+    hotkeysCheck = [self mkCheck:nsTr("全局快捷键(Ctrl+Alt+Esc/数字/方向键)", "Hotkeys (Ctrl+Alt+Esc / 1..9 / Arrows)") action:@selector(configControlChanged:)];
     [bv addSubview:hotkeysCheck];
     dragDropCheck = [self mkCheck:nsTr("跨机文件拖拽", "Cross-Machine Drag & Drop") action:@selector(configControlChanged:)];
     [bv addSubview:dragDropCheck];
@@ -2007,6 +2011,7 @@ static NSString* g_configPath = nil;
   [self updateLayoutWindowState];
   [self relayoutLayoutWin];
   [layoutWindow makeKeyAndOrderFront:nil];
+  [NSApp activateIgnoringOtherApps:YES];
 }
 
 - (void)relayoutLayoutWin {
@@ -2215,7 +2220,7 @@ static NSString* g_configPath = nil;
 - (void)showAboutAction:(id)sender {
   (void)sender;
   NSAlert* alert = [[[NSAlert alloc] init] autorelease];
-  alert.messageText = @"OpenSynergy 0.0.3";
+  alert.messageText = @"OpenSynergy 0.0.4";
   alert.informativeText = [NSString stringWithFormat:@"%@\n\n%@: %@",
                            nsUtf8(osyn::ui::appSubtitle()),
                            nsTr("配置文件", "Config"), [self defaultConfigPath]];
@@ -2273,8 +2278,6 @@ static NSString* g_configPath = nil;
   [[trayMenu addItemWithTitle:nsTr("显示主窗口", "Show Main Window") action:@selector(showMainWindowAction:) keyEquivalent:@""] setTarget:self];
   trayStartItem = [trayMenu addItemWithTitle:nsTr("启动共享", "Start Sharing") action:@selector(startStop:) keyEquivalent:@""];
   trayStartItem.target = self;
-  trayLockItem = [trayMenu addItemWithTitle:nsTr("锁定光标在当前屏幕", "Lock Cursor to Screen") action:@selector(toggleLockAction:) keyEquivalent:@""];
-  trayLockItem.target = self;
   trayReturnHostItem = [trayMenu addItemWithTitle:nsTr("切回主机", "Return to Host") action:@selector(returnHostAction:) keyEquivalent:@""];
   trayReturnHostItem.target = self;
   trayClipItem = [trayMenu addItemWithTitle:nsTr("同步剪贴板", "Clipboard Sync") action:@selector(toggleClipSyncMenuAction:) keyEquivalent:@""];
@@ -2330,8 +2333,6 @@ static NSString* g_configPath = nil;
   svcMenu.autoenablesItems = NO;
   menuStartItem = [svcMenu addItemWithTitle:nsTr("启动共享", "Start Sharing") action:@selector(startStop:) keyEquivalent:@"r"];
   menuStartItem.target = self;
-  menuLockItem = [svcMenu addItemWithTitle:nsTr("锁定光标在当前屏幕", "Lock Cursor to Screen") action:@selector(toggleLockAction:) keyEquivalent:@"l"];
-  menuLockItem.target = self;
   [[svcMenu addItemWithTitle:nsTr("保存配置", "Save Config") action:@selector(saveConfigAction:) keyEquivalent:@"s"] setTarget:self];
   [svcMenu addItem:[NSMenuItem separatorItem]];
   [[svcMenu addItemWithTitle:nsTr("请求辅助功能权限...", "Request Accessibility...") action:@selector(requestPermAction:) keyEquivalent:@""] setTarget:self];
@@ -2400,13 +2401,12 @@ static NSString* g_configPath = nil;
   double headerH = 98.0;
   headerBox.frame = NSMakeRect(pad, y, cw, headerH);
   {
-    double startW = 104.0, lockW = 86.0, rightColW = 104.0;
+    double startW = 104.0, rightColW = 104.0;
     startButton.frame = NSMakeRect(cw - 12 - startW, 10, startW, 28);
-    lockButton.frame = NSMakeRect(cw - 12 - startW - 8 - lockW, 10, lockW, 28);
     copyIpButton.frame = NSMakeRect(cw - 12 - rightColW, 42, rightColW, 22);
     mainLangPopup.frame = NSMakeRect(cw - 12 - rightColW, 68, rightColW, 22);
 
-    double rightLimit = lockButton.hidden ? (cw - 12 - startW - 10) : (cw - 12 - startW - 8 - lockW - 10);
+    double rightLimit = cw - 12 - startW - 10;
     statusDotLabel.frame = NSMakeRect(12, 14, 16, 20);
     statusLabel.frame = NSMakeRect(28, 14, std::max(160.0, rightLimit - 28), 20);
     infoSummaryLabel.frame = NSMakeRect(14, 44, std::max(180.0, cw - 12 - rightColW - 26), 18);
@@ -2472,7 +2472,16 @@ static NSString* g_configPath = nil;
   return YES;
 }
 
+- (void)windowDidResignKey:(NSNotification*)n {
+  if (n.object == layoutWindow && layoutView) {
+    [layoutView cancelDragIfNeeded];
+  }
+}
+
 - (void)windowWillClose:(NSNotification*)n {
+  if (n.object == layoutWindow && layoutView) {
+    [layoutView cancelDragIfNeeded];
+  }
   if (n.object == configWindow) {
     uiDiscovery.stop();
   }
@@ -2547,9 +2556,6 @@ static NSString* g_configPath = nil;
   startButton = [self mkButton:nsTr("启动共享", "Start Sharing") action:@selector(startStop:) tooltip:nullptr];
   if (@available(macOS 11.0, *)) startButton.bezelColor = [NSColor controlAccentColor];
   [hc addSubview:startButton];
-  lockButton = [self mkButton:nsTr("🔓 锁屏", "🔓 Lock") action:@selector(toggleLockAction:) tooltip:nullptr];
-  lockButton.hidden = YES;
-  [hc addSubview:lockButton];
   copyIpButton = [self mkButton:nsTr("复制 IP", "Copy IP") action:@selector(copyIpAction:) tooltip:osyn::ui::tooltipCopyIp()];
   copyIpButton.controlSize = NSControlSizeSmall;
   [hc addSubview:copyIpButton];
@@ -2650,8 +2656,8 @@ static NSString* g_configPath = nil;
 
   [self refreshLanIps:NO];
   [self refreshAllViews];
-  [self appendLog:[NSString stringWithFormat:nsTr("OpenSynergy 0.0.3 已就绪。配置文件：%@",
-                                                  "OpenSynergy 0.0.3 ready. Config: %@"), [self defaultConfigPath]]];
+  [self appendLog:[NSString stringWithFormat:nsTr("OpenSynergy 0.0.4 已就绪。配置文件：%@",
+                                                  "OpenSynergy 0.0.4 ready. Config: %@"), [self defaultConfigPath]]];
 
   statusTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
                                                  target:self
@@ -2694,7 +2700,7 @@ int main(int argc, const char* argv[]) {
   const char* cfgArg = nullptr;
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
-      std::printf("OpenSynergy 0.0.3 (macOS GUI). Headless runs: use open-synergy-cli --help\n");
+      std::printf("OpenSynergy 0.0.4 (macOS GUI). Headless runs: use open-synergy-cli --help\n");
       return 0;
     }
     if (std::strcmp(argv[i], "--config") == 0 && i + 1 < argc) {

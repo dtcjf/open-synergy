@@ -51,6 +51,8 @@ struct IInputInjector {
   virtual void recenterRemotePark(int parkX, int parkY) { warpLocal(parkX, parkY); }
   // Wake display/screensaver when focus enters this client (P2).
   virtual void wakeDisplay() {}
+  // Synchronize the injector thread to the currently active input desktop (Windows Winlogon/UAC).
+  virtual void syncActiveDesktop() {}
   // Brief visual highlight at cursor entry point (P3).
   virtual void showSwitchCue(int x, int y) { (void)x; (void)y; }
   // Notify user / OS after cross-machine drag-and-drop files arrive (P3).

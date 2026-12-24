@@ -492,6 +492,7 @@ void testConfig() {
   cfg.clipboardSync = false; cfg.clipboardMaxMB = 42;
   cfg.clipLazy = true; cfg.deadCornerPx = 48; cfg.switchDelayMs = 150;
   cfg.encryptionEnabled = true; cfg.requirePairing = true; cfg.pairingPin = "654321";
+  cfg.useWindowsService = false;
   cfg.language = "en";
   cfg.trustedPeers["MacHost"] = "1122:3344:5566:7788";
   // Adversarial peer name with INI section injection & special chars
@@ -516,7 +517,8 @@ void testConfig() {
         "config per-client ergonomics roundtrip");
   CHECK(!loaded.clipboardSync && loaded.clipboardMaxMB == 42 && loaded.clipLazy &&
         loaded.deadCornerPx == 48 && loaded.switchDelayMs == 150 &&
-        loaded.encryptionEnabled && loaded.requirePairing && loaded.pairingPin == "654321" && loaded.language == "en" &&
+        loaded.encryptionEnabled && loaded.requirePairing && loaded.pairingPin == "654321" &&
+        !loaded.useWindowsService && loaded.language == "en" &&
         loaded.trustedPeers["MacHost"] == "1122:3344:5566:7788" &&
         loaded.trustedPeers.count(evilPeer) == 0 &&
         loaded.trustedPeers[specialPeer] == "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567",
@@ -533,8 +535,8 @@ void testConfig() {
   }
   osyn::AppConfig edgeLoaded;
   CHECK(osyn::loadConfig(edgeCfgPath.u8string(), edgeLoaded, err), "load BOM/unknown-section/NaN config");
-  CHECK(edgeLoaded.name == "BomHost" && edgeLoaded.trustedPeers.empty(),
-        "BOM stripped and unknown INI section does not pollute trustedPeers");
+  CHECK(edgeLoaded.name == "BomHost" && edgeLoaded.trustedPeers.empty() && edgeLoaded.useWindowsService,
+        "BOM stripped, unknown INI section isolated, and windowsService defaults to true");
   CHECK(edgeLoaded.screens.size() == 2 &&
         std::isfinite(edgeLoaded.screens[0].mouseScale) && edgeLoaded.screens[0].mouseScale == 1.0 &&
         std::isfinite(edgeLoaded.screens[1].mouseScale) && edgeLoaded.screens[1].mouseScale == 1.0,
@@ -643,13 +645,11 @@ void testEngineIntegrationAndFeatures() {
   CHECK(waitFor([&] { return !injA->moves().empty() && injA->moves().back().first == 20; }),
         "mouseScale 2.0x moved cursor +20px on ClientA");
 
-  // P1 Global Hotkey: ScrollLock locks cursor to ClientA (prevents crossing back!)
-  CHECK(server.localKey(osyn::hid::kScrollLock, true), "ScrollLock toggles lock");
-  CHECK(server.isScreenLocked(), "screen is now locked");
-  CHECK(server.localMouseDelta(-50, 0), "left delta consumed while locked");
-  CHECK(server.activeScreen() == "ClientA", "locked screen prevents exiting ClientA");
-  CHECK(server.localKey(osyn::hid::kScrollLock, true), "ScrollLock unlocks");
-  CHECK(!server.isScreenLocked(), "screen unlocked");
+  // ScrollLock is no longer hijacked for cursor locking; it forwards as a regular key.
+  CHECK(server.localKey(osyn::hid::kScrollLock, true), "ScrollLock down forwarded to ClientA");
+  CHECK(waitFor([&] { return injA->keyDown(osyn::hid::kScrollLock); }), "ClientA received ScrollLock down");
+  CHECK(server.localKey(osyn::hid::kScrollLock, false), "ScrollLock up forwarded to ClientA");
+  CHECK(waitFor([&] { return !injA->keyDown(osyn::hid::kScrollLock); }), "ClientA received ScrollLock up");
 
   // P1 Global Hotkey: Ctrl+Alt+Right jumps from ClientA directly to ClientB!
   CHECK(server.localKey(osyn::hid::kLCtrl, true), "hold LCtrl");
@@ -939,6 +939,80 @@ void testGuiModelI18nAndLogger() {
 
   auto tf = osyn::ui::computeCanvasTransform(cfg.screens, 800, 400, 14.0);
   CHECK(tf.scale > 0.0, "GuiModel computes valid canvas scale");
+
+  // LayoutDragSession regression tests (high-frequency micro-step drag must never get trapped by snap).
+  {
+    std::vector<osyn::ScreenRect> dragScreens = {
+      makeScreen("MacBook", 0, 0, 1512, 982, "", 24800, true),
+      makeScreen("WinPC", 1512, 0, 1920, 1080, "192.168.1.20", 24800, false),
+    };
+    const double pad = 14.0;
+    auto dtf = osyn::ui::computeCanvasTransform(dragScreens, 812.0, 402.0, pad);
+    double startX = pad + (1512.0 + 960.0 - dtf.ox) * dtf.scale;
+    double startY = pad + (540.0 - dtf.oy) * dtf.scale;
+    double targetLeftX = pad + (-960.0 - dtf.ox) * dtf.scale;
+    CHECK(targetLeftX >= 0.0 && targetLeftX < 812.0,
+          "computeCanvasTransform leaves room to drag screen to opposite side inside canvas");
+
+    osyn::ui::LayoutDragSession sess;
+    CHECK(sess.begin(dragScreens, dtf, pad, startX, startY, 24.0) == 1 && sess.active(),
+          "LayoutDragSession hits client screen");
+
+    // Simulate 120Hz trackpad: tiny 2px steps all the way from right of Host to left of Host.
+    double curX = startX;
+    while (curX > targetLeftX) {
+      curX = std::max(targetLeftX, curX - 2.0);
+      sess.update(dragScreens, curX, startY);
+    }
+    CHECK(sess.finish(dragScreens) && !sess.active(), "LayoutDragSession finishes drag cleanly");
+    CHECK(dragScreens[1].x + dragScreens[1].w == dragScreens[0].x && dragScreens[1].y == 0,
+          "micro-step drag escapes magnetic snap trap and lands flush on Host left edge");
+    CHECK(osyn::sharedEdges(dragScreens).size() == 1, "shared edge present after cross-side drag");
+
+    // Slide smoothly down along edge in 2px steps: escapes top-alignment snap and stays WYSIWYG on drop.
+    dragScreens[1].x = 1512;
+    dragScreens[1].y = 0;
+    dtf = osyn::ui::computeCanvasTransform(dragScreens, 812.0, 402.0, pad);
+    startX = pad + (1512.0 + 960.0 - dtf.ox) * dtf.scale;
+    startY = pad + (540.0 - dtf.oy) * dtf.scale;
+    CHECK(sess.begin(dragScreens, dtf, pad, startX, startY, 24.0) == 1, "begin vertical edge slide");
+    for (int step = 1; step <= 32; ++step) {
+      sess.update(dragScreens, startX, startY + double(step) * 2.0);
+    }
+    int yBeforeDrop = dragScreens[1].y;
+    CHECK(dragScreens[1].x == 1512 && yBeforeDrop > 200,
+          "micro-step vertical drag escapes perpendicular snap while staying flush to Host edge");
+    CHECK(sess.finish(dragScreens) && dragScreens[1].x == 1512 && dragScreens[1].y == yBeforeDrop,
+          "vertical edge slide remains WYSIWYG on mouse release");
+
+    // Pure click (< 2px jitter) must not mutate layout or report layout change.
+    int savedX = dragScreens[1].x, savedY = dragScreens[1].y;
+    dtf = osyn::ui::computeCanvasTransform(dragScreens, 812.0, 402.0, pad);
+    double clickX = pad + (savedX + 960.0 - dtf.ox) * dtf.scale;
+    double clickY = pad + (savedY + 540.0 - dtf.oy) * dtf.scale;
+    CHECK(sess.begin(dragScreens, dtf, pad, clickX, clickY, 24.0) == 1, "begin click-only");
+    CHECK(!sess.update(dragScreens, clickX + 1.0, clickY - 1.0), "sub-2px jitter ignored");
+    CHECK(!sess.finish(dragScreens) && dragScreens[1].x == savedX && dragScreens[1].y == savedY,
+          "click-only does not mutate layout");
+
+    // Cancel mid-drag rolls back to original coordinates.
+    CHECK(sess.begin(dragScreens, dtf, pad, clickX, clickY, 24.0) == 1, "begin cancel test");
+    CHECK(sess.update(dragScreens, clickX - 100.0, clickY - 40.0), "mid-drag moves screen");
+    CHECK(sess.cancel(dragScreens) && !sess.active() &&
+          dragScreens[1].x == savedX && dragScreens[1].y == savedY,
+          "cancel mid-drag restores original coordinates");
+
+    // Minimum visual size hit-test for tiny scaled screens.
+    std::vector<osyn::ScreenRect> tinyScreens = {
+      makeScreen("Tiny", 0, 0, 100, 100, "", 24800, true),
+      makeScreen("Far", 20000, 0, 100, 100, "", 24800, false),
+    };
+    auto ttf = osyn::ui::computeCanvasTransform(tinyScreens, 800.0, 400.0, pad);
+    double tinyRx = pad + (0.0 - ttf.ox) * ttf.scale;
+    double tinyRy = pad + (0.0 - ttf.oy) * ttf.scale;
+    CHECK(osyn::ui::hitTestCanvas(tinyScreens, ttf, pad, tinyRx + 18.0, tinyRy + 18.0, 24.0) == 0,
+          "hitTestCanvas respects minVisualPx for tiny rendered cards");
+  }
 
   std::string removed;
   CHECK(osyn::ui::removeClientScreen(cfg, 1, removed, err) && removed == "WinBox" && cfg.screens.size() == 1,

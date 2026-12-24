@@ -74,13 +74,13 @@ inline constexpr const char* kTooltipClipboardSyncEn =
     "• Default size limit is 100 MB (adjustable via clipboardMaxMB); enable on both ends.";
 
 inline constexpr const char* kTooltipLockScreenService =
-    u8"安装并启动 Windows 后台服务（LocalSystem），使 OpenSynergy 在 Windows 锁屏界面、开机登录界面以及 UAC 提权弹窗下也能正常控制。\n"
-    u8"• 启用后服务会开机自启，无需一直开着主界面窗口；如需卸载服务，可运行 open-synergy-cli.exe --uninstall-service 或通过控制面板卸载软件。\n"
-    u8"• 修改配置后请先点「停止锁屏服务」，再点「启动锁屏服务」以应用新配置。";
+    u8"安装并启动 Windows 后台服务（LocalSystem），使 OpenSynergy 在 Windows 锁屏界面（Win+L）、开机登录界面以及 UAC 提权弹窗下也能保持连接并继续控制。\n"
+    u8"• Windows 端默认勾选此模式，点击主界面「启动共享」会自动以锁屏后台服务启动并在主界面实时显示状态与日志。\n"
+    u8"• 修改配置保存后可选择立即重启服务生效；如需卸载服务，可点「卸载服务」或通过控制面板卸载软件。";
 inline constexpr const char* kTooltipLockScreenServiceEn =
-    "Install and start the Windows LocalSystem background service so OpenSynergy works on the Lock Screen, Sign-In screen, and UAC prompts.\n"
-    "• Runs automatically at boot without keeping the main window open.\n"
-    "• Stop and restart the service after changing configuration.";
+    "Install and start the Windows LocalSystem background service so OpenSynergy stays connected and controllable on the Lock Screen (Win+L), Sign-In screen, and UAC prompts.\n"
+    "• Enabled by default on Windows: Start Sharing launches via the service and displays live status/logs in the main window.\n"
+    "• Restart the service when prompted after saving configuration changes.";
 
 inline constexpr const char* kTooltipLayoutCanvas =
     u8"点击选中屏幕，按住拖动可调整屏幕相对位置（松手自动磁吸对齐）；\n相邻屏幕间出现亮绿色粗边，表示鼠标移至该边缘即可穿越切换。";
@@ -170,13 +170,13 @@ inline constexpr const char* kFullHelpBody =
     u8"• 日志提示 unknown client：表示被控机的「本机名称」未添加到主机，或大小写不一致，请核对两端名称。\n"
     u8"• 光标移到边缘无法切换：请检查（1）主机屏幕布局画布中两屏之间是否显示「亮绿色粗边」；（2）被控机状态是否为「● 在线」；（3）macOS 权限是否已生效。\n\n"
 
-    u8"【六、安全加密、快捷键、语言设置与新特性（0.0.3）】\n"
+    u8"【六、安全加密、快捷键、语言设置与新特性（0.0.4）】\n"
     u8"• 界面语言设置：支持「跟随系统 / 简体中文 / English」，可在主窗口、连接与高级配置窗口、顶部菜单「连接配置 → 界面语言 / Language」及状态栏/系统托盘菜单中随时切换，全部窗口与菜单立即生效并自动保存。\n"
-    u8"• 端到端加密与配对（OSE2）：默认启用零依赖 OSE2 协议（Noise_XX + CPace-X25519 PAKE + ChaCha20-Poly1305），客户端自动 256 位 TOFU 钉扎服务端公钥并拦截中间人；可开启 PIN 配对/信任验证，新设备接入时主机顶部支持一键批准（加密模式下请确保主机与被控机均升级至 0.0.3）。\n"
+    u8"• 端到端加密与配对（OSE2）：默认启用零依赖 OSE2 协议（Noise_XX + CPace-X25519 PAKE + ChaCha20-Poly1305），客户端自动 256 位 TOFU 钉扎服务端公钥并拦截中间人；可开启 PIN 配对/信任验证，新设备接入时主机顶部支持一键批准（加密模式下请确保主机与被控机均升级至 0.0.3 及以上版本）。\n"
     u8"• 局域网自动发现：客户端可在「连接配置」中直接扫描并选中在线主机，DHCP 更换 IP 后可自动追踪。\n"
     u8"• 单机效率选项与防误触：在「控制机器列表」中可按被控机单独开启 Ctrl ↔ Cmd 互换、滚轮反转与指针倍率；在「连接配置」中可设置死角保护、切屏延迟、需按 Alt/Ctrl 或双击边缘切屏。\n"
-    u8"• 全局快捷键（主机端）：ScrollLock 锁定/解锁光标；Ctrl+Alt+Esc 紧急返回主机；Ctrl+Alt+1..9 或方向键快速切屏。\n"
+    u8"• 全局快捷键（主机端）：Ctrl+Alt+Esc 紧急返回主机；Ctrl+Alt+1..9 或方向键快速切屏。\n"
     u8"• 流式剪贴板与跨机拖拽：大文件直接流式磁盘读写（极低内存占用），支持按类型过滤、传输取消与按需延迟拉取（Lazy）；按住左键将文件拖过绿边即可跨机传输。\n"
-    u8"• 多显示器、唤醒与托盘常驻：支持多显示器虚拟桌面热同步、切入唤醒屏幕、切屏视觉光环提示、状态栏/系统托盘常驻与开机自启；Windows 锁屏/UAC 弹窗请通过菜单启用锁屏后台服务。";
+    u8"• 多显示器、唤醒与托盘常驻：支持多显示器虚拟桌面热同步、切入唤醒屏幕、切屏视觉光环提示、状态栏/系统托盘常驻与开机自启；Windows 端默认以锁屏后台服务运行，主界面实时显示服务状态与日志，支持 Win+L 锁屏与 UAC 弹窗下持续控制。";
 
 }  // namespace osyn::ui

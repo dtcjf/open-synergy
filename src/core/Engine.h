@@ -54,8 +54,6 @@ class Engine {
   bool captureActive() const { return captureOk_.load(std::memory_order_acquire); }
   bool permissionOk() const { return permissionOk_.load(std::memory_order_acquire); }
   bool isRemoteActive() const { return remoteActive_.load(std::memory_order_acquire); }
-  bool isScreenLocked() const { return screenLocked_.load(std::memory_order_acquire); }
-  void setScreenLocked(bool locked);
   int boundPort() const { return boundPort_.load(std::memory_order_acquire); }
   bool connected() const;
   bool connectionEncrypted() const;
@@ -221,7 +219,6 @@ class Engine {
   std::atomic<bool> captureOk_{false};
   std::atomic<bool> permissionOk_{true};
   std::atomic<bool> remoteActive_{false};
-  std::atomic<bool> screenLocked_{false};
   std::atomic<int> boundPort_{24800};
   std::shared_ptr<TcpConnection> listener_;
   std::shared_ptr<TcpConnection> serverConn_;  // client role

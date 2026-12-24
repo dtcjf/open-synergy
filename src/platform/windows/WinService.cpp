@@ -29,18 +29,29 @@
 #include "Config.h"
 #include "Logger.h"
 #include <windows.h>
+#include <objbase.h>
 #include <sddl.h>
 #include <shellapi.h>
+#include <algorithm>
 #include <climits>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <mutex>
+#include <sstream>
 #include <string>
+#include <vector>
 
 #ifndef SE_PRIVILEGE_REMOVED
 #define SE_PRIVILEGE_REMOVED 0x00000004L
+#endif
+#ifndef SEE_MASK_NOASYNC
+#define SEE_MASK_NOASYNC 0x00000100
+#endif
+#ifndef SEE_MASK_FLAG_NO_UI
+#define SEE_MASK_FLAG_NO_UI 0x00000400
 #endif
 
 namespace osyn {
@@ -278,54 +289,73 @@ bool spawnWorkerInSession(DWORD sessionId,
   setPrivilegeAttr(selfTok, SE_ASSIGNPRIMARYTOKEN_NAME, SE_PRIVILEGE_ENABLED);
   setPrivilegeAttr(selfTok, SE_INCREASE_QUOTA_NAME, SE_PRIVILEGE_ENABLED);
 
-  HANDLE workerTok = nullptr;
-  BOOL dupOk = DuplicateTokenEx(selfTok, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation,
-                                TokenPrimary, &workerTok);
-  CloseHandle(selfTok);
-  if (!dupOk) {
-    OSYN_LOGE(winErrStr("DuplicateTokenEx failed", GetLastError()));
-    return false;
-  }
-
-  if (!SetTokenInformation(workerTok, TokenSessionId, &sessionId, sizeof(sessionId))) {
-    OSYN_LOGE(winErrStr("SetTokenInformation(TokenSessionId) failed", GetLastError()));
-    CloseHandle(workerTok);
-    return false;
-  }
-
-  // Drop high-impact privileges not needed by the input/clipboard session worker.
-  setPrivilegeAttr(workerTok, SE_TCB_NAME, SE_PRIVILEGE_REMOVED);
-  setPrivilegeAttr(workerTok, SE_ASSIGNPRIMARYTOKEN_NAME, SE_PRIVILEGE_REMOVED);
-  setPrivilegeAttr(workerTok, SE_INCREASE_QUOTA_NAME, SE_PRIVILEGE_REMOVED);
-
   std::wstring workDir = dirOf(exePath);
   std::wstring cmd = quoteWinArg(exePath) + L" --service-worker --stop-event " + quoteWinArg(stopEventName);
   if (!configPathUtf8.empty()) {
     cmd += L" --config " + quoteWinArg(utf8ToWide(configPathUtf8));
   }
 
-  // Try WinSta0\Default first; if unavailable (e.g. early boot pre-logon), try Winlogon.
-  const wchar_t* desktops[] = {L"winsta0\\default", L"winsta0\\winlogon"};
-  bool launched = false;
-  DWORD lastErr = 0;
-  for (const wchar_t* desk : desktops) {
-    STARTUPINFOW si{};
-    si.cb = sizeof(si);
-    si.lpDesktop = const_cast<LPWSTR>(desk);
-    std::wstring cmdBuf = cmd;
-    if (CreateProcessAsUserW(workerTok, exePath.c_str(), &cmdBuf[0],
-                             nullptr, nullptr, FALSE,
-                             CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS,
-                             nullptr, workDir.empty() ? nullptr : workDir.c_str(),
-                             &si, &outPi)) {
-      launched = true;
-      OSYN_LOGI("service worker launched in session " + std::to_string(sessionId) +
-                " (pid " + std::to_string(outPi.dwProcessId) + ")");
-      break;
+  auto tryLaunchWithUiAccess = [&](bool enableUiAccess, DWORD& outErr) -> bool {
+    outErr = 0;
+    HANDLE workerTok = nullptr;
+    if (!DuplicateTokenEx(selfTok, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation,
+                          TokenPrimary, &workerTok)) {
+      outErr = GetLastError();
+      OSYN_LOGE(winErrStr("DuplicateTokenEx failed", outErr));
+      return false;
     }
-    lastErr = GetLastError();
+
+    if (!SetTokenInformation(workerTok, TokenSessionId, &sessionId, sizeof(sessionId))) {
+      outErr = GetLastError();
+      OSYN_LOGE(winErrStr("SetTokenInformation(TokenSessionId) failed", outErr));
+      CloseHandle(workerTok);
+      return false;
+    }
+
+    if (enableUiAccess) {
+      DWORD uiAccess = 1;
+      if (!SetTokenInformation(workerTok, TokenUIAccess, &uiAccess, sizeof(uiAccess))) {
+        OSYN_LOGW(winErrStr("SetTokenInformation(TokenUIAccess=1) warning", GetLastError()));
+      }
+    }
+
+    // Drop high-impact privileges not needed by the input/clipboard session worker.
+    setPrivilegeAttr(workerTok, SE_TCB_NAME, SE_PRIVILEGE_REMOVED);
+    setPrivilegeAttr(workerTok, SE_ASSIGNPRIMARYTOKEN_NAME, SE_PRIVILEGE_REMOVED);
+    setPrivilegeAttr(workerTok, SE_INCREASE_QUOTA_NAME, SE_PRIVILEGE_REMOVED);
+
+    // Try WinSta0\Default first; if unavailable (e.g. early boot pre-logon), try Winlogon.
+    const wchar_t* desktops[] = {L"winsta0\\default", L"winsta0\\winlogon"};
+    bool launched = false;
+    for (const wchar_t* desk : desktops) {
+      STARTUPINFOW si{};
+      si.cb = sizeof(si);
+      si.lpDesktop = const_cast<LPWSTR>(desk);
+      std::wstring cmdBuf = cmd;
+      if (CreateProcessAsUserW(workerTok, exePath.c_str(), &cmdBuf[0],
+                               nullptr, nullptr, FALSE,
+                               CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS,
+                               nullptr, workDir.empty() ? nullptr : workDir.c_str(),
+                               &si, &outPi)) {
+        launched = true;
+        OSYN_LOGI("service worker launched in session " + std::to_string(sessionId) +
+                  " (pid " + std::to_string(outPi.dwProcessId) +
+                  (enableUiAccess ? ", uiAccess=1)" : ", uiAccess=0)"));
+        break;
+      }
+      outErr = GetLastError();
+    }
+    CloseHandle(workerTok);
+    return launched;
+  };
+
+  DWORD lastErr = 0;
+  bool launched = tryLaunchWithUiAccess(true, lastErr);
+  if (!launched) {
+    OSYN_LOGW(winErrStr("worker launch with uiAccess=1 failed, retrying without uiAccess", lastErr));
+    launched = tryLaunchWithUiAccess(false, lastErr);
   }
-  CloseHandle(workerTok);
+  CloseHandle(selfTok);
   if (!launched) {
     OSYN_LOGE(winErrStr("CreateProcessAsUserW failed", lastErr));
   }
@@ -380,6 +410,7 @@ VOID WINAPI serviceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
   HANDLE workerStopEv = nullptr;
   DWORD workerSession = 0xFFFFFFFFu;
   DWORD seq = 0;
+  ULONGLONG noSessionSince = 0;
 
   while (WaitForSingleObject(stopEv, 0) != WAIT_OBJECT_0) {
     DWORD activeSession = WTSGetActiveConsoleSessionId();
@@ -393,11 +424,26 @@ VOID WINAPI serviceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
     }
 
     // Session changed (logout, login, fast user switching).
-    if (workerProc && activeSession != workerSession) {
-      OSYN_LOGI("active console session changed: " + std::to_string(workerSession) +
-                " -> " + std::to_string(activeSession));
-      stopWorker(workerProc, workerStopEv);
-      workerSession = 0xFFFFFFFFu;
+    // Ignore transient 0xFFFFFFFF for up to 2s so brief display/lock transitions do not drop TCP.
+    if (activeSession == 0xFFFFFFFFu) {
+      if (workerProc) {
+        ULONGLONG nowTick = GetTickCount64();
+        if (noSessionSince == 0) noSessionSince = nowTick;
+        if (nowTick - noSessionSince >= 2000) {
+          OSYN_LOGI("no active console session for 2s; stopping worker");
+          stopWorker(workerProc, workerStopEv);
+          workerSession = 0xFFFFFFFFu;
+          clearServiceRuntimeStatus();
+        }
+      }
+    } else {
+      noSessionSince = 0;
+      if (workerProc && activeSession != workerSession) {
+        OSYN_LOGI("active console session changed: " + std::to_string(workerSession) +
+                  " -> " + std::to_string(activeSession));
+        stopWorker(workerProc, workerStopEv);
+        workerSession = 0xFFFFFFFFu;
+      }
     }
 
     // Launch worker in active console session if needed.
@@ -435,6 +481,7 @@ VOID WINAPI serviceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
 
   OSYN_LOGI("OpenSynergy service stopping");
   stopWorker(workerProc, workerStopEv);
+  clearServiceRuntimeStatus();
 
   // Detach global pointers under lock, report SERVICE_STOPPED, and THEN close handles.
   {
@@ -627,8 +674,19 @@ bool installWindowsService(const std::string& cliExePathUtf8,
   std::wstring normSrc = fullNormalizedPath(srcExeW);
   std::wstring normDst = fullNormalizedPath(dstExeW);
   if (_wcsicmp(normSrc.c_str(), normDst.c_str()) != 0) {
-    if (!CopyFileW(srcExeW.c_str(), dstExeW.c_str(), FALSE)) {
-      err = winErrStr("failed to copy CLI binary to protected ProgramData\\OpenSynergy\\bin", GetLastError());
+    bool copied = false;
+    DWORD copyErr = 0;
+    for (int attempt = 0; attempt < 6; ++attempt) {
+      if (CopyFileW(srcExeW.c_str(), dstExeW.c_str(), FALSE)) {
+        copied = true;
+        break;
+      }
+      copyErr = GetLastError();
+      if (copyErr != ERROR_SHARING_VIOLATION && copyErr != ERROR_ACCESS_DENIED) break;
+      Sleep(150);
+    }
+    if (!copied) {
+      err = winErrStr("failed to copy CLI binary to protected ProgramData\\OpenSynergy\\bin", copyErr);
       if (svc) CloseServiceHandle(svc);
       CloseServiceHandle(scm);
       return false;
@@ -655,12 +713,17 @@ bool installWindowsService(const std::string& cliExePathUtf8,
       return false;
     }
     // Preserve existing identity key when migrating into protected ProgramData directory.
+    std::wstring srcKeyW;
     if (!cfg.identityKeyPath.empty()) {
-      std::wstring srcKeyW = utf8ToWide(cfg.identityKeyPath);
+      srcKeyW = utf8ToWide(cfg.identityKeyPath);
+    } else {
+      std::wstring srcCfgDir = dirOf(utf8ToWide(configPathUtf8));
+      if (!srcCfgDir.empty()) srcKeyW = srcCfgDir + L"\\.open-synergy.key";
+    }
+    if (!srcKeyW.empty()) {
       std::wstring normSrcKey = fullNormalizedPath(srcKeyW);
       std::wstring normDstKey = fullNormalizedPath(dstKeyW);
-      if (!srcKeyW.empty() && _wcsicmp(normSrcKey.c_str(), normDstKey.c_str()) != 0 &&
-          !isReparsePoint(srcKeyW)) {
+      if (_wcsicmp(normSrcKey.c_str(), normDstKey.c_str()) != 0 && !isReparsePoint(srcKeyW)) {
         DWORD attr = GetFileAttributesW(srcKeyW.c_str());
         if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
           CopyFileW(srcKeyW.c_str(), dstKeyW.c_str(), FALSE);
@@ -835,15 +898,105 @@ int runWindowsServiceMain() {
   return 0;
 }
 
-bool runElevatedCli(const std::string& cliExePathUtf8,
-                    const std::string& argsUtf8,
-                    std::string& err) {
+bool isProcessElevated() {
+  HANDLE tok = nullptr;
+  if (!OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) return false;
+  TOKEN_ELEVATION elev{};
+  DWORD sz = 0;
+  bool elevated = false;
+  if (GetTokenInformation(tok, TokenElevation, &elev, sizeof(elev), &sz)) {
+    elevated = (elev.TokenIsElevated != 0);
+  }
+  CloseHandle(tok);
+  return elevated;
+}
+
+std::string quoteWindowsArgUtf8(const std::string& arg) {
+  return wideToUtf8(quoteWinArg(utf8ToWide(arg)));
+}
+
+void recordServiceLastError(const std::string& err) {
+  std::wstring dir = programDataDir();
+  std::wstring path = dir + L"\\service-last-error.txt";
+  if (isReparsePoint(dir) || isReparsePoint(path)) return;
+  if (err.empty()) {
+    DeleteFileW(path.c_str());
+    return;
+  }
+  std::wstring tmp = dir + L"\\service-last-error.tmp";
+  if (isReparsePoint(tmp)) return;
+  HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (f == INVALID_HANDLE_VALUE) return;
+  DWORD written = 0;
+  WriteFile(f, err.data(), DWORD(err.size()), &written, nullptr);
+  CloseHandle(f);
+  MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+}
+
+std::string readServiceLastError() {
+  std::wstring path = programDataBase() + L"\\OpenSynergy\\service-last-error.txt";
+  if (isReparsePoint(path)) return "";
+  HANDLE f = CreateFileW(path.c_str(), GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (f == INVALID_HANDLE_VALUE) return "";
+  char buf[1024] = {};
+  DWORD got = 0;
+  BOOL ok = ReadFile(f, buf, sizeof(buf) - 1, &got, nullptr);
+  CloseHandle(f);
+  if (!ok || got == 0) return "";
+  std::string out(buf, size_t(got));
+  while (!out.empty() && (out.back() == '\r' || out.back() == '\n' || out.back() == ' ')) out.pop_back();
+  return out;
+}
+
+bool launchElevatedCli(void* ownerHwnd,
+                       const std::string& cliExePathUtf8,
+                       const std::string& argsUtf8,
+                       void*& outProcHandle,
+                       std::string& err,
+                       bool& cancelled) {
+  outProcHandle = nullptr;
+  cancelled = false;
   std::wstring exe = utf8ToWide(cliExePathUtf8);
   std::wstring args = utf8ToWide(argsUtf8);
   std::wstring dir = dirOf(exe);
+
+  DWORD attr = GetFileAttributesW(exe.c_str());
+  if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) != 0) {
+    err = "open-synergy-cli.exe not found: " + cliExePathUtf8;
+    return false;
+  }
+
+  // Already running as Administrator: launch directly without Shell32/COM involvement.
+  if (isProcessElevated()) {
+    std::wstring cmd = quoteWinArg(exe);
+    if (!args.empty()) {
+      cmd.push_back(L' ');
+      cmd += args;
+    }
+    STARTUPINFOW si{};
+    si.cb = sizeof(si);
+    si.dwFlags = STARTF_USESHOWWINDOW;
+    si.wShowWindow = SW_HIDE;
+    PROCESS_INFORMATION pi{};
+    std::wstring cmdBuf = cmd;
+    if (!CreateProcessW(exe.c_str(), &cmdBuf[0], nullptr, nullptr, FALSE,
+                        CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS, nullptr,
+                        dir.empty() ? nullptr : dir.c_str(), &si, &pi)) {
+      err = winErrStr("CreateProcessW failed", GetLastError());
+      return false;
+    }
+    CloseHandle(pi.hThread);
+    outProcHandle = pi.hProcess;
+    return true;
+  }
+
   SHELLEXECUTEINFOW sei{};
   sei.cbSize = sizeof(sei);
-  sei.fMask = SEE_MASK_NOCLOSEPROCESS;
+  sei.hwnd = reinterpret_cast<HWND>(ownerHwnd);
+  // SEE_MASK_NOASYNC avoids spawning unmanaged shell/DDE async threads on Windows 7.
+  sei.fMask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
   sei.lpVerb = L"runas";
   sei.lpFile = exe.c_str();
   sei.lpParameters = args.c_str();
@@ -851,29 +1004,241 @@ bool runElevatedCli(const std::string& cliExePathUtf8,
   sei.nShow = SW_HIDE;
   if (!ShellExecuteExW(&sei)) {
     DWORD e = GetLastError();
-    err = (e == ERROR_CANCELLED) ? "cancelled by user" : winErrStr("UAC elevation failed", e);
+    if (e == ERROR_CANCELLED) {
+      cancelled = true;
+      err = "cancelled by user";
+    } else {
+      err = winErrStr("UAC elevation failed", e);
+    }
     return false;
   }
-  if (!sei.hProcess) return true;
-  DWORD w = WaitForSingleObject(sei.hProcess, 15000);
+  outProcHandle = sei.hProcess;
+  return true;
+}
+
+bool waitElevatedCliProcess(void* procHandle, std::string& err, int timeoutMs) {
+  HANDLE hProc = reinterpret_cast<HANDLE>(procHandle);
+  if (!hProc) return true;
+  DWORD waitMs = timeoutMs > 0 ? DWORD(timeoutMs) : 25000u;
+  DWORD w = WaitForSingleObject(hProc, waitMs);
   if (w == WAIT_TIMEOUT) {
-    CloseHandle(sei.hProcess);
+    CloseHandle(hProc);
     err = "timed out waiting for elevated service command";
     return false;
   }
   DWORD code = 1;
-  if (!GetExitCodeProcess(sei.hProcess, &code)) {
+  if (!GetExitCodeProcess(hProc, &code)) {
     DWORD e = GetLastError();
-    CloseHandle(sei.hProcess);
+    CloseHandle(hProc);
     err = winErrStr("GetExitCodeProcess failed", e);
     return false;
   }
-  CloseHandle(sei.hProcess);
+  CloseHandle(hProc);
   if (code != 0) {
-    err = "service command exited with code " + std::to_string(code);
+    std::string detail = readServiceLastError();
+    err = detail.empty() ? ("service command exited with code " + std::to_string(code)) : detail;
     return false;
   }
   return true;
+}
+
+bool runElevatedCli(const std::string& cliExePathUtf8,
+                    const std::string& argsUtf8,
+                    std::string& err) {
+  HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+  bool comInit = (hr == S_OK || hr == S_FALSE);
+  void* hProc = nullptr;
+  bool cancelled = false;
+  bool ok = launchElevatedCli(nullptr, cliExePathUtf8, argsUtf8, hProc, err, cancelled);
+  if (comInit) CoUninitialize();
+  if (!ok) return false;
+  return waitElevatedCliProcess(hProc, err, 25000);
+}
+
+namespace {
+std::string sanitizeStatusVal(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  for (unsigned char c : s) {
+    if (c == '\r' || c == '\n' || c == '\0') continue;
+    out.push_back(char(c));
+  }
+  return out;
+}
+}  // namespace
+
+void writeServiceRuntimeStatus(const ServiceRuntimeStatus& st) {
+  std::wstring dir = programDataDir();
+  std::wstring path = dir + L"\\service.status";
+  std::wstring tmp = dir + L"\\service.status.tmp";
+  if (isReparsePoint(dir) || isReparsePoint(path) || isReparsePoint(tmp)) return;
+
+  std::ostringstream oss;
+  oss << "pid=" << (st.pid ? st.pid : uint32_t(GetCurrentProcessId())) << "\n";
+  oss << "updatedTickMs=" << (st.updatedTickMs ? st.updatedTickMs : uint64_t(GetTickCount64())) << "\n";
+  oss << "role=" << sanitizeStatusVal(st.role) << "\n";
+  oss << "name=" << sanitizeStatusVal(st.name) << "\n";
+  oss << "connected=" << (st.connected ? 1 : 0) << "\n";
+  oss << "encrypted=" << (st.encrypted ? 1 : 0) << "\n";
+  oss << "captureActive=" << (st.captureActive ? 1 : 0) << "\n";
+  oss << "serverHost=" << sanitizeStatusVal(st.serverHost) << "\n";
+  oss << "serverPort=" << st.serverPort << "\n";
+  oss << "boundPort=" << st.boundPort << "\n";
+  oss << "activeScreen=" << sanitizeStatusVal(st.activeScreen) << "\n";
+  oss << "fingerprint=" << sanitizeStatusVal(st.fingerprint) << "\n";
+  oss << "pin=" << sanitizeStatusVal(st.pin) << "\n";
+  oss << "desktop=" << sanitizeStatusVal(st.desktop) << "\n";
+  std::string clientsJoined;
+  for (size_t i = 0; i < st.clients.size(); ++i) {
+    if (i) clientsJoined.push_back('\t');
+    clientsJoined += sanitizeStatusVal(st.clients[i]);
+  }
+  oss << "clients=" << clientsJoined << "\n";
+
+  std::string data = oss.str();
+  HANDLE f = CreateFileW(tmp.c_str(), GENERIC_WRITE, FILE_SHARE_READ, nullptr, CREATE_ALWAYS,
+                         FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT, nullptr);
+  if (f == INVALID_HANDLE_VALUE) return;
+  DWORD written = 0;
+  BOOL ok = WriteFile(f, data.data(), DWORD(data.size()), &written, nullptr);
+  CloseHandle(f);
+  if (ok && written == data.size()) {
+    MoveFileExW(tmp.c_str(), path.c_str(), MOVEFILE_REPLACE_EXISTING);
+  } else {
+    DeleteFileW(tmp.c_str());
+  }
+}
+
+void clearServiceRuntimeStatus() {
+  std::wstring path = programDataBase() + L"\\OpenSynergy\\service.status";
+  if (!isReparsePoint(path)) DeleteFileW(path.c_str());
+}
+
+bool readServiceRuntimeStatus(ServiceRuntimeStatus& out) {
+  out = ServiceRuntimeStatus{};
+  std::wstring path = programDataBase() + L"\\OpenSynergy\\service.status";
+  if (isReparsePoint(path)) return false;
+  HANDLE f = CreateFileW(path.c_str(), GENERIC_READ,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (f == INVALID_HANDLE_VALUE) return false;
+  char buf[8192] = {};
+  DWORD got = 0;
+  BOOL ok = ReadFile(f, buf, sizeof(buf) - 1, &got, nullptr);
+  CloseHandle(f);
+  if (!ok || got == 0) return false;
+
+  std::istringstream iss(std::string(buf, size_t(got)));
+  std::string line;
+  while (std::getline(iss, line)) {
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    size_t eq = line.find('=');
+    if (eq == std::string::npos) continue;
+    std::string k = line.substr(0, eq);
+    std::string v = line.substr(eq + 1);
+    if (k == "pid") out.pid = uint32_t(std::strtoul(v.c_str(), nullptr, 10));
+    else if (k == "updatedTickMs") out.updatedTickMs = std::strtoull(v.c_str(), nullptr, 10);
+    else if (k == "role") out.role = v;
+    else if (k == "name") out.name = v;
+    else if (k == "connected") out.connected = (v == "1");
+    else if (k == "encrypted") out.encrypted = (v == "1");
+    else if (k == "captureActive") out.captureActive = (v == "1");
+    else if (k == "serverHost") out.serverHost = v;
+    else if (k == "serverPort") out.serverPort = std::atoi(v.c_str());
+    else if (k == "boundPort") out.boundPort = std::atoi(v.c_str());
+    else if (k == "activeScreen") out.activeScreen = v;
+    else if (k == "fingerprint") out.fingerprint = v;
+    else if (k == "pin") out.pin = v;
+    else if (k == "desktop") out.desktop = v;
+    else if (k == "clients" && !v.empty()) {
+      size_t pos = 0;
+      while (pos <= v.size()) {
+        size_t tab = v.find('\t', pos);
+        std::string item = v.substr(pos, tab == std::string::npos ? std::string::npos : tab - pos);
+        if (!item.empty()) out.clients.push_back(std::move(item));
+        if (tab == std::string::npos) break;
+        pos = tab + 1;
+      }
+    }
+  }
+  ULONGLONG nowTick = GetTickCount64();
+  if (out.updatedTickMs == 0 || nowTick < out.updatedTickMs || nowTick - out.updatedTickMs > 12000ULL) {
+    return false;
+  }
+  out.valid = !out.role.empty();
+  return out.valid;
+}
+
+bool readNewServiceLogLines(uint64_t& offset, std::vector<std::string>& outLines, bool tailInitial) {
+  outLines.clear();
+  std::wstring path = programDataBase() + L"\\OpenSynergy\\service.log";
+  if (isReparsePoint(path)) return false;
+  HANDLE f = CreateFileW(path.c_str(), GENERIC_READ,
+                         FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                         nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (f == INVALID_HANDLE_VALUE) return false;
+  LARGE_INTEGER fsize{};
+  if (!GetFileSizeEx(f, &fsize) || fsize.QuadPart <= 0) {
+    CloseHandle(f);
+    offset = 0;
+    return false;
+  }
+  uint64_t total = uint64_t(fsize.QuadPart);
+  if (total < offset) offset = 0;  // log rotated/truncated
+  bool skipPartialFirst = false;
+  if (tailInitial && offset == 0 && total > 8192ULL) {
+    offset = total - 8192ULL;
+    skipPartialFirst = true;
+  }
+  if (offset >= total) {
+    CloseHandle(f);
+    return false;
+  }
+  LARGE_INTEGER seekPos{};
+  seekPos.QuadPart = LONGLONG(offset);
+  if (!SetFilePointerEx(f, seekPos, nullptr, FILE_BEGIN)) {
+    CloseHandle(f);
+    return false;
+  }
+  DWORD toRead = DWORD(std::min<uint64_t>(total - offset, 65536ULL));
+  std::string buf(size_t(toRead), '\0');
+  DWORD got = 0;
+  BOOL ok = ReadFile(f, &buf[0], toRead, &got, nullptr);
+  CloseHandle(f);
+  if (!ok || got == 0) return false;
+  buf.resize(size_t(got));
+
+  size_t lastNl = buf.rfind('\n');
+  if (lastNl == std::string::npos) return false;
+  offset += uint64_t(lastNl + 1);
+
+  size_t pos = 0;
+  if (skipPartialFirst) {
+    size_t firstNl = buf.find('\n');
+    if (firstNl != std::string::npos && firstNl <= lastNl) pos = firstNl + 1;
+  }
+  while (pos <= lastNl) {
+    size_t nl = buf.find('\n', pos);
+    if (nl == std::string::npos || nl > lastNl) break;
+    std::string ln = buf.substr(pos, nl - pos);
+    if (!ln.empty() && ln.back() == '\r') ln.pop_back();
+    if (!ln.empty()) outLines.push_back(std::move(ln));
+    pos = nl + 1;
+  }
+  return !outLines.empty();
+}
+
+std::string queryActiveInputDesktopNameUtf8() {
+  HDESK d = OpenInputDesktop(0, FALSE, DESKTOP_READOBJECTS);
+  if (!d) return "";
+  wchar_t buf[128] = {};
+  DWORD needed = 0;
+  std::string out;
+  if (GetUserObjectInformationW(d, UOI_NAME, buf, sizeof(buf), &needed)) {
+    out = wideToUtf8(buf);
+  }
+  CloseDesktop(d);
+  return out;
 }
 
 }  // namespace osyn

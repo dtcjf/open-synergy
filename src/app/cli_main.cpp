@@ -28,7 +28,7 @@ void onSignal(int) { g_stop = true; }
 
 void printHelp() {
   std::printf(
-      "OpenSynergy CLI (v0.0.3)\n"
+      "OpenSynergy CLI (v0.0.4)\n"
       "Usage: open-synergy-cli [options]\n"
       "  --config <path>        config file (default: open-synergy.conf; created if missing)\n"
       "  --role server|client   override config role\n"
@@ -200,9 +200,6 @@ std::vector<std::string> collectUtf8Args(int argc, char** argv) {
 }  // namespace
 
 int main(int argc, char** argv) {
-#ifdef _WIN32
-  SetProcessDPIAware();
-#endif
   std::vector<std::string> args = collectUtf8Args(argc, argv);
 
   std::string configPath = "open-synergy.conf";
@@ -304,6 +301,8 @@ int main(int argc, char** argv) {
 #ifdef _WIN32
   if (runService) return osyn::runWindowsServiceMain();
   if (installSvc || uninstallSvc || startSvc || stopSvc || restartSvc) {
+    osyn::setupServiceFileLogging("svc-cmd");
+    osyn::recordServiceLastError("");
     std::string err;
     bool ok = false;
     if (installSvc) {
@@ -319,6 +318,8 @@ int main(int argc, char** argv) {
       ok = osyn::restartWindowsService(err);
     }
     if (!ok) {
+      osyn::recordServiceLastError(err);
+      OSYN_LOGE("service operation failed: " + err);
       std::fprintf(stderr, "service operation failed: %s\n", err.c_str());
       return 1;
     }
@@ -418,8 +419,40 @@ int main(int argc, char** argv) {
     });
   }
 
+#ifdef _WIN32
+  ULONGLONG lastStatusWrite = 0;
+  auto publishWorkerStatus = [&]() {
+    if (!runServiceWorker) return;
+    osyn::ServiceRuntimeStatus st;
+    st.valid = true;
+    st.pid = uint32_t(GetCurrentProcessId());
+    st.updatedTickMs = uint64_t(GetTickCount64());
+    st.role = osyn::roleToString(cfg.role);
+    st.name = cfg.name;
+    st.connected = engine.connected();
+    st.encrypted = engine.connectionEncrypted();
+    st.captureActive = engine.captureActive();
+    auto ep = engine.connectedServerEndpoint();
+    st.serverHost = ep.first;
+    st.serverPort = ep.second;
+    st.boundPort = engine.boundPort();
+    st.activeScreen = engine.activeScreen();
+    st.clients = engine.connectedClients();
+    st.fingerprint = engine.localFingerprint();
+    st.pin = engine.activePairingPin();
+    st.desktop = osyn::queryActiveInputDesktopNameUtf8();
+    osyn::writeServiceRuntimeStatus(st);
+    lastStatusWrite = GetTickCount64();
+  };
+  if (runServiceWorker) publishWorkerStatus();
+#endif
+
   while (!g_stop.load()) {
 #ifdef _WIN32
+    if (runServiceWorker) {
+      ULONGLONG nowTick = GetTickCount64();
+      if (nowTick - lastStatusWrite >= 500) publishWorkerStatus();
+    }
     if (workerStopHandle) {
       if (WaitForSingleObject(workerStopHandle, 100) == WAIT_OBJECT_0) break;
       continue;
@@ -430,6 +463,7 @@ int main(int argc, char** argv) {
   if (demoThread.joinable()) demoThread.join();
   engine.stop();
 #ifdef _WIN32
+  if (runServiceWorker) osyn::clearServiceRuntimeStatus();
   if (workerStopHandle) CloseHandle(workerStopHandle);
 #endif
   return 0;

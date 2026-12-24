@@ -19,6 +19,7 @@
 #include <windowsx.h>
 #include <commctrl.h>
 #include <commdlg.h>
+#include <objbase.h>
 #include <shellapi.h>
 #include "Config.h"
 #include "Discovery.h"
@@ -125,7 +126,7 @@ UINT g_msgTaskbarCreated = 0;
 
 // Main window
 HWND g_statusGrp = nullptr, g_status = nullptr, g_infoLine = nullptr, g_subInfoLine = nullptr;
-HWND g_startBtn = nullptr, g_lockBtn = nullptr, g_copyIpBtn = nullptr, g_mainLangCombo = nullptr;
+HWND g_startBtn = nullptr, g_copyIpBtn = nullptr, g_mainLangCombo = nullptr;
 HWND g_approveGrp = nullptr, g_approveLbl = nullptr, g_approveAllowBtn = nullptr, g_approveRejectBtn = nullptr;
 HWND g_clipGrp = nullptr, g_clipLbl = nullptr, g_clipActBtn = nullptr;
 HWND g_logGrp = nullptr, g_logHint = nullptr, g_logLevel = nullptr;
@@ -160,7 +161,7 @@ HWND g_chkReqMod = nullptr, g_chkDoubleTap = nullptr, g_chkHotkeys = nullptr, g_
 HWND g_chkWake = nullptr, g_chkCue = nullptr, g_chkAutoStart = nullptr, g_chkLaunchLogin = nullptr, g_chkCloseTray = nullptr;
 HWND g_cfgLangLbl = nullptr, g_cfgLangCombo = nullptr, g_cfgLangHint = nullptr;
 
-HWND g_cfgSvcGrp = nullptr, g_cfgSvcStatus = nullptr, g_cfgSvcBtn = nullptr, g_cfgSvcUninstBtn = nullptr;
+HWND g_cfgSvcGrp = nullptr, g_chkUseWinSvc = nullptr, g_cfgSvcStatus = nullptr, g_cfgSvcBtn = nullptr, g_cfgSvcUninstBtn = nullptr;
 HWND g_cfgSaveBtn = nullptr, g_cfgCloseBtn = nullptr;
 
 // Screen Layout sub-window
@@ -196,7 +197,36 @@ int g_localScreenW = 1920, g_localScreenH = 1080;
 int g_selectedIndex = -1;
 bool g_syncingUI = false;
 osyn::ServiceState g_lastSvcState = osyn::ServiceState::NotInstalled;
+osyn::ServiceRuntimeStatus g_svcStatus;
+uint64_t g_svcLogOffset = 0;
+bool g_svcLogInitialized = false;
 DWORD g_lastSvcCheckTick = 0;
+
+LONG WINAPI unhandledCrashFilter(EXCEPTION_POINTERS* ep) {
+  wchar_t tmpDir[MAX_PATH] = {};
+  DWORD n = GetTempPathW(MAX_PATH, tmpDir);
+  if (n == 0 || n >= MAX_PATH - 32) return EXCEPTION_CONTINUE_SEARCH;
+  std::wstring path = std::wstring(tmpDir, n) + L"OpenSynergy-crash.log";
+  HANDLE f = CreateFileW(path.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                         nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+  if (f != INVALID_HANDLE_VALUE) {
+    SYSTEMTIME st{};
+    GetLocalTime(&st);
+    DWORD code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0;
+    void* addr = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionAddress : nullptr;
+    char buf[256];
+    int len = std::snprintf(buf, sizeof(buf),
+                            "%04u-%02u-%02u %02u:%02u:%02u OpenSynergy.exe crash: code=0x%08lX addr=%p\r\n",
+                            st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+                            static_cast<unsigned long>(code), addr);
+    if (len > 0) {
+      DWORD written = 0;
+      WriteFile(f, buf, DWORD(len), &written, nullptr);
+    }
+    CloseHandle(f);
+  }
+  return EXCEPTION_CONTINUE_SEARCH;
+}
 
 const UINT_PTR kTimerStatus = 1;
 const UINT kMsgLog = WM_USER + 100;
@@ -209,7 +239,7 @@ struct SvcOpResult {
 };
 
 enum {
-  kIdStart = 100, kIdLock, kIdReturnHost, kIdSvc, kIdSvcUninst, kIdSave, kIdExit, kIdShowMain,
+  kIdStart = 100, kIdReturnHost, kIdSvc, kIdSvcUninst, kIdSave, kIdExit, kIdShowMain,
   kIdMenuSettings, kIdMenuServerCfg, kIdMenuClientCfg, kIdMenuClipSync, kIdCopyIp, kIdRefreshIp,
   kIdLangAuto, kIdLangZh, kIdLangEn, kIdMainLang, kIdCfgLang,
   kIdMenuLayout, kIdMenuMachines, kIdHelp, kIdAbout,
@@ -222,7 +252,7 @@ enum {
   kIdDeadCorner, kIdDelay, kIdReqMod, kIdDoubleTap, kIdHotkeys, kIdDragDrop,
   kIdWake, kIdCue, kIdAutoStart, kIdLaunchLogin, kIdCloseTray,
   kIdCfgCopyIp, kIdCfgRefreshIp, kIdCfgOpenLayout, kIdCfgOpenMachines,
-  kIdCfgSvc, kIdCfgSvcUninst, kIdCfgSave, kIdCfgClose,
+  kIdUseWinSvc, kIdCfgSvc, kIdCfgSvcUninst, kIdCfgSave, kIdCfgClose,
   kIdPlaceLeft, kIdPlaceRight, kIdPlaceTop, kIdPlaceBottom, kIdLayoutOpenMachines, kIdLayoutSave,
   kIdNewName, kIdNewIp, kIdAdd, kIdMachList,
   kIdOptSwap, kIdOptInvV, kIdOptInvH, kIdOptScale,
@@ -235,6 +265,7 @@ void showLayoutWindow();
 void showMachinesWindow();
 void showHelpWindow();
 void saveConfigWithLog();
+void startForegroundEngine();
 void startStop();
 void toggleLockScreenService(HWND hwnd);
 void uninstallLockScreenService(HWND hwnd);
@@ -365,9 +396,16 @@ void updateTrayIcon(HWND hwnd) {
   std::string tip = "OpenSynergy";
   if (g_engine) {
     if (g_cfg.role == osyn::Role::Server) {
-      tip += g_engine->isScreenLocked() ? tr(" [已锁定]", " [Locked]") : tr(" [主机运行中]", " [Host Running]");
+      tip += tr(" [主机运行中]", " [Host Running]");
     } else {
       tip += g_engine->connected() ? tr(" [已连接]", " [Connected]") : tr(" [连接中...]", " [Connecting...]");
+    }
+  } else if (g_lastSvcState == osyn::ServiceState::Running) {
+    if (g_svcStatus.valid && g_svcStatus.role == "client") {
+      tip += g_svcStatus.connected ? tr(" [锁屏服务·已连接]", " [Service·Connected]")
+                                   : tr(" [锁屏服务·连接中...]", " [Service·Connecting...]");
+    } else {
+      tip += tr(" [锁屏服务运行中]", " [Lock-Screen Service]");
     }
   } else {
     tip += tr(" [未启动]", " [Stopped]");
@@ -396,13 +434,11 @@ void removeTrayIcon(HWND hwnd) {
 
 void showTrayMenu(HWND hwnd) {
   HMENU m = CreatePopupMenu();
-  bool running = (g_engine != nullptr);
-  bool locked = (g_engine && g_engine->isScreenLocked());
+  bool running = (g_engine != nullptr || g_lastSvcState == osyn::ServiceState::Running);
   AppendMenuW(m, MF_STRING, kIdShowMain, wTr("显示主窗口", "Show Main Window").c_str());
   AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(m, MF_STRING, kIdStart, running ? wTr("停止共享", "Stop Sharing").c_str() : wTr("启动共享", "Start Sharing").c_str());
-  if (running && g_cfg.role == osyn::Role::Server) {
-    AppendMenuW(m, MF_STRING, kIdLock, locked ? wTr("解锁光标", "Unlock Cursor").c_str() : wTr("锁定光标在当前屏幕", "Lock Cursor to Screen").c_str());
+  if (g_engine && g_cfg.role == osyn::Role::Server) {
     AppendMenuW(m, MF_STRING, kIdReturnHost, wTr("切回主机", "Return to Host").c_str());
   }
   AppendMenuW(m, MF_STRING | (g_cfg.clipboardSync ? MF_CHECKED : 0), kIdMenuClipSync, wTr("同步剪贴板", "Clipboard Sync").c_str());
@@ -448,21 +484,21 @@ void refreshLanIps(bool logResult) {
 
 void syncMenuStates() {
   if (!g_menuBar) return;
-  bool running = (g_engine != nullptr);
-  bool locked = (g_engine && g_engine->isScreenLocked());
+  bool svcRunning = (g_lastSvcState == osyn::ServiceState::Running);
+  bool running = (g_engine != nullptr || svcRunning);
+  bool busy = g_svcOpBusy.load(std::memory_order_acquire);
   ModifyMenuW(g_menuBar, kIdStart, MF_BYCOMMAND | MF_STRING, kIdStart,
               running ? wTr("停止共享(&R)", "Stop Sharing(&R)").c_str() : wTr("启动共享(&R)", "Start Sharing(&R)").c_str());
-  ModifyMenuW(g_menuBar, kIdLock, MF_BYCOMMAND | MF_STRING, kIdLock,
-              locked ? wTr("解锁光标(&K)", "Unlock Cursor(&K)").c_str() : wTr("锁定光标在当前屏幕(&K)", "Lock Cursor(&K)").c_str());
-  EnableMenuItem(g_menuBar, kIdLock, MF_BYCOMMAND | ((running && g_cfg.role == osyn::Role::Server) ? MF_ENABLED : MF_GRAYED));
+  EnableMenuItem(g_menuBar, kIdStart, MF_BYCOMMAND | (busy ? MF_GRAYED : MF_ENABLED));
 
-  std::wstring svcLabel = (g_lastSvcState == osyn::ServiceState::Running)
+  std::wstring svcLabel = svcRunning
                               ? wTr("停止锁屏后台服务(&L)", "Stop Lock-Screen Service(&L)")
                               : ((g_lastSvcState == osyn::ServiceState::Stopped)
                                      ? wTr("启动锁屏后台服务(&L)", "Start Lock-Screen Service(&L)")
                                      : wTr("启用锁屏后台服务(&L)", "Enable Lock-Screen Service(&L)"));
   ModifyMenuW(g_menuBar, kIdSvc, MF_BYCOMMAND | MF_STRING, kIdSvc, svcLabel.c_str());
-  EnableMenuItem(g_menuBar, kIdSvcUninst, MF_BYCOMMAND | (g_lastSvcState != osyn::ServiceState::NotInstalled ? MF_ENABLED : MF_GRAYED));
+  EnableMenuItem(g_menuBar, kIdSvc, MF_BYCOMMAND | (busy ? MF_GRAYED : MF_ENABLED));
+  EnableMenuItem(g_menuBar, kIdSvcUninst, MF_BYCOMMAND | ((!busy && g_lastSvcState != osyn::ServiceState::NotInstalled) ? MF_ENABLED : MF_GRAYED));
 
   CheckMenuItem(g_menuBar, kIdMenuClipSync, MF_BYCOMMAND | (g_cfg.clipboardSync ? MF_CHECKED : MF_UNCHECKED));
   EnableMenuItem(g_menuBar, kIdCopyIp, MF_BYCOMMAND | (g_primaryLanIp.empty() ? MF_GRAYED : MF_ENABLED));
@@ -472,9 +508,9 @@ void syncMenuStates() {
   DrawMenuBar(g_main);
   syncLangComboSelection();
 
-  if (g_lockBtn) {
-    ShowWindow(g_lockBtn, (running && g_cfg.role == osyn::Role::Server) ? SW_SHOW : SW_HIDE);
-    setTextUtf8(g_lockBtn, locked ? tr("已锁定", "Locked") : tr("锁定屏幕", "Lock"));
+  if (g_startBtn) {
+    setTextUtf8(g_startBtn, running ? tr("停止共享", "Stop Sharing") : tr("启动共享", "Start Sharing"));
+    EnableWindow(g_startBtn, busy ? FALSE : TRUE);
   }
   if (g_main) updateTrayIcon(g_main);
 }
@@ -492,6 +528,9 @@ void updateMainSummary() {
     if (g_engine) {
       auto ep = g_engine->connectedServerEndpoint();
       if (!ep.first.empty()) { dispHost = ep.first; dispPort = ep.second; }
+    } else if (g_lastSvcState == osyn::ServiceState::Running && g_svcStatus.valid && !g_svcStatus.serverHost.empty()) {
+      dispHost = g_svcStatus.serverHost;
+      dispPort = g_svcStatus.serverPort;
     }
     line = std::string(tr("模式：被控机 (Client)  |  本机：", "Role: Client  |  Name: ")) + g_cfg.name +
            tr("  |  主机：", "  |  Host: ") + dispHost + ":" + std::to_string(dispPort) +
@@ -511,6 +550,11 @@ void updateMainSummary() {
       std::string pin = g_engine->activePairingPin();
       if (!fp.empty()) secStr = "E2E FP:" + fp;
       if (!pin.empty() && g_cfg.requirePairing && g_cfg.role == osyn::Role::Server) secStr += " · PIN:" + pin;
+    } else if (g_lastSvcState == osyn::ServiceState::Running && g_svcStatus.valid && g_cfg.encryptionEnabled) {
+      if (!g_svcStatus.fingerprint.empty()) secStr = "E2E FP:" + g_svcStatus.fingerprint;
+      if (!g_svcStatus.pin.empty() && g_cfg.requirePairing && g_svcStatus.role == "server") {
+        secStr += " · PIN:" + g_svcStatus.pin;
+      }
     }
     setTextUtf8(g_subInfoLine, svcStr + "  |  " + clipStr + "  |  " + secStr);
   }
@@ -556,9 +600,12 @@ void refreshDiscoveredCombo() {
 
 void refreshServiceStatus(bool force = false) {
   DWORD now = GetTickCount();
-  if (!force && now - g_lastSvcCheckTick < 1500) return;
-  g_lastSvcCheckTick = now;
-  osyn::ServiceState st = osyn::queryWindowsServiceState();
+  bool queryScm = force || (now - g_lastSvcCheckTick >= 1500);
+  osyn::ServiceState st = g_lastSvcState;
+  if (queryScm) {
+    g_lastSvcCheckTick = now;
+    st = osyn::queryWindowsServiceState();
+  }
   bool changed = (st != g_lastSvcState);
   g_lastSvcState = st;
 
@@ -581,9 +628,86 @@ void refreshServiceStatus(bool force = false) {
                                                                            : tr("状态：未安装", "Status: Not installed")));
     }
   }
-  if (!g_engine && !g_startFailed) {
-    if (st == osyn::ServiceState::Running) setStatusText(tr("● 锁屏后台服务运行中", "● Lock-Screen Service Running"), RGB(22, 130, 62));
-    else setStatusText(tr("● 未启动（点击「启动共享」开始）", "● Stopped (click Start Sharing)"), RGB(96, 96, 96));
+
+  if (!g_engine) {
+    if (st == osyn::ServiceState::Running) {
+      g_startFailed = false;
+      osyn::ServiceRuntimeStatus live;
+      bool hasLive = osyn::readServiceRuntimeStatus(live);
+      bool statusChanged = (hasLive != g_svcStatus.valid) ||
+                           (hasLive && (live.connected != g_svcStatus.connected ||
+                                        live.encrypted != g_svcStatus.encrypted ||
+                                        live.activeScreen != g_svcStatus.activeScreen ||
+                                        live.clients != g_svcStatus.clients ||
+                                        live.serverHost != g_svcStatus.serverHost ||
+                                        live.serverPort != g_svcStatus.serverPort ||
+                                        live.fingerprint != g_svcStatus.fingerprint ||
+                                        live.desktop != g_svcStatus.desktop));
+      g_svcStatus = hasLive ? live : osyn::ServiceRuntimeStatus{};
+
+      std::vector<std::string> newLines;
+      if (osyn::readNewServiceLogLines(g_svcLogOffset, newLines, !g_svcLogInitialized)) {
+        for (const auto& ln : newLines) appendLog(ln);
+      }
+      g_svcLogInitialized = true;
+
+      char buf[256];
+      if (hasLive && live.role == "server") {
+        std::set<std::string> connSet(live.clients.begin(), live.clients.end());
+        bool listChanged = (connSet != g_connectedNames) || (live.activeScreen != g_activeScreen);
+        g_connectedNames = std::move(connSet);
+        g_activeScreen = live.activeScreen;
+        std::snprintf(buf, sizeof(buf),
+                      tr("● 主机运行中 · 端口 %d · 在线 %u 台 · 控制：%s（锁屏服务）",
+                         "● Host Running · Port %d · %u online · Active: %s (Service)"),
+                      live.boundPort, unsigned(live.clients.size()),
+                      live.activeScreen.empty() ? tr("本机", "Host") : live.activeScreen.c_str());
+        setStatusText(buf, RGB(22, 130, 62));
+        if (listChanged) { refreshMachinesList(); updateLayoutWindowState(); }
+      } else if (hasLive && live.role == "client") {
+        if (live.connected) {
+          std::string enc = live.encrypted ? " [E2E]" : "";
+          std::snprintf(buf, sizeof(buf),
+                        tr("● 已连接主机 %s:%d%s（锁屏服务）", "● Connected to %s:%d%s (Service)"),
+                        live.serverHost.c_str(), live.serverPort, enc.c_str());
+          setStatusText(buf, RGB(22, 130, 62));
+          if (g_cfgWin && IsWindow(g_cfgWin) && g_cliConn) {
+            g_cliConnColor = RGB(22, 130, 62);
+            setTextUtf8(g_cliConn, buf);
+          }
+        } else {
+          std::snprintf(buf, sizeof(buf),
+                        tr("● 正在连接 %s:%d（锁屏服务·断线自动重连）...",
+                           "● Connecting to %s:%d (Service)..."),
+                        live.serverHost.c_str(), live.serverPort);
+          setStatusText(buf, RGB(196, 108, 12));
+          if (g_cfgWin && IsWindow(g_cfgWin) && g_cliConn) {
+            g_cliConnColor = RGB(196, 108, 12);
+            setTextUtf8(g_cliConn, buf);
+          }
+        }
+      } else {
+        setStatusText(tr("● 锁屏后台服务运行中（正在初始化工作进程...）",
+                         "● Lock-Screen Service Running (starting worker...)"),
+                      RGB(22, 130, 62));
+      }
+      if (hasLive && g_cfgWin && IsWindow(g_cfgWin) && g_fpLbl && !live.fingerprint.empty()) {
+        setTextUtf8(g_fpLbl, std::string(tr("本机指纹：", "Local FP: ")) + live.fingerprint);
+      }
+      if (changed || force || statusChanged) { updateMainSummary(); syncMenuStates(); }
+      return;
+    }
+
+    g_svcStatus = osyn::ServiceRuntimeStatus{};
+    g_svcLogInitialized = false;
+    g_svcLogOffset = 0;
+    if (!g_startFailed) {
+      setStatusText(tr("● 未启动（点击「启动共享」开始）", "● Stopped (click Start Sharing)"), RGB(96, 96, 96));
+    }
+    if (changed && g_cfgWin && IsWindow(g_cfgWin) && g_cliConn) {
+      g_cliConnColor = RGB(96, 96, 96);
+      setTextUtf8(g_cliConn, tr("连接状态：未启动", "Status: Stopped"));
+    }
   }
   if (changed || force) { updateMainSummary(); syncMenuStates(); }
 }
@@ -640,11 +764,10 @@ void updateStatusDisplay() {
                     g_engine->boundPort());
       setStatusText(buf, RGB(196, 36, 36));
     } else {
-      std::string lockTag = g_engine->isScreenLocked() ? tr(" · 已锁定", " · Locked") : "";
-      std::snprintf(buf, sizeof(buf), tr("● 主机运行中 · 端口 %d · 在线 %u 台 · 控制：%s%s",
-                                         "● Host Running · Port %d · %u online · Active: %s%s"),
+      std::snprintf(buf, sizeof(buf), tr("● 主机运行中 · 端口 %d · 在线 %u 台 · 控制：%s",
+                                         "● Host Running · Port %d · %u online · Active: %s"),
                     g_engine->boundPort(), unsigned(clients.size()),
-                    act.empty() ? tr("本机", "Host") : act.c_str(), lockTag.c_str());
+                    act.empty() ? tr("本机", "Host") : act.c_str());
       setStatusText(buf, RGB(22, 130, 62));
     }
     if (changed) refreshMachinesList();
@@ -711,6 +834,9 @@ void applyConfigWindowToModel() {
   g_cfg.autoStartSharing = (SendMessageW(g_chkAutoStart, BM_GETCHECK, 0, 0) == BST_CHECKED);
   g_cfg.launchAtLogin = (SendMessageW(g_chkLaunchLogin, BM_GETCHECK, 0, 0) == BST_CHECKED);
   g_cfg.closeToTray = (SendMessageW(g_chkCloseTray, BM_GETCHECK, 0, 0) == BST_CHECKED);
+  if (g_chkUseWinSvc) {
+    g_cfg.useWindowsService = (SendMessageW(g_chkUseWinSvc, BM_GETCHECK, 0, 0) == BST_CHECKED);
+  }
   if (osyn::ScreenRect* h = g_cfg.hostScreen()) h->name = g_cfg.name;
 
   if (g_engine) {
@@ -721,6 +847,52 @@ void applyConfigWindowToModel() {
 void sanitizeConfigBeforeSaveOrStart() {
   osyn::ui::sanitizeAppConfig(g_cfg, "WinPC");
   if (g_cfg.identityKeyPath.empty()) g_cfg.identityKeyPath = osyn::ui::defaultIdentityKeyPath(g_configPathUtf8);
+}
+
+void runElevatedServiceAsync(HWND owner, const std::string& cliUtf8, const std::string& argsUtf8,
+                             const std::string& okMsg, const std::string& failPrefix,
+                             bool fallbackForegroundOnCancel = false) {
+  if (g_svcOpBusy.exchange(true, std::memory_order_acq_rel)) {
+    appendLog(tr("已有后台服务操作正在执行，请稍候...", "A service operation is already in progress..."));
+    return;
+  }
+  refreshServiceStatus(true);
+
+  // Launch ShellExecuteExW("runas") / CreateProcessW on the STA UI thread to avoid
+  // Windows 7 shell32/COM crashes on non-STA worker threads, then wait on hProcess asynchronously.
+  void* hProc = nullptr;
+  std::string launchErr;
+  bool cancelled = false;
+  if (!osyn::launchElevatedCli(owner, cliUtf8, argsUtf8, hProc, launchErr, cancelled)) {
+    g_svcOpBusy.store(false, std::memory_order_release);
+    refreshServiceStatus(true);
+    if (cancelled && fallbackForegroundOnCancel) {
+      int ans = MessageBoxW(
+          owner,
+          wTr("已取消管理员授权，无法启动锁屏后台服务。\n是否改为普通前台模式启动？（注意：普通前台模式在 Windows 锁屏和 UAC 弹窗下无法控制）",
+              "UAC elevation was cancelled.\nStart in standard foreground mode instead? (Note: foreground mode cannot control the Windows Lock Screen or UAC prompts.)").c_str(),
+          L"OpenSynergy", MB_YESNO | MB_ICONQUESTION);
+      if (ans == IDYES) {
+        startForegroundEngine();
+      } else {
+        appendLog(tr("已取消启动锁屏后台服务。", "Cancelled starting lock-screen service."));
+      }
+    } else {
+      appendLog(failPrefix + launchErr);
+    }
+    return;
+  }
+
+  std::thread([hProc, okMsg, failPrefix]() {
+    std::string err;
+    bool ok = osyn::waitElevatedCliProcess(hProc, err, 25000);
+    auto* res = new SvcOpResult{ok, ok ? okMsg : (failPrefix + err)};
+    HWND mainHwnd = g_main.load(std::memory_order_acquire);
+    if (!mainHwnd || !PostMessageW(mainHwnd, kMsgSvcDone, reinterpret_cast<WPARAM>(res), 0)) {
+      g_svcOpBusy.store(false, std::memory_order_release);
+      delete res;
+    }
+  }).detach();
 }
 
 void saveConfigWithLog() {
@@ -735,9 +907,23 @@ void saveConfigWithLog() {
   std::string err;
   if (osyn::saveConfig(g_configPathUtf8, g_cfg, err)) {
     appendLog(std::string(tr("配置已保存到：", "Config saved to: ")) + g_configPathUtf8);
-    if (osyn::queryWindowsServiceState() == osyn::ServiceState::Running) {
-      appendLog(tr("提示：锁屏后台服务正在运行中，如需应用新配置请重启锁屏服务。",
-                   "Note: Lock-Screen service is running; restart it to apply changes."));
+    if (osyn::queryWindowsServiceState() == osyn::ServiceState::Running && !g_svcOpBusy.load(std::memory_order_acquire)) {
+      HWND mainHwnd = g_main.load(std::memory_order_acquire);
+      int ans = MessageBoxW(
+          mainHwnd,
+          wTr("配置已保存。检测到「锁屏后台服务」正在运行中，是否立即重启服务以应用新配置？",
+              "Config saved. Lock-Screen Service is running — restart it now to apply changes?").c_str(),
+          L"OpenSynergy", MB_YESNO | MB_ICONQUESTION);
+      if (ans == IDYES) {
+        std::string args = "--install-service --config " + osyn::quoteWindowsArgUtf8(g_configPathUtf8);
+        appendLog(tr("正在应用新配置并重启锁屏后台服务...", "Applying new config & restarting lock-screen service..."));
+        runElevatedServiceAsync(mainHwnd, cliExePathSiblingUtf8(), args,
+                                tr("锁屏后台服务已重启并应用新配置！", "Lock-screen service restarted with new config!"),
+                                tr("重启失败：", "Restart failed: "), false);
+      } else {
+        appendLog(tr("提示：锁屏后台服务正在运行中，如需应用新配置请重启锁屏服务。",
+                     "Note: Lock-Screen service is running; restart it to apply changes."));
+      }
     }
   } else {
     appendLog(std::string(tr("保存配置失败：", "Save config failed: ")) + err);
@@ -745,41 +931,23 @@ void saveConfigWithLog() {
   refreshAllViews();
 }
 
-void runElevatedServiceAsync(const std::string& cliUtf8, const std::string& argsUtf8,
-                             const std::string& okMsg, const std::string& failPrefix) {
-  if (g_svcOpBusy.exchange(true, std::memory_order_acq_rel)) {
-    appendLog(tr("已有后台服务操作正在执行，请稍候...", "A service operation is already in progress..."));
-    return;
-  }
-  refreshServiceStatus(true);
-  std::thread([cliUtf8, argsUtf8, okMsg, failPrefix]() {
-    std::string err;
-    bool ok = osyn::runElevatedCli(cliUtf8, argsUtf8, err);
-    auto* res = new SvcOpResult{ok, ok ? okMsg : (failPrefix + err)};
-    HWND mainHwnd = g_main.load(std::memory_order_acquire);
-    if (!mainHwnd || !PostMessageW(mainHwnd, kMsgSvcDone, reinterpret_cast<WPARAM>(res), 0)) {
-      g_svcOpBusy.store(false, std::memory_order_release);
-      delete res;
-    }
-  }).detach();
-}
-
 void toggleLockScreenService(HWND hwnd) {
-  (void)hwnd;
   if (g_svcOpBusy.load(std::memory_order_acquire)) return;
+  HWND owner = (hwnd && IsWindow(hwnd)) ? hwnd : g_main.load(std::memory_order_acquire);
   osyn::ServiceState st = osyn::queryWindowsServiceState();
   std::string cliUtf8 = cliExePathSiblingUtf8();
 
   if (st == osyn::ServiceState::Running) {
     appendLog(tr("正在停止锁屏后台服务...", "Stopping lock-screen service..."));
-    runElevatedServiceAsync(cliUtf8, "--stop-service",
+    runElevatedServiceAsync(owner, cliUtf8, "--stop-service",
                             tr("锁屏后台服务已停止。", "Service stopped."),
-                            tr("停止失败：", "Stop failed: "));
+                            tr("停止失败：", "Stop failed: "), false);
     return;
   }
 
   applyConfigWindowToModel();
   sanitizeConfigBeforeSaveOrStart();
+  if (g_engine) g_cfg.trustedPeers = g_engine->trustedPeersSnapshot();
   std::string err;
   if (!osyn::saveConfig(g_configPathUtf8, g_cfg, err)) {
     appendLog(std::string(tr("保存配置失败：", "Save failed: ")) + err);
@@ -787,23 +955,42 @@ void toggleLockScreenService(HWND hwnd) {
   }
   if (g_engine) startStop();
 
-  std::string args = "--install-service --config \"" + g_configPathUtf8 + "\"";
+  std::string args = "--install-service --config " + osyn::quoteWindowsArgUtf8(g_configPathUtf8);
   appendLog(tr("正在安装并启动锁屏后台服务（请允许 UAC）...", "Installing & starting lock-screen service..."));
-  runElevatedServiceAsync(cliUtf8, args,
-                          tr("锁屏后台服务已启用！", "Lock-screen service enabled!"),
-                          tr("启用失败：", "Enable failed: "));
+  runElevatedServiceAsync(owner, cliUtf8, args,
+                          tr("锁屏后台服务已启用！Windows 锁屏后可继续控制。", "Lock-screen service enabled! Windows remains controllable when locked."),
+                          tr("启用失败：", "Enable failed: "), false);
 }
 
 void uninstallLockScreenService(HWND hwnd) {
-  (void)hwnd;
   if (g_svcOpBusy.load(std::memory_order_acquire)) return;
+  HWND owner = (hwnd && IsWindow(hwnd)) ? hwnd : g_main.load(std::memory_order_acquire);
   appendLog(tr("正在卸载锁屏后台服务...", "Uninstalling lock-screen service..."));
-  runElevatedServiceAsync(cliExePathSiblingUtf8(), "--uninstall-service",
+  runElevatedServiceAsync(owner, cliExePathSiblingUtf8(), "--uninstall-service",
                           tr("锁屏后台服务已卸载。", "Lock-screen service uninstalled."),
-                          tr("卸载失败：", "Uninstall failed: "));
+                          tr("卸载失败：", "Uninstall failed: "), false);
+}
+
+void startForegroundEngine() {
+  if (g_engine) return;
+  g_startFailed = false;
+  g_engine = new osyn::Engine(g_cfg);
+  if (!g_engine->start()) {
+    g_startFailed = true;
+    setStatusText(tr("● 启动失败（请查看运行日志）", "● Start failed (see logs)"), RGB(196, 36, 36));
+    delete g_engine;
+    g_engine = nullptr;
+    refreshAllViews();
+    return;
+  }
+  g_cfg.screens = g_engine->screensSnapshot();
+  setTextUtf8(g_startBtn, tr("停止共享", "Stop Sharing"));
+  refreshAllViews();
+  updateStatusDisplay();
 }
 
 void startStop() {
+  if (g_svcOpBusy.load(std::memory_order_acquire)) return;
   HWND mainHwnd = g_main.load(std::memory_order_acquire);
   if (g_engine) {
     g_engine->stop();
@@ -823,6 +1010,15 @@ void startStop() {
     if (mainHwnd) relayoutMain(mainHwnd);
     return;
   }
+
+  if (osyn::queryWindowsServiceState() == osyn::ServiceState::Running) {
+    appendLog(tr("正在停止锁屏后台服务...", "Stopping lock-screen service..."));
+    runElevatedServiceAsync(mainHwnd, cliExePathSiblingUtf8(), "--stop-service",
+                            tr("已停止键鼠共享（锁屏后台服务已停止）。", "Sharing stopped (lock-screen service stopped)."),
+                            tr("停止失败：", "Stop failed: "), false);
+    return;
+  }
+
   applyConfigWindowToModel();
   std::string rawServerHost = (g_cfgWin && IsWindow(g_cfgWin) && g_serverHost)
                                   ? getTextUtf8(g_serverHost)
@@ -835,34 +1031,24 @@ void startStop() {
   sanitizeConfigBeforeSaveOrStart();
   g_uiDiscovery.stop();
 
-  if (osyn::queryWindowsServiceState() == osyn::ServiceState::Running) {
-    int ans = MessageBoxW(
-        mainHwnd,
-        wTr("检测到「锁屏后台服务」正在运行中。是否先停止后台服务，改为前台运行？",
-            "Lock-Screen Service is currently running. Stop it and run in foreground?").c_str(),
-        L"OpenSynergy", MB_YESNO | MB_ICONQUESTION);
-    if (ans != IDYES) return;
-    std::string stopErr;
-    if (!osyn::runElevatedCli(cliExePathSiblingUtf8(), "--stop-service", stopErr)) {
-      appendLog(std::string(tr("停止服务失败：", "Stop failed: ")) + stopErr);
+  // Default Windows mode: launch via LocalSystem lock-screen background service so Win+L / UAC stay controllable.
+  if (g_cfg.useWindowsService && g_cfg.backend == osyn::Backend::Real) {
+    std::string saveErr;
+    if (!osyn::saveConfig(g_configPathUtf8, g_cfg, saveErr)) {
+      appendLog(std::string(tr("保存配置失败：", "Save failed: ")) + saveErr);
       return;
     }
-    refreshServiceStatus(true);
-  }
-  g_startFailed = false;
-  g_engine = new osyn::Engine(g_cfg);
-  if (!g_engine->start()) {
-    g_startFailed = true;
-    setStatusText(tr("● 启动失败（请查看运行日志）", "● Start failed (see logs)"), RGB(196, 36, 36));
-    delete g_engine;
-    g_engine = nullptr;
-    refreshAllViews();
+    std::string args = "--install-service --config " + osyn::quoteWindowsArgUtf8(g_configPathUtf8);
+    appendLog(tr("正在以锁屏后台服务模式启动共享（请允许 UAC）...",
+                 "Starting sharing via Lock-Screen Service (accept UAC)..."));
+    runElevatedServiceAsync(mainHwnd, cliExePathSiblingUtf8(), args,
+                            tr("共享已启动（锁屏后台服务运行中，Win+L 锁屏后仍可控制）。",
+                               "Sharing started via Lock-Screen Service (controllable on Win+L lock screen)."),
+                            tr("启动锁屏后台服务失败：", "Failed to start lock-screen service: "), true);
     return;
   }
-  g_cfg.screens = g_engine->screensSnapshot();
-  setTextUtf8(g_startBtn, tr("停止共享", "Stop Sharing"));
-  refreshAllViews();
-  updateStatusDisplay();
+
+  startForegroundEngine();
 }
 
 void refreshAllViews() {
@@ -876,9 +1062,7 @@ void refreshAllViews() {
 // ============================================================================
 //  1. Interactive Screen Layout Canvas
 // ============================================================================
-int g_dragIndex = -1;
-POINT g_lastPt = {};
-osyn::ui::CanvasTransform g_dragTf{};
+osyn::ui::LayoutDragSession g_dragSession;
 
 int legendHeightPx() { return S(26); }
 
@@ -919,20 +1103,20 @@ LRESULT CALLBACK layoutCanvasProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
       for (int gy = gridStep; gy < canvasH; gy += gridStep) { MoveToEx(dc, 0, gy, nullptr); LineTo(dc, cw, gy); }
       SelectObject(dc, oldGridPen); DeleteObject(gridPen);
 
-      auto tf = (g_dragIndex >= 0 && g_dragTf.scale > 0) ? g_dragTf : currentWinTransform(hwnd);
+      auto tf = (g_dragSession.active() && g_dragSession.tf.scale > 0) ? g_dragSession.tf : currentWinTransform(hwnd);
       double scale = tf.scale;
       int ox = tf.ox, oy = tf.oy;
 
       HFONT oldFont = g_uiFont ? reinterpret_cast<HFONT>(SelectObject(dc, g_uiFont)) : nullptr;
       SetBkMode(dc, TRANSPARENT);
 
-      for (size_t i = 0; i < g_cfg.screens.size(); ++i) {
+      auto drawScreenCard = [&](size_t i) {
         auto& s = g_cfg.screens[i];
         bool online = !s.isHost && g_connectedNames.count(s.name) != 0;
         bool isActive = g_engine && g_cfg.role == osyn::Role::Server &&
                         ((s.isHost && g_activeScreen.empty()) || (!s.isHost && g_activeScreen == s.name));
         bool isSelected = (int(i) == g_selectedIndex);
-        bool isDragging = (int(i) == g_dragIndex);
+        bool isDragging = (int(i) == g_dragSession.draggingIndex);
 
         int x = pad + int((s.x - ox) * scale);
         int y = pad + int((s.y - oy) * scale);
@@ -993,6 +1177,14 @@ LRESULT CALLBACK layoutCanvasProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
           DrawTextW(dc, badge.c_str(), int(badge.size()), &pr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
         }
         RestoreDC(dc, saved);
+      };
+
+      for (size_t i = 0; i < g_cfg.screens.size(); ++i) {
+        if (int(i) == g_dragSession.draggingIndex) continue;
+        drawScreenCard(i);
+      }
+      if (g_dragSession.active() && size_t(g_dragSession.draggingIndex) < g_cfg.screens.size()) {
+        drawScreenCard(size_t(g_dragSession.draggingIndex));
       }
 
       auto edges = osyn::sharedEdges(g_cfg.screens);
@@ -1039,39 +1231,43 @@ LRESULT CALLBACK layoutCanvasProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
     case WM_LBUTTONDOWN: {
       RECT rc{}; GetClientRect(hwnd, &rc);
       if (GET_Y_LPARAM(lParam) > (rc.bottom - rc.top - legendHeightPx())) return 0;
-      g_dragTf = currentWinTransform(hwnd);
-      g_dragIndex = osyn::ui::hitTestCanvas(g_cfg.screens, g_dragTf, double(S(14)),
-                                            double(GET_X_LPARAM(lParam)), double(GET_Y_LPARAM(lParam)));
-      if (g_dragIndex >= 0) g_selectedIndex = g_dragIndex;
-      g_lastPt.x = GET_X_LPARAM(lParam); g_lastPt.y = GET_Y_LPARAM(lParam);
-      SetCapture(hwnd);
+      auto tf = currentWinTransform(hwnd);
+      int hit = g_dragSession.begin(g_cfg.screens, tf, double(S(14)),
+                                    double(GET_X_LPARAM(lParam)), double(GET_Y_LPARAM(lParam)),
+                                    double(S(28)));
+      if (hit >= 0) {
+        g_selectedIndex = hit;
+        SetCapture(hwnd);
+      }
       updateLayoutWindowState(); refreshMachinesList();
       InvalidateRect(hwnd, nullptr, FALSE);
       return 0;
     }
     case WM_MOUSEMOVE: {
-      if (g_dragIndex >= 0 && size_t(g_dragIndex) < g_cfg.screens.size() && (wParam & MK_LBUTTON) && g_dragTf.scale > 0) {
-        auto& s = g_cfg.screens[size_t(g_dragIndex)];
-        s.x += int(std::lround((GET_X_LPARAM(lParam) - g_lastPt.x) / g_dragTf.scale));
-        s.y += int(std::lround((GET_Y_LPARAM(lParam) - g_lastPt.y) / g_dragTf.scale));
-        osyn::snapScreenToNeighbors(g_cfg.screens, size_t(g_dragIndex), 90, false);
-        g_lastPt.x = GET_X_LPARAM(lParam); g_lastPt.y = GET_Y_LPARAM(lParam);
-        InvalidateRect(hwnd, nullptr, FALSE);
+      if (g_dragSession.active() && (wParam & MK_LBUTTON)) {
+        if (g_dragSession.update(g_cfg.screens, double(GET_X_LPARAM(lParam)), double(GET_Y_LPARAM(lParam)))) {
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
       }
       return 0;
     }
-    case WM_LBUTTONUP:
-      if (g_dragIndex >= 0 && size_t(g_dragIndex) < g_cfg.screens.size()) {
-        osyn::snapScreenToNeighbors(g_cfg.screens, size_t(g_dragIndex), 150, true);
-        if (g_engine && g_cfg.role == osyn::Role::Server) g_engine->updateScreens(g_cfg.screens);
+    case WM_LBUTTONUP: {
+      bool wasActive = g_dragSession.active();
+      bool changed = g_dragSession.finish(g_cfg.screens);
+      if (wasActive && GetCapture() == hwnd) ReleaseCapture();
+      if (changed && g_engine && g_cfg.role == osyn::Role::Server) {
+        g_engine->updateScreens(g_cfg.screens);
       }
-      g_dragIndex = -1;
-      ReleaseCapture();
-      refreshMachinesList(); updateLayoutWindowState();
+      if (wasActive) {
+        refreshMachinesList(); updateLayoutWindowState();
+      }
       return 0;
+    }
     case WM_CAPTURECHANGED:
-      g_dragIndex = -1;
-      InvalidateRect(hwnd, nullptr, FALSE);
+      if (g_dragSession.active()) {
+        g_dragSession.cancel(g_cfg.screens);
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
       return 0;
     default: break;
   }
@@ -1176,13 +1372,14 @@ void relayoutConfigWin(HWND hwnd) {
   }
   y += behavH + S(8);
 
-  int svcH = S(56);
+  int svcH = S(80);
   MoveWindow(g_cfgSvcGrp, pad, y, cw, svcH, FALSE);
   {
+    MoveWindow(g_chkUseWinSvc, pad + S(12), y + S(20), cw - S(24), S(20), FALSE);
     int unW = S(84), btnW = S(112);
-    MoveWindow(g_cfgSvcUninstBtn, pad + cw - S(12) - unW, y + S(20), unW, S(25), FALSE);
-    MoveWindow(g_cfgSvcBtn, pad + cw - S(12) - unW - S(6) - btnW, y + S(20), btnW, S(25), FALSE);
-    MoveWindow(g_cfgSvcStatus, pad + S(12), y + S(23), std::max(S(140), cw - S(38) - unW - btnW), S(18), FALSE);
+    MoveWindow(g_cfgSvcUninstBtn, pad + cw - S(12) - unW, y + S(44), unW, S(25), FALSE);
+    MoveWindow(g_cfgSvcBtn, pad + cw - S(12) - unW - S(6) - btnW, y + S(44), btnW, S(25), FALSE);
+    MoveWindow(g_cfgSvcStatus, pad + S(12), y + S(47), std::max(S(140), cw - S(38) - unW - btnW), S(18), FALSE);
   }
 
   int btnH = S(26), closeW = S(82), saveW = S(104);
@@ -1230,6 +1427,9 @@ void updateConfigWindowFromModel() {
   SendMessageW(g_chkAutoStart, BM_SETCHECK, g_cfg.autoStartSharing ? BST_CHECKED : BST_UNCHECKED, 0);
   SendMessageW(g_chkLaunchLogin, BM_SETCHECK, g_cfg.launchAtLogin ? BST_CHECKED : BST_UNCHECKED, 0);
   SendMessageW(g_chkCloseTray, BM_SETCHECK, g_cfg.closeToTray ? BST_CHECKED : BST_UNCHECKED, 0);
+  if (g_chkUseWinSvc) {
+    SendMessageW(g_chkUseWinSvc, BM_SETCHECK, g_cfg.useWindowsService ? BST_CHECKED : BST_UNCHECKED, 0);
+  }
   g_syncingUI = false;
 
   EnableWindow(g_roleServer, !running); EnableWindow(g_roleClient, !running);
@@ -1331,7 +1531,7 @@ LRESULT CALLBACK configWinProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
       g_delayEdit = mkEdit(hwnd, kIdDelay, "0");
       g_chkReqMod = mkCheck(hwnd, kIdReqMod, tr("需按 Alt/Ctrl 切屏", "Require Alt/Ctrl"));
       g_chkDoubleTap = mkCheck(hwnd, kIdDoubleTap, tr("双击边缘切屏", "Double-Tap Edge"));
-      g_chkHotkeys = mkCheck(hwnd, kIdHotkeys, tr("全局快捷键 (ScrollLock/Ctrl+Alt+数字)", "Hotkeys (ScrollLock / Ctrl+Alt+1..9)"));
+      g_chkHotkeys = mkCheck(hwnd, kIdHotkeys, tr("全局快捷键 (Ctrl+Alt+Esc/数字/方向键)", "Hotkeys (Ctrl+Alt+Esc / 1..9 / Arrows)"));
       g_chkDragDrop = mkCheck(hwnd, kIdDragDrop, tr("跨机文件拖拽", "Cross-Machine Drag & Drop"));
       g_chkWake = mkCheck(hwnd, kIdWake, tr("切入自动唤醒屏幕", "Wake Display on Enter"));
       g_chkCue = mkCheck(hwnd, kIdCue, tr("切屏光环视觉提示", "Visual Switch Cue"));
@@ -1350,6 +1550,8 @@ LRESULT CALLBACK configWinProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
       g_cfgLangHint = mkLabel(hwnd, tr("切换后实时生效并自动保存", "Applies immediately & saves automatically"), g_smallFont);
 
       g_cfgSvcGrp = mkGroup(hwnd, tr("Windows 锁屏与 UAC 后台服务", "Windows Lock-Screen & UAC Service"));
+      g_chkUseWinSvc = mkCheck(hwnd, kIdUseWinSvc, tr("启动共享时默认使用锁屏/UAC 后台服务（推荐，支持 Win+L 锁屏控制）",
+                                                      "Use Lock-Screen & UAC Service on Start Sharing (recommended)"));
       g_cfgSvcStatus = mkLabel(hwnd, "", g_smallFont);
       g_cfgSvcBtn = mkButton(hwnd, kIdCfgSvc, tr("启用锁屏服务", "Enable Service"), osyn::ui::tooltipLockScreenService());
       g_cfgSvcUninstBtn = mkButton(hwnd, kIdCfgSvcUninst, tr("卸载服务", "Uninstall"));
@@ -1363,7 +1565,7 @@ LRESULT CALLBACK configWinProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
     }
     case WM_GETMINMAXINFO: {
       auto* mm = reinterpret_cast<MINMAXINFO*>(lParam);
-      mm->ptMinTrackSize.x = S(720); mm->ptMinTrackSize.y = S(650);
+      mm->ptMinTrackSize.x = S(720); mm->ptMinTrackSize.y = S(676);
       return 0;
     }
     case WM_SIZE: if (wParam != SIZE_MINIMIZED) relayoutConfigWin(hwnd); return 0;
@@ -1383,7 +1585,7 @@ LRESULT CALLBACK configWinProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
                                  id == kIdDiscovery || id == kIdClipSync || id == kIdClipText || id == kIdClipImg ||
                                  id == kIdClipFile || id == kIdClipLazy || id == kIdReqMod || id == kIdDoubleTap ||
                                  id == kIdHotkeys || id == kIdDragDrop || id == kIdWake || id == kIdCue ||
-                                 id == kIdAutoStart || id == kIdLaunchLogin || id == kIdCloseTray)) {
+                                 id == kIdAutoStart || id == kIdLaunchLogin || id == kIdCloseTray || id == kIdUseWinSvc)) {
         applyConfigWindowToModel(); refreshAllViews();
       } else if (code == EN_CHANGE && (id == kIdName || id == kIdPort || id == kIdServerHost || id == kIdPin ||
                                        id == kIdClipMax || id == kIdDeadCorner || id == kIdDelay)) {
@@ -1434,7 +1636,7 @@ LRESULT CALLBACK configWinProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
       g_chkReqMod = g_chkDoubleTap = g_chkHotkeys = g_chkDragDrop = nullptr;
       g_chkWake = g_chkCue = g_chkAutoStart = g_chkLaunchLogin = g_chkCloseTray = nullptr;
       g_cfgLangLbl = g_cfgLangCombo = g_cfgLangHint = nullptr;
-      g_cfgSvcGrp = g_cfgSvcStatus = g_cfgSvcBtn = g_cfgSvcUninstBtn = nullptr;
+      g_cfgSvcGrp = g_chkUseWinSvc = g_cfgSvcStatus = g_cfgSvcBtn = g_cfgSvcUninstBtn = nullptr;
       g_cfgSaveBtn = g_cfgCloseBtn = nullptr;
       return 0;
     default: break;
@@ -1460,7 +1662,7 @@ void showConfigWindow(bool switchRole, osyn::Role targetRole) {
     RegisterClassExW(&wc); reg = true;
   }
   g_cfgWin = CreateWindowExW(0, L"OpenSynergyCfgWin", wTr("连接与高级配置 — OpenSynergy", "Connection & Advanced Settings — OpenSynergy").c_str(),
-                             WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, S(740), S(664),
+                             WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, S(740), S(690),
                              g_main, nullptr, GetModuleHandleW(nullptr), nullptr);
 }
 
@@ -1554,7 +1756,7 @@ LRESULT CALLBACK layoutWinProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam
       return 0;
     case WM_CLOSE: DestroyWindow(hwnd); return 0;
     case WM_DESTROY:
-      g_dragIndex = -1;
+      g_dragSession.cancel(g_cfg.screens);
       g_layoutWin = g_layoutSummary = g_layoutHint = g_layout = nullptr;
       g_quickLbl = g_placeLeftBtn = g_placeRightBtn = g_placeTopBtn = g_placeBottomBtn = nullptr;
       g_layoutMachinesBtn = g_layoutSaveBtn = nullptr;
@@ -1770,7 +1972,7 @@ LRESULT CALLBACK machinesWinProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         bool updated = false; std::string err;
         int idx = osyn::ui::addOrUpdateClientScreen(g_cfg, getTextUtf8(g_newName), getTextUtf8(g_newIp), updated, err);
         if (idx < 0) { appendLog(err); return 0; }
-        g_dragIndex = -1;
+        g_dragSession.reset();
         g_selectedIndex = idx;
         if (!updated) { setTextW(g_newName, L""); setTextW(g_newIp, L""); }
         if (g_engine && g_cfg.role == osyn::Role::Server) g_engine->updateScreens(g_cfg.screens);
@@ -1780,7 +1982,7 @@ LRESULT CALLBACK machinesWinProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPar
         if (sel < 0) sel = g_selectedIndex;
         std::string removed, err;
         if (!osyn::ui::removeClientScreen(g_cfg, sel, removed, err)) { appendLog(err); return 0; }
-        g_dragIndex = -1;
+        g_dragSession.reset();
         g_selectedIndex = -1;
         if (g_engine && g_cfg.role == osyn::Role::Server) g_engine->updateScreens(g_cfg.screens);
         refreshMachinesList(); updateLayoutWindowState();
@@ -1888,7 +2090,6 @@ HMENU buildMainMenu() {
   HMENU bar = CreateMenu();
   HMENU mService = CreatePopupMenu();
   AppendMenuW(mService, MF_STRING, kIdStart, wTr("启动共享(&R)", "Start Sharing(&R)").c_str());
-  AppendMenuW(mService, MF_STRING, kIdLock, wTr("锁定光标在当前屏幕(&K)", "Lock Cursor(&K)").c_str());
   AppendMenuW(mService, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(mService, MF_STRING, kIdSvc, wTr("启用锁屏后台服务(&L)", "Enable Lock-Screen Service(&L)").c_str());
   AppendMenuW(mService, MF_STRING, kIdSvcUninst, wTr("卸载锁屏后台服务(&U)", "Uninstall Service(&U)").c_str());
@@ -1977,7 +2178,7 @@ void applyLocalizedTexts() {
     rebuildMainMenu(g_main);
     SetWindowTextW(g_main, wTr("OpenSynergy — 跨系统键鼠共享", "OpenSynergy — Cross-Platform Software KVM").c_str());
     setTextUtf8(g_statusGrp, tr("连接状态", "Connection Status"));
-    setTextUtf8(g_startBtn, g_engine ? tr("停止共享", "Stop Sharing") : tr("启动共享", "Start Sharing"));
+    setTextUtf8(g_startBtn, (g_engine || g_lastSvcState == osyn::ServiceState::Running) ? tr("停止共享", "Stop Sharing") : tr("启动共享", "Start Sharing"));
     setTextUtf8(g_copyIpBtn, tr("复制 IP", "Copy IP"));
     addTooltip(g_main, g_copyIpBtn, osyn::ui::tooltipCopyIp());
     addTooltip(g_main, g_mainLangCombo, osyn::ui::tooltipLanguage());
@@ -2041,7 +2242,7 @@ void applyLocalizedTexts() {
     setTextUtf8(g_delayLbl, tr("切屏延迟(ms)", "Switch Delay(ms)"));
     setTextUtf8(g_chkReqMod, tr("需按 Alt/Ctrl 切屏", "Require Alt/Ctrl"));
     setTextUtf8(g_chkDoubleTap, tr("双击边缘切屏", "Double-Tap Edge"));
-    setTextUtf8(g_chkHotkeys, tr("全局快捷键 (ScrollLock/Ctrl+Alt+数字)", "Hotkeys (ScrollLock / Ctrl+Alt+1..9)"));
+    setTextUtf8(g_chkHotkeys, tr("全局快捷键 (Ctrl+Alt+Esc/数字/方向键)", "Hotkeys (Ctrl+Alt+Esc / 1..9 / Arrows)"));
     setTextUtf8(g_chkDragDrop, tr("跨机文件拖拽", "Cross-Machine Drag & Drop"));
     setTextUtf8(g_chkWake, tr("切入自动唤醒屏幕", "Wake Display on Enter"));
     setTextUtf8(g_chkCue, tr("切屏光环视觉提示", "Visual Switch Cue"));
@@ -2053,6 +2254,10 @@ void applyLocalizedTexts() {
     setTextUtf8(g_cfgLangHint, tr("切换后实时生效并自动保存", "Applies immediately & saves automatically"));
 
     setTextUtf8(g_cfgSvcGrp, tr("Windows 锁屏与 UAC 后台服务", "Windows Lock-Screen & UAC Service"));
+    if (g_chkUseWinSvc) {
+      setTextUtf8(g_chkUseWinSvc, tr("启动共享时默认使用锁屏/UAC 后台服务（推荐，支持 Win+L 锁屏控制）",
+                                     "Use Lock-Screen & UAC Service on Start Sharing (recommended)"));
+    }
     addTooltip(g_cfgWin, g_cfgSvcBtn, osyn::ui::tooltipLockScreenService());
     setTextUtf8(g_cfgSvcUninstBtn, tr("卸载服务", "Uninstall"));
     setTextUtf8(g_cfgSaveBtn, tr("保存配置", "Save Config"));
@@ -2142,14 +2347,12 @@ void relayoutMain(HWND hwnd) {
   int statusH = S(106);
   MoveWindow(g_statusGrp, pad, y, cw, statusH, FALSE);
   {
-    int startW = S(104), lockW = S(84), rightColW = S(104);
+    int startW = S(104), rightColW = S(104);
     int rightBtnX = pad + cw - S(14) - startW;
     MoveWindow(g_startBtn, rightBtnX, y + S(18), startW, S(26), FALSE);
-    MoveWindow(g_lockBtn, rightBtnX - S(8) - lockW, y + S(18), lockW, S(26), FALSE);
     MoveWindow(g_copyIpBtn, pad + cw - S(14) - rightColW, y + S(48), rightColW, S(22), FALSE);
     MoveWindow(g_mainLangCombo, pad + cw - S(14) - rightColW, y + S(74), rightColW, S(110), FALSE);
-    int row1Limit = (g_engine && g_cfg.role == osyn::Role::Server) ? (rightBtnX - S(8) - lockW) : rightBtnX;
-    MoveWindow(g_status, pad + S(14), y + S(22), std::max(S(160), row1Limit - (pad + S(22))), S(20), FALSE);
+    MoveWindow(g_status, pad + S(14), y + S(22), std::max(S(160), rightBtnX - (pad + S(22))), S(20), FALSE);
     MoveWindow(g_infoLine, pad + S(14), y + S(50), std::max(S(180), cw - S(36) - rightColW), S(18), FALSE);
     MoveWindow(g_subInfoLine, pad + S(14), y + S(76), std::max(S(180), cw - S(36) - rightColW), S(18), FALSE);
   }
@@ -2231,8 +2434,6 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g_infoLine = mkLabel(hwnd, "");
       g_subInfoLine = mkLabel(hwnd, "", g_smallFont);
       g_startBtn = mkButton(hwnd, kIdStart, tr("启动共享", "Start Sharing"));
-      g_lockBtn = mkButton(hwnd, kIdLock, tr("锁定屏幕", "Lock"));
-      ShowWindow(g_lockBtn, SW_HIDE);
       g_copyIpBtn = mkButton(hwnd, kIdCopyIp, tr("复制 IP", "Copy IP"), osyn::ui::tooltipCopyIp());
       g_mainLangCombo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
                                         0, 0, 104, 110, hwnd, reinterpret_cast<HMENU>(INT_PTR(kIdMainLang)), nullptr, nullptr);
@@ -2297,7 +2498,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     case WM_TIMER:
       if (g_cfgWin && IsWindow(g_cfgWin) && IsWindowVisible(g_cfgWin)) refreshDiscoveredCombo();
       if (g_engine) {
-        if (g_cfg.role == osyn::Role::Server && g_dragIndex < 0) {
+        if (g_cfg.role == osyn::Role::Server && !g_dragSession.active()) {
           auto snap = g_engine->screensSnapshot();
           if (snap.size() == g_cfg.screens.size()) {
             for (size_t i = 0; i < snap.size(); ++i) {
@@ -2321,7 +2522,6 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       switch (id) {
         case kIdShowMain: ShowWindow(hwnd, SW_SHOW); ShowWindow(hwnd, SW_RESTORE); SetForegroundWindow(hwnd); break;
         case kIdStart: startStop(); break;
-        case kIdLock: if (g_engine && g_cfg.role == osyn::Role::Server) { g_engine->setScreenLocked(!g_engine->isScreenLocked()); syncMenuStates(); } break;
         case kIdReturnHost: if (g_engine && g_cfg.role == osyn::Role::Server) g_engine->returnToHost(); break;
         case kIdSvc: toggleLockScreenService(hwnd); break;
         case kIdSvcUninst: uninstallLockScreenService(hwnd); break;
@@ -2350,7 +2550,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         case kIdMenuMachines: showMachinesWindow(); break;
         case kIdHelp: showHelpWindow(); break;
         case kIdAbout:
-          MessageBoxW(hwnd, utf8ToWide(std::string("OpenSynergy 0.0.3\n") + osyn::ui::appSubtitle() +
+          MessageBoxW(hwnd, utf8ToWide(std::string("OpenSynergy 0.0.4\n") + osyn::ui::appSubtitle() +
                                        "\n\n" + tr("配置文件：", "Config: ") + g_configPathUtf8).c_str(),
                       L"OpenSynergy", MB_OK | MB_ICONINFORMATION);
           break;
@@ -2459,6 +2659,9 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 }  // namespace
 
 int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
+  SetUnhandledExceptionFilter(unhandledCrashFilter);
+  HRESULT comHr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE);
+  bool comInitialized = (comHr == S_OK || comHr == S_FALSE);
   SetProcessDPIAware();
   {
     HDC screenDc = GetDC(nullptr);
@@ -2536,7 +2739,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
   ShowWindow(mainHwnd, nCmdShow);
   UpdateWindow(mainHwnd);
 
-  appendLog(std::string(tr("OpenSynergy 0.0.3 已就绪。配置文件：", "OpenSynergy 0.0.3 ready. Config: ")) + g_configPathUtf8);
+  appendLog(std::string(tr("OpenSynergy 0.0.4 已就绪。配置文件：", "OpenSynergy 0.0.4 ready. Config: ")) + g_configPathUtf8);
   if (g_cfg.autoStartSharing && osyn::queryWindowsServiceState() != osyn::ServiceState::Running) {
     startStop();
   }
@@ -2551,5 +2754,6 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
   if (g_boldFont && g_boldFont != g_uiFont && g_boldFont != defFont) DeleteObject(g_boldFont);
   if (g_smallFont && g_smallFont != g_uiFont && g_smallFont != defFont) DeleteObject(g_smallFont);
   if (g_uiFont && g_uiFont != defFont) DeleteObject(g_uiFont);
+  if (comInitialized) CoUninitialize();
   return 0;
 }

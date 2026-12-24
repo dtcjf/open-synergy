@@ -147,7 +147,13 @@ AppConfig defaultConfig() {
 }
 
 bool loadConfig(const std::string& path, AppConfig& out, std::string& err) {
-  std::ifstream in(fs::u8path(path));
+  std::ifstream in;
+  try {
+    in.open(fs::u8path(path));
+  } catch (const std::exception& e) {
+    err = std::string("invalid config path: ") + e.what();
+    return false;
+  }
   if (!in) {
     err = "cannot open config: " + path;
     return false;
@@ -233,6 +239,7 @@ bool loadConfig(const std::string& path, AppConfig& out, std::string& err) {
       else if (k == "wakeOnEnter") out.wakeOnEnter = parseBool(v, true);
       else if (k == "visualSwitchCue") out.visualSwitchCue = parseBool(v, true);
       else if (k == "dragDrop") out.dragDropEnabled = parseBool(v, true);
+      else if (k == "windowsService") out.useWindowsService = parseBool(v, true);
       else if (k == "language") out.language = v;
       else if (k == "encryption") out.encryptionEnabled = parseBool(v, true);
       else if (k == "requirePairing") out.requirePairing = parseBool(v, false);
@@ -338,6 +345,7 @@ bool saveConfig(const std::string& path, const AppConfig& cfg, std::string& err)
   oss << "wakeOnEnter=" << (cfg.wakeOnEnter ? 1 : 0) << "\n";
   oss << "visualSwitchCue=" << (cfg.visualSwitchCue ? 1 : 0) << "\n";
   oss << "dragDrop=" << (cfg.dragDropEnabled ? 1 : 0) << "\n";
+  oss << "windowsService=" << (cfg.useWindowsService ? 1 : 0) << "\n";
   oss << "language=" << normalizeLanguage(cfg.language) << "\n";
   oss << "encryption=" << (cfg.encryptionEnabled ? 1 : 0) << "\n";
   oss << "requirePairing=" << (cfg.requirePairing ? 1 : 0) << "\n";
@@ -370,13 +378,21 @@ bool saveConfig(const std::string& path, const AppConfig& cfg, std::string& err)
   }
 
   const std::string data = oss.str();
-  fs::path dst = fs::u8path(path);
-  std::error_code ec;
-  if (dst.has_parent_path()) fs::create_directories(dst.parent_path(), ec);
+  fs::path dst;
+  fs::path tmp;
+  try {
+    dst = fs::u8path(path);
+    std::error_code ec;
+    if (dst.has_parent_path()) fs::create_directories(dst.parent_path(), ec);
 
-  uint8_t rnd[6]{};
-  crypto::randomBytes(rnd, sizeof(rnd));
-  fs::path tmp = fs::u8path(path + ".tmp." + crypto::toHex(rnd, sizeof(rnd)));
+    uint8_t rnd[6]{};
+    crypto::randomBytes(rnd, sizeof(rnd));
+    tmp = fs::u8path(path + ".tmp." + crypto::toHex(rnd, sizeof(rnd)));
+  } catch (const std::exception& e) {
+    err = std::string("invalid config path: ") + e.what();
+    return false;
+  }
+  std::error_code ec;
 
 #ifndef _WIN32
   int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);

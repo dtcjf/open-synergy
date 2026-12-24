@@ -129,7 +129,6 @@ bool Engine::start() {
 
   captureOk_.store(false, std::memory_order_release);
   remoteActive_.store(false, std::memory_order_release);
-  screenLocked_.store(false, std::memory_order_release);
   clipEnabledLive_.store(cfg_.clipboardSync, std::memory_order_release);
   clipCancelFlag_.store(false, std::memory_order_release);
   {
@@ -329,13 +328,6 @@ void Engine::stop() {
     clipProgress_ = ClipTransferProgress{};
     activeClipProgressKey_ = 0;
     pendingOffer_ = PendingClipOffer{};
-  }
-}
-
-void Engine::setScreenLocked(bool locked) {
-  bool prev = screenLocked_.exchange(locked, std::memory_order_acq_rel);
-  if (prev != locked) {
-    OSYN_LOGI(locked ? "cursor locked to current screen" : "cursor unlocked (edge switching resumed)");
   }
 }
 
@@ -831,8 +823,7 @@ bool Engine::applyRemoteDeltaLocked(int dx, int dy, bool warpEachMove, Transitio
 
   int nvx = virtualX_ + dx;
   int nvy = virtualY_ + dy;
-  bool locked = screenLocked_.load(std::memory_order_acquire);
-  Crossing c = locked ? Crossing{} : checkCrossing(cfg_.screens, active_, nvx, nvy);
+  Crossing c = checkCrossing(cfg_.screens, active_, nvx, nvy);
   if (c.crossed) {
     if (c.neighbor == host->name) {
       bool justEntered = (nowMs() - lastEnterClientMs_) < kEnterBounceGuardMs;
@@ -912,11 +903,10 @@ bool Engine::localMouseMove(int x, int y) {
         if (doubleTapDir_ != Direction::None) doubleTapLeftEdge_ = true;
       }
 
-      bool locked = screenLocked_.load(std::memory_order_acquire);
       bool bounceGuarded = (cfg_.backend == Backend::Real) &&
                            (lastReturnToHostMs_ > 0) &&
                            (nowMs() - lastReturnToHostMs_ < kReturnBounceGuardMs);
-      if (!locked && !bounceGuarded && onEdge) {
+      if (!bounceGuarded && onEdge) {
         int adjx = vx, adjy = vy;
         if (x >= host->w - 1) adjx = vx + 1;
         else if (x <= 0) adjx = vx - 1;
@@ -993,12 +983,6 @@ bool Engine::localMouseWheelSmooth(int dx120, int dy120) {
 
 bool Engine::handleServerHotkeyLocked(uint16_t hid, bool down, TransitionAction& act) {
   if (!liveOpts_.hotkeysEnabled || !down) return false;
-
-  // ScrollLock toggles locking cursor to current screen (host or active client).
-  if (hid == hid::kScrollLock) {
-    setScreenLocked(!screenLocked_.load(std::memory_order_acquire));
-    return true;
-  }
 
   bool ctrlAlt = isModHeld(hostHeldKeys_, hid::kLCtrl, hid::kRCtrl) &&
                  isModHeld(hostHeldKeys_, hid::kLAlt, hid::kRAlt);
@@ -1705,6 +1689,7 @@ bool Engine::dispatchClientFrame(const Frame& f, ClipStreamDecoder&, ClipStreamD
       std::string name;
       int32_t x = 0, y = 0;
       if (r.str(name) && r.i32(x) && r.i32(y)) {
+        injector_->syncActiveDesktop();
         MonitorRect vb = screen_ ? screen_->virtualBounds() : MonitorRect{0, 0, INT_MAX, INT_MAX, true};
         int cx = std::min(std::max(int(x), 0), std::max(0, vb.w - 1));
         int cy = std::min(std::max(int(y), 0), std::max(0, vb.h - 1));

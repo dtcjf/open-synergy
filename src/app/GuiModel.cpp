@@ -39,8 +39,11 @@ CanvasTransform computeCanvasTransform(const std::vector<ScreenRect>& screens,
                                        double canvasWidth, double canvasHeight, double padPx) {
   CanvasTransform tf;
   double minX = 0, minY = 0, maxX = 1920, maxY = 1080;
+  double maxScreenW = 1920, maxScreenH = 1080;
   if (!screens.empty()) {
     bool first = true;
+    maxScreenW = 0;
+    maxScreenH = 0;
     for (const auto& s : screens) {
       if (first) {
         minX = s.x; minY = s.y; maxX = s.x + s.w; maxY = s.y + s.h;
@@ -50,6 +53,8 @@ CanvasTransform computeCanvasTransform(const std::vector<ScreenRect>& screens,
       minY = std::min(minY, double(s.y));
       maxX = std::max(maxX, double(s.x + s.w));
       maxY = std::max(maxY, double(s.y + s.h));
+      maxScreenW = std::max(maxScreenW, double(s.w));
+      maxScreenH = std::max(maxScreenH, double(s.h));
     }
     if (screens.size() == 1) {
       const auto& h = screens[0];
@@ -58,8 +63,10 @@ CanvasTransform computeCanvasTransform(const std::vector<ScreenRect>& screens,
   }
   double spanW = std::max(100.0, maxX - minX);
   double spanH = std::max(100.0, maxY - minY);
-  minX -= spanW * 0.08; maxX += spanW * 0.08;
-  minY -= spanH * 0.10; maxY += spanH * 0.10;
+  double marginX = std::max(spanW * 0.25, maxScreenW * 0.60);
+  double marginY = std::max(spanH * 0.25, maxScreenH * 0.60);
+  minX -= marginX; maxX += marginX;
+  minY -= marginY; maxY += marginY;
 
   double availW = std::max(20.0, canvasWidth - padPx * 2.0);
   double availH = std::max(20.0, canvasHeight - padPx * 2.0);
@@ -76,15 +83,92 @@ CanvasTransform computeCanvasTransform(const std::vector<ScreenRect>& screens,
 }
 
 int hitTestCanvas(const std::vector<ScreenRect>& screens, const CanvasTransform& tf,
-                  double padPx, double viewX, double viewY) {
-  if (tf.scale <= 0) return -1;
-  double lx = tf.ox + (viewX - padPx) / tf.scale;
-  double ly = tf.oy + (viewY - padPx) / tf.scale;
+                  double padPx, double viewX, double viewY, double minVisualPx) {
+  if (tf.scale <= 0.0) return -1;
+  double minVis = std::max(0.0, minVisualPx);
   for (int i = int(screens.size()) - 1; i >= 0; --i) {
     const auto& s = screens[size_t(i)];
-    if (lx >= s.x && lx < s.x + s.w && ly >= s.y && ly < s.y + s.h) return i;
+    double rx = padPx + (double(s.x) - double(tf.ox)) * tf.scale;
+    double ry = padPx + (double(s.y) - double(tf.oy)) * tf.scale;
+    double rw = std::max(minVis, double(s.w) * tf.scale);
+    double rh = std::max(minVis, double(s.h) * tf.scale);
+    if (viewX >= rx && viewX < rx + rw && viewY >= ry && viewY < ry + rh) return i;
   }
   return -1;
+}
+
+namespace {
+int adaptiveSnapDistance(double scale) {
+  if (scale <= 0.0) return 90;
+  return std::clamp(int(std::lround(12.0 / scale)), 48, 180);
+}
+}  // namespace
+
+void LayoutDragSession::reset() {
+  draggingIndex = -1;
+  tf = CanvasTransform{};
+  startViewX = 0.0;
+  startViewY = 0.0;
+  startScreenX = 0;
+  startScreenY = 0;
+  moved = false;
+}
+
+int LayoutDragSession::begin(const std::vector<ScreenRect>& screens, const CanvasTransform& canvasTf,
+                             double padPx, double viewX, double viewY, double minVisualPx) {
+  reset();
+  int hit = hitTestCanvas(screens, canvasTf, padPx, viewX, viewY, minVisualPx);
+  if (hit < 0 || size_t(hit) >= screens.size() || canvasTf.scale <= 0.0) return -1;
+  draggingIndex = hit;
+  tf = canvasTf;
+  startViewX = viewX;
+  startViewY = viewY;
+  startScreenX = screens[size_t(hit)].x;
+  startScreenY = screens[size_t(hit)].y;
+  moved = false;
+  return hit;
+}
+
+bool LayoutDragSession::update(std::vector<ScreenRect>& screens, double viewX, double viewY) {
+  if (!active() || size_t(draggingIndex) >= screens.size() || tf.scale <= 0.0) return false;
+  double dxView = viewX - startViewX;
+  double dyView = viewY - startViewY;
+  if (!moved && (std::abs(dxView) >= 2.0 || std::abs(dyView) >= 2.0)) {
+    moved = true;
+  }
+  if (!moved) return false;
+
+  auto& s = screens[size_t(draggingIndex)];
+  s.x = startScreenX + int(std::lround(dxView / tf.scale));
+  s.y = startScreenY + int(std::lround(dyView / tf.scale));
+  osyn::snapScreenToNeighbors(screens, size_t(draggingIndex), adaptiveSnapDistance(tf.scale), false);
+  return true;
+}
+
+bool LayoutDragSession::finish(std::vector<ScreenRect>& screens) {
+  if (!active()) return false;
+  int idx = draggingIndex;
+  bool didMove = moved;
+  double scale = tf.scale;
+  reset();
+  if (!didMove || idx < 0 || size_t(idx) >= screens.size()) return false;
+  osyn::snapScreenToNeighbors(screens, size_t(idx), adaptiveSnapDistance(scale), true);
+  return true;
+}
+
+bool LayoutDragSession::cancel(std::vector<ScreenRect>& screens) {
+  if (!active()) return false;
+  int idx = draggingIndex;
+  bool didMove = moved;
+  int origX = startScreenX;
+  int origY = startScreenY;
+  reset();
+  if (didMove && idx >= 0 && size_t(idx) < screens.size()) {
+    screens[size_t(idx)].x = origX;
+    screens[size_t(idx)].y = origY;
+    return true;
+  }
+  return false;
 }
 
 bool placeClientRelativeToHost(std::vector<ScreenRect>& screens, int selectedIndex, Direction dir) {
@@ -269,7 +353,7 @@ bool applyLaunchAtLogin(bool enabled, const std::string& executablePathUtf8, std
 std::string localizedFullHelpBody() {
   if (i18n::isChinese()) return std::string(kFullHelpBody);
   return
-      "OpenSynergy 0.0.3 — User Guide\n\n"
+      "OpenSynergy 0.0.4 — User Guide\n\n"
       "[1. Overview]\n"
       "OpenSynergy is a lightweight, zero-dependency LAN software KVM for macOS, Windows (7 SP1 x86 & 10/11 x64), and Linux (X11).\n"
       "- Host (Server): The machine with your physical keyboard & mouse. Manages layout, security pairing, and switches focus at shared green edges.\n"
@@ -282,7 +366,6 @@ std::string localizedFullHelpBody() {
       "- Per-Client Options: Swap Ctrl <-> Cmd (ideal for macOS <-> Windows), invert vertical/horizontal scroll, adjust cursor speed scale.\n"
       "- Anti-Accident Switching: Configure Dead Corners (px), Edge Switch Delay (ms), Require Alt/Ctrl, or Double-Tap Edge.\n"
       "- Global Hotkeys (Host):\n"
-      "    * ScrollLock: Lock/unlock cursor to current screen\n"
       "    * Ctrl+Alt+Esc: Emergency return to Host & release all keys\n"
       "    * Ctrl+Alt+1..9: Jump directly to screen #1..#9\n"
       "    * Ctrl+Alt+Arrows: Jump to adjacent screen\n"
@@ -293,7 +376,7 @@ std::string localizedFullHelpBody() {
       "[5. Language, System Tray, Autostart & Windows Lock-Screen Service]\n"
       "- Language Settings: Switch live between System Auto, Simplified Chinese (简体中文), and English from the Main Window, Settings window, Config -> Language menu, or Menu Bar / System Tray. All windows and menus update immediately and persist automatically.\n"
       "- Closing the main window minimizes to the macOS Menu Bar / Windows System Tray when enabled.\n"
-      "- On Windows, install the LocalSystem Lock-Screen Service from the Service menu to control Lock Screen, Login, and UAC prompts.";
+      "- On Windows, Start Sharing runs via the LocalSystem Lock-Screen Service by default (configurable in Settings) and streams live connection status and logs to the main window so Lock Screen (Win+L), Sign-In, and UAC prompts stay controllable.";
 }
 
 }  // namespace osyn::ui

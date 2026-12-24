@@ -8,11 +8,11 @@
 # must be 6.1, and no api-ms-win-*/VCRUNTIME/MSVCP/libstdc++ imports are
 # allowed (a clean Win7 SP1 has none of those; msvcrt.dll ships with Win7).
 #
-# Env: VERSION (default 0.0.3), SKIP_PACKAGE=1 to skip NSIS/zip.
+# Env: VERSION (default 0.0.4), SKIP_PACKAGE=1 to skip NSIS/zip.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
-VERSION="${VERSION:-0.0.3}"
+VERSION="${VERSION:-0.0.4}"
 BUILD_DIR="build-win-cross"
 DIST="dist"
 JOBS="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
