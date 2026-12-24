@@ -58,6 +58,7 @@ class LanDiscovery {
   std::atomic<bool> running_{false};
   int discoveryPort_ = 24801;
   bool isServer_ = false;
+  mutable std::mutex sockMu_;
   intptr_t sock_ = -1;
 
   // Server beacon info

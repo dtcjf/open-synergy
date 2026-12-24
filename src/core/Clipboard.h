@@ -2,10 +2,21 @@
 #include <cstddef>
 #include <cstdint>
 #include <fstream>
+#include <memory>
 #include <string>
+#include <unordered_set>
 #include <vector>
 
 namespace osyn {
+
+// RAII lease pinning a clipboard receive directory against concurrent pruning while in use.
+struct ClipReceiveDirLease {
+  std::string dirPath;
+  explicit ClipReceiveDirLease(std::string p);
+  ~ClipReceiveDirLease();
+  ClipReceiveDirLease(const ClipReceiveDirLease&) = delete;
+  ClipReceiveDirLease& operator=(const ClipReceiveDirLease&) = delete;
+};
 
 // One file or directory taken from a "copy files" clipboard.
 struct ClipFileEntry {
@@ -28,6 +39,7 @@ struct ClipboardContent {
   std::vector<uint8_t> image;    // encoded image: PNG preferred, BMP accepted
   std::vector<ClipFileEntry> files;
   std::vector<std::string> filePaths;  // optional on-disk top-level paths for streaming read/write
+  std::shared_ptr<ClipReceiveDirLease> dirLease;  // keeps streamed receive directory pinned while referenced
 
   bool empty() const { return text.empty() && image.empty() && files.empty() && filePaths.empty(); }
   size_t byteSize() const;
@@ -68,16 +80,17 @@ bool collectClipboardFiles(const std::vector<std::string>& paths, size_t maxByte
 // Make a network-supplied relative path safe for the local file system.
 std::string sanitizeClipRelPath(const std::string& rel);
 
-// Write entries into a fresh sub-directory of receiveRoot (older transfers are pruned).
+// Write entries into a fresh sub-directory of receiveRoot (older unpinned transfers are pruned).
 bool materializeClipboardFiles(const std::vector<ClipFileEntry>& files, const std::string& receiveRoot,
-                               std::vector<std::string>& topLevel, std::string& err);
+                               std::vector<std::string>& topLevel, std::string& err,
+                               std::shared_ptr<ClipReceiveDirLease>* outLease = nullptr);
 
-// Prepare a fresh receive directory under receiveRoot (pruning old ones).
-bool prepareClipboardReceiveDir(const std::string& receiveRoot, std::string& outDirUtf8, std::string& err);
+// Prepare a fresh receive directory under receiveRoot (pruning old unpinned ones).
+bool prepareClipboardReceiveDir(const std::string& receiveRoot, std::string& outDirUtf8, std::string& err,
+                                std::shared_ptr<ClipReceiveDirLease>* outLease = nullptr);
 
-// <system temp>/OpenSynergy-Clipboard
+// User-private clipboard / drag-drop receive roots (0700 on POSIX).
 std::string defaultClipboardReceiveRoot();
-// <system temp>/OpenSynergy-Drops (cross-machine drag & drop)
 std::string defaultDragDropReceiveRoot();
 
 std::string formatBytes(uint64_t n);
@@ -96,6 +109,8 @@ class ClipStreamEncoder {
   // Produce up to maxChunk bytes of the OSCB v1 wire stream. Returns false on EOF or error.
   bool nextChunk(std::vector<uint8_t>& out, size_t maxChunk = kClipChunkBytes);
   bool finished() const { return finished_; }
+  bool failed() const { return failed_; }
+  std::string lastError() const { return lastError_; }
   uint64_t runningHash() const { return hash_; }
 
  private:
@@ -122,16 +137,25 @@ class ClipStreamEncoder {
   uint32_t fileCount_ = 0;
   std::string summary_;
   bool finished_ = false;
+  bool failed_ = false;
+  std::string lastError_;
 };
 
 // Streaming decoder for "OSCB" v1 format: writes received files directly to disk (~48KB RAM).
 class ClipStreamDecoder {
  public:
+  ClipStreamDecoder() = default;
+  ~ClipStreamDecoder() { reset(); }
+  ClipStreamDecoder(const ClipStreamDecoder&) = delete;
+  ClipStreamDecoder& operator=(const ClipStreamDecoder&) = delete;
+
   // If receiveRootUtf8 is empty, files are collected into memory (for NullClipboard/tests).
   bool begin(uint32_t transferId, uint64_t totalBytes, size_t maxBytes,
              const std::string& receiveRootUtf8, std::string& err);
+  bool checkAndAdvanceSeq(uint32_t seq, std::string& err);
   bool feed(const uint8_t* data, size_t len, std::string& err);
-  bool finish(uint64_t expectedHash, ClipboardContent& outContent, std::string& err);
+  bool finish(uint64_t expectedHash, ClipboardContent& outContent, std::string& err,
+              bool verifyHash = true);
   void reset();
 
   bool active() const { return active_; }
@@ -146,12 +170,14 @@ class ClipStreamDecoder {
 
   bool active_ = false;
   uint32_t transferId_ = 0;
+  uint32_t expectedSeq_ = 0;
   uint64_t totalBytes_ = 0;
   uint64_t bytesReceived_ = 0;
   size_t maxBytes_ = 0;
   uint64_t hash_ = 1469598103934665603ULL;
   std::string receiveRoot_;
   std::string receiveDir_;
+  std::shared_ptr<ClipReceiveDirLease> dirLease_;
   bool streamToDisk_ = false;
 
   Stage stage_ = Stage::FileHeader;
@@ -169,6 +195,7 @@ class ClipStreamDecoder {
 
   ClipboardContent result_;
   std::vector<std::string> topLevel_;
+  std::unordered_set<std::string> topLevelSet_;
   size_t failedFiles_ = 0;
 };
 

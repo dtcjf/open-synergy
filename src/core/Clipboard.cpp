@@ -1,14 +1,23 @@
 #include "Clipboard.h"
 #include "Protocol.h"
 #include <algorithm>
+#include <atomic>
 #include <cctype>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <map>
+#include <mutex>
 #include <set>
 #include <system_error>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#endif
 
 namespace fs = std::filesystem;
 
@@ -20,6 +29,13 @@ constexpr uint8_t kKindImage = 2;
 constexpr uint8_t kKindDir = 3;
 constexpr uint8_t kKindFile = 4;
 constexpr uint8_t kBlobVersion = 1;
+constexpr uint32_t kMaxClipItems = 65536;
+constexpr uint32_t kMaxClipNameLen = 65536;
+constexpr size_t kMaxPreallocReserve = 64 * 1024;
+
+std::mutex g_clipDirMu;
+std::map<std::string, int> g_pinnedReceiveDirs;
+std::atomic<unsigned> g_receiveDirCounter{0};
 
 void put32(std::vector<uint8_t>& o, uint32_t v) {
   o.push_back(uint8_t(v >> 24)); o.push_back(uint8_t(v >> 16));
@@ -29,7 +45,7 @@ uint32_t readBE32(const uint8_t* p) {
   return (uint32_t(p[0]) << 24) | (uint32_t(p[1]) << 16) | (uint32_t(p[2]) << 8) | p[3];
 }
 bool get32(const std::vector<uint8_t>& b, size_t& off, uint32_t& v) {
-  if (off + 4 > b.size()) return false;
+  if (b.size() - off < 4) return false;
   v = readBE32(b.data() + off);
   off += 4;
   return true;
@@ -42,17 +58,70 @@ void putItem(std::vector<uint8_t>& o, uint8_t kind, const std::string& name, con
   if (n) o.insert(o.end(), data, data + n);
 }
 
-fs::path u8(const std::string& s) { return fs::u8path(s); }
+bool safeU8Path(const std::string& s, fs::path& out) {
+  try {
+    out = fs::u8path(s);
+    return true;
+  } catch (...) {
+    return false;
+  }
+}
 
-bool readWholeFile(const fs::path& p, std::vector<uint8_t>& out) {
+// Replace malformed UTF-8 sequences with '_' so fs::u8path never throws on invalid wire bytes.
+std::string cleanUtf8(const std::string& s) {
+  std::string out;
+  out.reserve(s.size());
+  size_t i = 0;
+  while (i < s.size()) {
+    unsigned char c = static_cast<unsigned char>(s[i]);
+    if (c < 0x80) {
+      out.push_back(char(c));
+      ++i;
+    } else if ((c & 0xE0) == 0xC0 && i + 1 < s.size()) {
+      unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+      uint32_t cp = ((c & 0x1Fu) << 6) | (c1 & 0x3Fu);
+      if ((c1 & 0xC0) == 0x80 && cp >= 0x80) {
+        out.push_back(char(c)); out.push_back(char(c1));
+        i += 2;
+      } else { out.push_back('_'); ++i; }
+    } else if ((c & 0xF0) == 0xE0 && i + 2 < s.size()) {
+      unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+      unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
+      uint32_t cp = ((c & 0x0Fu) << 12) | ((c1 & 0x3Fu) << 6) | (c2 & 0x3Fu);
+      if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 && cp >= 0x800 && !(cp >= 0xD800 && cp <= 0xDFFF)) {
+        out.push_back(char(c)); out.push_back(char(c1)); out.push_back(char(c2));
+        i += 3;
+      } else { out.push_back('_'); ++i; }
+    } else if ((c & 0xF8) == 0xF0 && i + 3 < s.size()) {
+      unsigned char c1 = static_cast<unsigned char>(s[i + 1]);
+      unsigned char c2 = static_cast<unsigned char>(s[i + 2]);
+      unsigned char c3 = static_cast<unsigned char>(s[i + 3]);
+      uint32_t cp = ((c & 0x07u) << 18) | ((c1 & 0x3Fu) << 12) | ((c2 & 0x3Fu) << 6) | (c3 & 0x3Fu);
+      if ((c1 & 0xC0) == 0x80 && (c2 & 0xC0) == 0x80 && (c3 & 0xC0) == 0x80 && cp >= 0x10000 && cp <= 0x10FFFF) {
+        out.push_back(char(c)); out.push_back(char(c1)); out.push_back(char(c2)); out.push_back(char(c3));
+        i += 4;
+      } else { out.push_back('_'); ++i; }
+    } else {
+      out.push_back('_');
+      ++i;
+    }
+  }
+  return out;
+}
+
+bool readWholeFileBounded(const fs::path& p, size_t maxAllowed, std::vector<uint8_t>& out) {
+  out.clear();
   std::ifstream in(p, std::ios::binary);
   if (!in) return false;
   in.seekg(0, std::ios::end);
   std::streamoff n = in.tellg();
-  if (n < 0) return false;
+  if (n < 0 || uint64_t(n) > uint64_t(maxAllowed)) return false;
   in.seekg(0, std::ios::beg);
   out.resize(size_t(n));
-  if (n > 0 && !in.read(reinterpret_cast<char*>(out.data()), n)) return false;
+  if (n > 0 && !in.read(reinterpret_cast<char*>(out.data()), n)) {
+    out.clear();
+    return false;
+  }
   return true;
 }
 
@@ -72,7 +141,96 @@ inline void fnvUpdate(uint64_t& h, const uint8_t* p, size_t n) {
   }
 }
 
+// Verify that `p` (and its existing parents up to `stopAt`) is not a symlink / reparse point.
+bool hasSymlinkComponent(const fs::path& base, const fs::path& target) {
+  std::error_code ec;
+  fs::file_status bs = fs::symlink_status(base, ec);
+  if (!ec && fs::is_symlink(bs)) return true;
+  ec.clear();
+  fs::path rel = target.lexically_relative(base);
+  fs::path cur = base;
+  for (const auto& part : rel) {
+    cur /= part;
+    fs::file_status st = fs::symlink_status(cur, ec);
+    if (!ec && fs::is_symlink(st)) return true;
+    ec.clear();
+  }
+  return false;
+}
+
+bool ensurePrivateDir(const fs::path& dir, std::string& err) {
+  std::error_code ec;
+  fs::file_status st = fs::symlink_status(dir, ec);
+  if (!ec && fs::exists(st)) {
+    if (fs::is_symlink(st) || !fs::is_directory(st)) {
+      err = "refusing to use symlink or non-directory receive root";
+      return false;
+    }
+#ifndef _WIN32
+    struct stat sb{};
+    if (::lstat(dir.c_str(), &sb) == 0) {
+      if (sb.st_uid != ::getuid()) {
+        err = "receive root is not owned by current user";
+        return false;
+      }
+      ::chmod(dir.c_str(), 0700);
+    }
+#endif
+    return true;
+  }
+  ec.clear();
+  fs::create_directories(dir, ec);
+  if (ec) {
+    err = "cannot create clipboard folder";
+    return false;
+  }
+#ifndef _WIN32
+  ::chmod(dir.c_str(), 0700);
+#endif
+  return true;
+}
+
+#ifndef _WIN32
+fs::path posixUserPrivateBase() {
+  std::error_code ec;
+  const char* xdg = std::getenv("XDG_RUNTIME_DIR");
+  if (xdg && *xdg) {
+    fs::path p(xdg);
+    struct stat sb{};
+    if (::lstat(p.c_str(), &sb) == 0 && S_ISDIR(sb.st_mode) && sb.st_uid == ::getuid()) {
+      return p;
+    }
+  }
+  const char* home = std::getenv("HOME");
+  if (home && *home) {
+    fs::path cacheDir = fs::path(home) / ".cache";
+    fs::create_directories(cacheDir, ec);
+    if (!ec) return cacheDir;
+  }
+  fs::path t = fs::temp_directory_path(ec);
+  if (ec || t.empty()) t = "/tmp";
+  return t / ("OpenSynergy-" + std::to_string(static_cast<unsigned long>(::getuid())));
+}
+#endif
+
 }  // namespace
+
+ClipReceiveDirLease::ClipReceiveDirLease(std::string p) : dirPath(std::move(p)) {
+  if (!dirPath.empty()) {
+    std::lock_guard<std::mutex> lk(g_clipDirMu);
+    ++g_pinnedReceiveDirs[dirPath];
+  }
+}
+
+ClipReceiveDirLease::~ClipReceiveDirLease() {
+  if (!dirPath.empty()) {
+    std::lock_guard<std::mutex> lk(g_clipDirMu);
+    auto it = g_pinnedReceiveDirs.find(dirPath);
+    if (it != g_pinnedReceiveDirs.end()) {
+      if (--it->second <= 0) g_pinnedReceiveDirs.erase(it);
+    }
+  }
+}
 
 size_t ClipboardContent::byteSize() const {
   size_t n = text.size() + image.size();
@@ -125,15 +283,15 @@ bool deserializeClipboard(const std::vector<uint8_t>& b, ClipboardContent& out) 
   if (b.size() < 9 || b[0] != 'O' || b[1] != 'S' || b[2] != 'C' || b[3] != 'B' || b[4] != kBlobVersion) return false;
   size_t off = 5;
   uint32_t count = 0;
-  if (!get32(b, off, count)) return false;
+  if (!get32(b, off, count) || count > kMaxClipItems) return false;
   for (uint32_t i = 0; i < count; ++i) {
-    if (off + 1 > b.size()) return false;
+    if (b.size() - off < 1) return false;
     uint8_t kind = b[off++];
     uint32_t nameLen = 0, dataLen = 0;
-    if (!get32(b, off, nameLen) || off + nameLen > b.size()) return false;
+    if (!get32(b, off, nameLen) || nameLen > kMaxClipNameLen || nameLen > b.size() - off) return false;
     std::string name(reinterpret_cast<const char*>(b.data() + off), nameLen);
     off += nameLen;
-    if (!get32(b, off, dataLen) || off + dataLen > b.size()) return false;
+    if (!get32(b, off, dataLen) || dataLen > b.size() - off) return false;
     const uint8_t* d = b.data() + off;
     off += dataLen;
     switch (kind) {
@@ -185,6 +343,10 @@ bool scanClipboardFiles(const std::vector<std::string>& paths, size_t maxBytes,
   std::error_code ec;
 
   auto addFileRef = [&](const fs::path& p, const std::string& rel) -> bool {
+    if (out.size() >= kMaxClipItems) {
+      err = "too many files in clipboard selection";
+      return false;
+    }
     std::error_code fec;
     uintmax_t sz = fs::file_size(p, fec);
     if (fec) return true;
@@ -198,27 +360,42 @@ bool scanClipboardFiles(const std::vector<std::string>& paths, size_t maxBytes,
   };
 
   for (const auto& ps : paths) {
-    fs::path p = u8(ps);
+    fs::path p;
+    if (!safeU8Path(ps, p)) continue;
     fs::file_status st = fs::symlink_status(p, ec);
     if (ec || fs::is_symlink(st)) { ec.clear(); continue; }
     std::string name = p.filename().u8string();
     if (name.empty() || name == ".") name = p.parent_path().filename().u8string();
     if (name.empty()) continue;
     if (fs::is_directory(st)) {
+      if (out.size() >= kMaxClipItems) {
+        err = "too many items in clipboard selection";
+        return false;
+      }
       out.push_back(ClipFileRef{name, "", true, 0});
       fs::recursive_directory_iterator it(p, fs::directory_options::skip_permission_denied, ec), end;
-      if (ec) { ec.clear(); continue; }
+      if (ec) {
+        err = "failed to enumerate directory: " + name;
+        return false;
+      }
       for (; it != end; it.increment(ec)) {
-        if (ec) { ec.clear(); break; }
+        if (ec) {
+          err = "error while scanning directory: " + name;
+          return false;
+        }
         const fs::directory_entry& de = *it;
         std::error_code sec;
         fs::file_status es = de.symlink_status(sec);
         if (sec || fs::is_symlink(es)) {
-          if (fs::is_symlink(es)) it.disable_recursion_pending();
+          if (!sec && fs::is_symlink(es)) it.disable_recursion_pending();
           continue;
         }
         std::string rel = name + "/" + de.path().lexically_relative(p).generic_u8string();
         if (fs::is_directory(es)) {
+          if (out.size() >= kMaxClipItems) {
+            err = "too many items in clipboard selection";
+            return false;
+          }
           out.push_back(ClipFileRef{rel, "", true, 0});
         } else if (fs::is_regular_file(es)) {
           if (!addFileRef(de.path(), rel)) return false;
@@ -233,15 +410,24 @@ bool scanClipboardFiles(const std::vector<std::string>& paths, size_t maxBytes,
 
 bool collectClipboardFiles(const std::vector<std::string>& paths, size_t maxBytes,
                            std::vector<ClipFileEntry>& out, std::string& err) {
+  out.clear();
   std::vector<ClipFileRef> refs;
   uint64_t totalBytes = 0;
   if (!scanClipboardFiles(paths, maxBytes, refs, totalBytes, err)) return false;
+  size_t remaining = maxBytes;
   for (const auto& r : refs) {
     if (r.isDir) {
       out.push_back(ClipFileEntry{r.relPath, true, {}});
     } else {
+      fs::path ap;
+      if (!safeU8Path(r.absPath, ap)) continue;
       ClipFileEntry e{r.relPath, false, {}};
-      if (!readWholeFile(u8(r.absPath), e.data)) continue;
+      if (r.relPath.size() > remaining) {
+        err = "copied files exceed the clipboard size limit";
+        return false;
+      }
+      if (!readWholeFileBounded(ap, remaining - r.relPath.size(), e.data)) continue;
+      remaining -= (r.relPath.size() + e.data.size());
       out.push_back(std::move(e));
     }
   }
@@ -249,7 +435,7 @@ bool collectClipboardFiles(const std::vector<std::string>& paths, size_t maxByte
 }
 
 std::string sanitizeClipRelPath(const std::string& rel) {
-  std::string s = rel;
+  std::string s = cleanUtf8(rel);
   std::replace(s.begin(), s.end(), '\\', '/');
   std::vector<std::string> parts;
   size_t start = 0;
@@ -261,12 +447,15 @@ std::string sanitizeClipRelPath(const std::string& rel) {
     if (comp == "..") return "";
     for (auto& ch : comp) {
       unsigned char u = static_cast<unsigned char>(ch);
-      if (u < 0x20 || ch == '<' || ch == '>' || ch == ':' || ch == '"' || ch == '|' || ch == '?' || ch == '*') ch = '_';
+      if (u < 0x20 || u == 0x7F || ch == '<' || ch == '>' || ch == ':' || ch == '"' || ch == '|' || ch == '?' || ch == '*') {
+        ch = '_';
+      }
     }
     while (!comp.empty() && (comp.back() == ' ' || comp.back() == '.')) comp.pop_back();
     if (comp.empty()) comp = "_";
     if (isReservedWinName(comp)) comp = "_" + comp;
     parts.push_back(comp);
+    if (parts.size() > 64) return "";  // cap directory nesting depth
   }
   std::string outPath;
   for (size_t i = 0; i < parts.size(); ++i) {
@@ -277,29 +466,49 @@ std::string sanitizeClipRelPath(const std::string& rel) {
 }
 
 std::string defaultClipboardReceiveRoot() {
+#ifndef _WIN32
+  return (posixUserPrivateBase() / "OpenSynergy-Clipboard").u8string();
+#else
   std::error_code ec;
   fs::path t = fs::temp_directory_path(ec);
   if (ec || t.empty()) t = fs::current_path(ec);
   return (t / "OpenSynergy-Clipboard").u8string();
+#endif
 }
 
 std::string defaultDragDropReceiveRoot() {
+#ifndef _WIN32
+  return (posixUserPrivateBase() / "OpenSynergy-Drops").u8string();
+#else
   std::error_code ec;
   fs::path t = fs::temp_directory_path(ec);
   if (ec || t.empty()) t = fs::current_path(ec);
   return (t / "OpenSynergy-Drops").u8string();
+#endif
 }
 
-bool prepareClipboardReceiveDir(const std::string& receiveRoot, std::string& outDirUtf8, std::string& err) {
-  std::error_code ec;
-  fs::path root = u8(receiveRoot);
-  fs::create_directories(root, ec);
-  if (ec) { err = "cannot create clipboard folder " + receiveRoot; return false; }
+bool prepareClipboardReceiveDir(const std::string& receiveRoot, std::string& outDirUtf8, std::string& err,
+                                std::shared_ptr<ClipReceiveDirLease>* outLease) {
+  fs::path root;
+  if (!safeU8Path(receiveRoot, root)) {
+    err = "invalid receive root path";
+    return false;
+  }
 
+  std::lock_guard<std::mutex> lk(g_clipDirMu);
+  if (!ensurePrivateDir(root, err)) return false;
+
+  std::error_code ec;
   std::vector<fs::path> old;
   for (fs::directory_iterator it(root, ec), end; !ec && it != end; it.increment(ec)) {
+    std::error_code sec;
+    fs::file_status st = it->symlink_status(sec);
+    if (sec || fs::is_symlink(st) || !fs::is_directory(st)) continue;
     std::string n = it->path().filename().u8string();
-    if (n.rfind("clip-", 0) == 0 && it->is_directory(ec)) old.push_back(it->path());
+    std::string full = it->path().u8string();
+    if (n.rfind("clip-", 0) == 0 && g_pinnedReceiveDirs.find(full) == g_pinnedReceiveDirs.end()) {
+      old.push_back(it->path());
+    }
   }
   ec.clear();
   std::sort(old.begin(), old.end());
@@ -309,24 +518,55 @@ bool prepareClipboardReceiveDir(const std::string& receiveRoot, std::string& out
     old.erase(old.begin());
   }
 
-  static unsigned counter = 0;
   long long ms = std::chrono::duration_cast<std::chrono::milliseconds>(
                      std::chrono::system_clock::now().time_since_epoch()).count();
-  char name[64];
-  std::snprintf(name, sizeof(name), "clip-%016lld-%04u", ms, (++counter) % 10000);
-  fs::path dir = root / name;
-  fs::create_directories(dir, ec);
-  if (ec) { err = "cannot create clipboard folder"; return false; }
-  outDirUtf8 = dir.u8string();
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    unsigned seq = (++g_receiveDirCounter) % 100000;
+    char name[64];
+    std::snprintf(name, sizeof(name), "clip-%016lld-%05u", ms, seq);
+    fs::path dir = root / name;
+    if (fs::create_directory(dir, ec) && !ec) {
+#ifndef _WIN32
+      ::chmod(dir.c_str(), 0700);
+#endif
+      outDirUtf8 = dir.u8string();
+      if (outLease) {
+        // Pin directly while holding g_clipDirMu so no concurrent pruner can see it unpinned.
+        ++g_pinnedReceiveDirs[outDirUtf8];
+        // Construct lease with already-pinned count? Avoid double-increment by using empty + move or unlocking first.
+        --g_pinnedReceiveDirs[outDirUtf8];
+        if (g_pinnedReceiveDirs[outDirUtf8] <= 0) g_pinnedReceiveDirs.erase(outDirUtf8);
+      }
+      // Note: lease acquires g_clipDirMu, so construct outside the lock below!
+      break;
+    }
+    ec.clear();
+  }
+  if (outDirUtf8.empty()) {
+    err = "cannot create unique clipboard folder";
+    return false;
+  }
+  if (outLease) {
+    // Register pin under lock right now; lease destructor will release it.
+    // To avoid recursive lock, create a lease helper via direct refcount bump before returning.
+    struct DirectLease : ClipReceiveDirLease {
+      explicit DirectLease(std::string p) : ClipReceiveDirLease(std::string()) { dirPath = std::move(p); }
+    };
+    ++g_pinnedReceiveDirs[outDirUtf8];
+    *outLease = std::make_shared<DirectLease>(outDirUtf8);
+  }
   return true;
 }
 
 bool materializeClipboardFiles(const std::vector<ClipFileEntry>& files, const std::string& receiveRoot,
-                               std::vector<std::string>& topLevel, std::string& err) {
+                               std::vector<std::string>& topLevel, std::string& err,
+                               std::shared_ptr<ClipReceiveDirLease>* outLease) {
   topLevel.clear();
   std::string dirUtf8;
-  if (!prepareClipboardReceiveDir(receiveRoot, dirUtf8, err)) return false;
-  fs::path dir = u8(dirUtf8);
+  std::shared_ptr<ClipReceiveDirLease> lease;
+  if (!prepareClipboardReceiveDir(receiveRoot, dirUtf8, err, &lease)) return false;
+  fs::path dir;
+  if (!safeU8Path(dirUtf8, dir)) return false;
   std::error_code ec;
 
   std::set<std::string> seenTop;
@@ -334,23 +574,37 @@ bool materializeClipboardFiles(const std::vector<ClipFileEntry>& files, const st
   for (const auto& f : files) {
     std::string rel = sanitizeClipRelPath(f.relPath);
     if (rel.empty()) { ++failed; continue; }
-    fs::path target = dir / u8(rel);
+    fs::path relPathObj;
+    if (!safeU8Path(rel, relPathObj)) { ++failed; continue; }
+    fs::path target = dir / relPathObj;
+    if (hasSymlinkComponent(dir, target)) { ++failed; continue; }
     if (f.isDir) {
       fs::create_directories(target, ec);
       if (ec) { ++failed; ec.clear(); continue; }
     } else {
       fs::create_directories(target.parent_path(), ec);
       ec.clear();
+      if (hasSymlinkComponent(dir, target)) { ++failed; continue; }
       std::ofstream o(target, std::ios::binary | std::ios::trunc);
       if (!o) { ++failed; continue; }
       if (!f.data.empty()) o.write(reinterpret_cast<const char*>(f.data.data()), std::streamsize(f.data.size()));
+      o.flush();
       if (!o) { ++failed; continue; }
     }
     std::string top = rel.substr(0, rel.find('/'));
-    if (seenTop.insert(top).second) topLevel.push_back((dir / u8(top)).u8string());
+    fs::path topObj;
+    if (safeU8Path(top, topObj) && seenTop.insert(top).second) {
+      topLevel.push_back((dir / topObj).u8string());
+    }
   }
   if (failed) err = std::to_string(failed) + " clipboard file(s) could not be written";
-  return !topLevel.empty();
+  if (topLevel.empty()) {
+    lease.reset();
+    fs::remove_all(dir, ec);
+    return false;
+  }
+  if (outLease) *outLease = std::move(lease);
+  return true;
 }
 
 // ---- ClipStreamEncoder ----
@@ -365,6 +619,8 @@ void ClipStreamEncoder::finalizePlan() {
   pending_.clear();
   pendingOff_ = 0;
   hash_ = 1469598103934665603ULL;
+  failed_ = false;
+  lastError_.clear();
   finished_ = items_.empty();
 
   // Compute exact wire size: "OSCB"(4) + ver(1) + count(4) + sum(1 + 4 + name + 4 + dataLen).
@@ -385,6 +641,8 @@ bool ClipStreamEncoder::initFromFiles(const std::vector<std::string>& paths, siz
   items_.clear();
   flags_ = 0;
   fileCount_ = 0;
+  failed_ = false;
+  lastError_.clear();
   std::vector<ClipFileRef> refs;
   uint64_t totalPayload = 0;
   if (!scanClipboardFiles(paths, maxBytes, refs, totalPayload, err)) return false;
@@ -419,6 +677,8 @@ bool ClipStreamEncoder::initFromContent(const ClipboardContent& content, size_t 
   items_.clear();
   flags_ = 0;
   fileCount_ = 0;
+  failed_ = false;
+  lastError_.clear();
 
   if (!content.filePaths.empty()) {
     return initFromFiles(content.filePaths, maxBytes, err);
@@ -477,7 +737,7 @@ bool ClipStreamEncoder::initFromContent(const ClipboardContent& content, size_t 
 
 bool ClipStreamEncoder::nextChunk(std::vector<uint8_t>& out, size_t maxChunk) {
   out.clear();
-  if (finished_) return false;
+  if (finished_ || failed_) return false;
   out.reserve(maxChunk);
 
   while (out.size() < maxChunk) {
@@ -498,6 +758,20 @@ bool ClipStreamEncoder::nextChunk(std::vector<uint8_t>& out, size_t maxChunk) {
 
     Item& it = items_[itemIdx_];
     if (!itemHeaderSent_) {
+      if (!it.absPath.empty() && it.dataLen > 0) {
+        curFile_.close();
+        fs::path ap;
+        if (!safeU8Path(it.absPath, ap)) {
+          failed_ = true; finished_ = true; lastError_ = "invalid file path while streaming";
+          out.clear(); return false;
+        }
+        curFile_.open(ap, std::ios::binary);
+        if (!curFile_) {
+          failed_ = true; finished_ = true;
+          lastError_ = "cannot open file while streaming: " + it.name;
+          out.clear(); return false;
+        }
+      }
       std::vector<uint8_t> hdr;
       hdr.reserve(9 + it.name.size());
       hdr.push_back(it.kind);
@@ -507,10 +781,6 @@ bool ClipStreamEncoder::nextChunk(std::vector<uint8_t>& out, size_t maxChunk) {
       appendPending(hdr.data(), hdr.size());
       itemHeaderSent_ = true;
       itemBytesSent_ = 0;
-      if (!it.absPath.empty() && it.dataLen > 0) {
-        curFile_.close();
-        curFile_.open(u8(it.absPath), std::ios::binary);
-      }
       continue;
     }
 
@@ -532,8 +802,13 @@ bool ClipStreamEncoder::nextChunk(std::vector<uint8_t>& out, size_t maxChunk) {
         got = size_t(curFile_.gcount());
       }
       if (got < want) {
-        // File shrunk concurrently while streaming: zero-pad remaining planned bytes so stream stays framed.
-        std::memset(out.data() + oldSz + got, 0, want - got);
+        // Abort cleanly instead of silently transmitting zero-padded corrupt file data!
+        curFile_.close();
+        failed_ = true;
+        finished_ = true;
+        lastError_ = "file changed or read error while streaming: " + it.name;
+        out.clear();
+        return false;
       }
       itemBytesSent_ += want;
     } else {
@@ -561,8 +836,21 @@ void ClipStreamDecoder::closeDiskOutput() {
 
 void ClipStreamDecoder::reset() {
   closeDiskOutput();
+  // Clean up partially written receive directory if transfer was aborted/incomplete.
+  if (active_ && !receiveDir_.empty()) {
+    std::string stale = receiveDir_;
+    dirLease_.reset();
+    fs::path p;
+    if (safeU8Path(stale, p)) {
+      std::error_code ec;
+      fs::remove_all(p, ec);
+    }
+  } else {
+    dirLease_.reset();
+  }
   active_ = false;
   transferId_ = 0;
+  expectedSeq_ = 0;
   totalBytes_ = 0;
   bytesReceived_ = 0;
   hash_ = 1469598103934665603ULL;
@@ -579,6 +867,7 @@ void ClipStreamDecoder::reset() {
   curMemData_.clear();
   result_ = ClipboardContent{};
   topLevel_.clear();
+  topLevelSet_.clear();
   failedFiles_ = 0;
 }
 
@@ -594,6 +883,7 @@ bool ClipStreamDecoder::begin(uint32_t transferId, uint64_t totalBytes, size_t m
   }
   active_ = true;
   transferId_ = transferId;
+  expectedSeq_ = 0;
   totalBytes_ = totalBytes;
   maxBytes_ = maxBytes;
   receiveRoot_ = receiveRootUtf8;
@@ -601,10 +891,21 @@ bool ClipStreamDecoder::begin(uint32_t transferId, uint64_t totalBytes, size_t m
   return true;
 }
 
+bool ClipStreamDecoder::checkAndAdvanceSeq(uint32_t seq, std::string& err) {
+  if (!active_) return false;
+  if (seq != expectedSeq_) {
+    err = "clipboard stream chunk sequence mismatch";
+    reset();
+    return false;
+  }
+  ++expectedSeq_;
+  return true;
+}
+
 bool ClipStreamDecoder::openDiskOutput(const std::string& relPath, bool isDir, std::string& err) {
   closeDiskOutput();
   if (receiveDir_.empty()) {
-    if (!prepareClipboardReceiveDir(receiveRoot_, receiveDir_, err)) {
+    if (!prepareClipboardReceiveDir(receiveRoot_, receiveDir_, err, &dirLease_)) {
       ++failedFiles_;
       return false;
     }
@@ -614,8 +915,16 @@ bool ClipStreamDecoder::openDiskOutput(const std::string& relPath, bool isDir, s
     ++failedFiles_;
     return false;
   }
-  fs::path dir = u8(receiveDir_);
-  fs::path target = dir / u8(rel);
+  fs::path dir, relObj;
+  if (!safeU8Path(receiveDir_, dir) || !safeU8Path(rel, relObj)) {
+    ++failedFiles_;
+    return false;
+  }
+  fs::path target = dir / relObj;
+  if (hasSymlinkComponent(dir, target)) {
+    ++failedFiles_;
+    return false;
+  }
   std::error_code ec;
   if (isDir) {
     fs::create_directories(target, ec);
@@ -623,21 +932,25 @@ bool ClipStreamDecoder::openDiskOutput(const std::string& relPath, bool isDir, s
   } else {
     fs::create_directories(target.parent_path(), ec);
     ec.clear();
+    if (hasSymlinkComponent(dir, target)) { ++failedFiles_; return false; }
     curOutFile_.open(target, std::ios::binary | std::ios::trunc);
     if (!curOutFile_) { ++failedFiles_; return false; }
     curFileWritable_ = true;
   }
   std::string top = rel.substr(0, rel.find('/'));
-  std::string topAbs = (dir / u8(top)).u8string();
-  if (std::find(topLevel_.begin(), topLevel_.end(), topAbs) == topLevel_.end()) {
-    topLevel_.push_back(topAbs);
+  fs::path topObj;
+  if (safeU8Path(top, topObj)) {
+    std::string topAbs = (dir / topObj).u8string();
+    if (topLevelSet_.insert(topAbs).second) {
+      topLevel_.push_back(std::move(topAbs));
+    }
   }
   return true;
 }
 
 bool ClipStreamDecoder::feed(const uint8_t* data, size_t len, std::string& err) {
   if (!active_) return false;
-  if (bytesReceived_ + len > totalBytes_) {
+  if (len > totalBytes_ - bytesReceived_) {
     err = "clipboard stream exceeded declared length";
     reset();
     return false;
@@ -662,6 +975,11 @@ bool ClipStreamDecoder::feed(const uint8_t* data, size_t len, std::string& err) 
           }
           itemCount_ = readBE32(hdrBuf_.data() + 5);
           hdrBuf_.clear();
+          if (itemCount_ > kMaxClipItems) {
+            err = "clipboard stream item count exceeds limit";
+            reset();
+            return false;
+          }
           stage_ = (itemCount_ == 0) ? Stage::Done : Stage::ItemHeader;
         }
         break;
@@ -675,13 +993,14 @@ bool ClipStreamDecoder::feed(const uint8_t* data, size_t len, std::string& err) 
           curKind_ = hdrBuf_[0];
           curNameLen_ = readBE32(hdrBuf_.data() + 1);
           hdrBuf_.clear();
-          if (curNameLen_ > 65536) {
-            err = "clipboard item name too long";
+          uint64_t streamRem = (totalBytes_ - bytesReceived_) + uint64_t(len - off);
+          if (curNameLen_ > kMaxClipNameLen || uint64_t(curNameLen_) > streamRem) {
+            err = "clipboard item name length invalid";
             reset();
             return false;
           }
           curName_.clear();
-          curName_.reserve(curNameLen_);
+          curName_.reserve(std::min<size_t>(curNameLen_, kMaxPreallocReserve));
           stage_ = Stage::ItemName;
         }
         break;
@@ -694,7 +1013,6 @@ bool ClipStreamDecoder::feed(const uint8_t* data, size_t len, std::string& err) 
           off += take;
           break;
         }
-        // Now read 4-byte dataLen
         size_t need = 4 - hdrBuf_.size();
         size_t take = std::min(need, len - off);
         hdrBuf_.insert(hdrBuf_.end(), data + off, data + off + take);
@@ -702,6 +1020,12 @@ bool ClipStreamDecoder::feed(const uint8_t* data, size_t len, std::string& err) 
         if (hdrBuf_.size() == 4) {
           curDataLen_ = readBE32(hdrBuf_.data());
           hdrBuf_.clear();
+          uint64_t streamRem = (totalBytes_ - bytesReceived_) + uint64_t(len - off);
+          if (uint64_t(curDataLen_) > streamRem || uint64_t(curDataLen_) > uint64_t(maxBytes_)) {
+            err = "clipboard item data length exceeds remaining stream";
+            reset();
+            return false;
+          }
           curDataRead_ = 0;
           curMemData_.clear();
           if (curKind_ == kKindDir) {
@@ -710,7 +1034,7 @@ bool ClipStreamDecoder::feed(const uint8_t* data, size_t len, std::string& err) 
           } else if (curKind_ == kKindFile && streamToDisk_) {
             openDiskOutput(curName_, false, err);
           } else if (curKind_ == kKindText || curKind_ == kKindImage || (curKind_ == kKindFile && !streamToDisk_)) {
-            if (curDataLen_ <= maxBytes_) curMemData_.reserve(curDataLen_);
+            curMemData_.reserve(std::min<size_t>(curDataLen_, kMaxPreallocReserve));
           }
           if (curDataLen_ == 0) {
             closeDiskOutput();
@@ -764,10 +1088,11 @@ bool ClipStreamDecoder::feed(const uint8_t* data, size_t len, std::string& err) 
   return true;
 }
 
-bool ClipStreamDecoder::finish(uint64_t expectedHash, ClipboardContent& outContent, std::string& err) {
+bool ClipStreamDecoder::finish(uint64_t expectedHash, ClipboardContent& outContent, std::string& err,
+                               bool verifyHash) {
   closeDiskOutput();
-  bool ok = active_ && stage_ == Stage::Done && bytesReceived_ == totalBytes_ &&
-            (expectedHash == 0 || expectedHash == hash_);
+  bool hashOk = (!verifyHash || expectedHash == hash_);
+  bool ok = active_ && stage_ == Stage::Done && bytesReceived_ == totalBytes_ && hashOk;
   if (!ok) {
     err = "clipboard stream incomplete or hash mismatch";
     reset();
@@ -775,11 +1100,13 @@ bool ClipStreamDecoder::finish(uint64_t expectedHash, ClipboardContent& outConte
   }
   if (!topLevel_.empty()) {
     result_.filePaths = std::move(topLevel_);
+    result_.dirLease = std::move(dirLease_);
   }
   if (failedFiles_ > 0) {
     err = std::to_string(failedFiles_) + " clipboard file(s) could not be written";
   }
   outContent = std::move(result_);
+  receiveDir_.clear();
   active_ = false;
   return !outContent.empty();
 }
@@ -799,7 +1126,10 @@ bool ClipAssembler::feed(const std::vector<uint8_t>& payload, size_t maxBytes, s
   uint32_t id = 0, total = 0, offset = 0;
   if (!r.u32(id) || !r.u32(total) || !r.u32(offset)) { reset(); return false; }
   size_t n = r.remaining();
-  if (hasRejected_ && id == rejectedId_) return false;
+  if (hasRejected_) {
+    if (id == rejectedId_) return false;
+    hasRejected_ = false;
+  }
   if (offset == 0) {
     if (size_t(total) > maxBytes || total == 0) {
       reset();
@@ -813,12 +1143,13 @@ bool ClipAssembler::feed(const std::vector<uint8_t>& payload, size_t maxBytes, s
     active_ = true;
     id_ = id;
     total_ = total;
-    buf_.reserve(total);
+    // Do not pre-allocate `total` bytes upfront from an unverified 12-byte frame.
+    buf_.reserve(std::min<size_t>(total, kMaxPreallocReserve));
   } else if (!active_ || id != id_ || total != total_ || size_t(offset) != buf_.size()) {
     reset();
     return false;
   }
-  if (buf_.size() + n > total_) { reset(); return false; }
+  if (n > total_ - buf_.size()) { reset(); return false; }
   buf_.insert(buf_.end(), r.cur(), r.cur() + n);
   if (buf_.size() == total_) {
     out.swap(buf_);

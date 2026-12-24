@@ -4,8 +4,8 @@
 1 24 "OpenSynergy.manifest"
 
 VS_VERSION_INFO VERSIONINFO
- FILEVERSION 0,0,2,0
- PRODUCTVERSION 0,0,2,0
+ FILEVERSION 0,0,3,0
+ PRODUCTVERSION 0,0,3,0
  FILEFLAGSMASK 0x3fL
  FILEFLAGS 0x0L
  FILEOS VOS_NT_WINDOWS32
@@ -18,12 +18,12 @@ BEGIN
         BEGIN
             VALUE "CompanyName", "OpenSynergy Project\0"
             VALUE "FileDescription", "OpenSynergy Cross-Platform Software KVM\0"
-            VALUE "FileVersion", "0.0.2.0\0"
+            VALUE "FileVersion", "0.0.3.0\0"
             VALUE "InternalName", "OpenSynergy\0"
             VALUE "LegalCopyright", "Copyright (C) 2026 OpenSynergy Contributors (GPL-3.0)\0"
             VALUE "OriginalFilename", "OpenSynergy.exe\0"
             VALUE "ProductName", "OpenSynergy\0"
-            VALUE "ProductVersion", "0.0.2\0"
+            VALUE "ProductVersion", "0.0.3\0"
         END
     END
     BLOCK "VarFileInfo"

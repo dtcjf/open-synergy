@@ -10,7 +10,7 @@
 
 OpenSynergy is a lightweight, open-source keyboard and mouse sharing tool (software KVM) for local networks. Connect a physical keyboard and mouse to one host computer and control multiple macOS, Windows, and Linux computers with it: move the pointer to a shared screen edge and focus switches to the adjacent computer.
 
-It is an independent, from-scratch C++17 implementation of a Synergy-style core feature set, with zero third-party dependencies. Current version: **0.0.2**.
+It is an independent, from-scratch C++17 implementation of a Synergy-style core feature set, with zero third-party dependencies. Current version: **0.0.3**.
 
 ## Contents
 
@@ -32,11 +32,11 @@ It is an independent, from-scratch C++17 implementation of a Synergy-style core 
 
 - **Keyboard, mouse & extended input sharing** — forwards mouse movement, left/right/middle + **Mouse 4/5 (Back/Forward)** buttons, dragging, **high-res smooth scrolling (with aligned macOS ↔ Windows horizontal scroll polarity)**, full keyboard, **F13–F24, Menu key, Media keys (Volume/Mute/Play-Pause/Next/Prev)**, and **Unicode codepoint fallback**.
 - **Cross-platform ergonomics & hotkeys** — per-client **Ctrl ↔ Cmd swap** (for seamless macOS ↔ Windows copy/paste), vertical/horizontal scroll inversion, and cursor speed scaling (`0.25x`–`4.0x`); **Dead Corners**, **Edge Switch Delay**, **Require Alt/Ctrl**, and **Double-Tap Edge** anti-accident switching; global host hotkeys (`ScrollLock` cursor lock, `Ctrl+Alt+Esc` emergency return to host, `Ctrl+Alt+1..9` / arrow keys quick switch).
-- **Zero-dependency End-to-End Encryption & LAN Auto-Discovery** — built-in **Noise_XX (X25519 + ChaCha20-Poly1305 + SHA-256/HKDF)** encryption with persistent device fingerprints, optional **6-digit PIN pairing / TOFU trusted peers**, and **one-click host approval banner** for incoming clients; **UDP LAN auto-discovery** with automatic DHCP IP tracking.
+- **Zero-dependency End-to-End Encryption & LAN Auto-Discovery** — built-in **OSE2 (Noise_XX + CPace-X25519 PAKE + ChaCha20-Poly1305 + SHA-256/HKDF)** encryption with persistent 256-bit TOFU server key pinning, optional **6-digit PIN pairing / trusted peers** (with per-IP brute-force rate limiting), and **one-click host approval banner** for incoming clients; **UDP LAN auto-discovery** with real subnet broadcast and automatic DHCP IP tracking.
 - **Zero-RAM-amplification streaming clipboard & cross-machine Drag-and-Drop** — text, images (coexisting with text), and files/folders stream directly between disk and socket (~2 MB peak memory even on 32-bit Windows 7); per-type filters, live transfer progress/cancel, optional **Lazy (metadata-first)** pull mode, and **cross-machine file drag-and-drop**.
 - **Multi-monitor & visual polish** — full multi-monitor virtual desktop support on macOS, Windows (`MOUSEEVENTF_VIRTUALDESK`), and Linux (XRandR) with hot resolution/monitor sync, Wake-on-Enter, visual switch-cue overlay, and crash-safe Windows host cursor hiding.
 - **Menu bar / system tray, autostart & bilingual UI** — macOS Menu Bar & Windows System Tray with close-to-tray, launch at login, auto-start sharing, live `zh-CN` / `en-US` language switching, timestamped leveled logging, and log export.
-- **Windows lock-screen & UAC support** — optional `LocalSystem` background service keeps Windows controllable on lock screens, login screens, and UAC prompts (install/start/stop/uninstall from GUI or CLI), with automatic desktop re-attachment for clipboard sync after logon.
+- **Windows lock-screen & UAC support** — optional hardened `LocalSystem` background service keeps Windows controllable on lock screens, login screens, and UAC prompts (install/start/stop/uninstall from GUI or CLI), isolating its binary and identity key under ACL-locked `%ProgramData%\OpenSynergy\` and staging received clipboard/drag files into the active console user's private `%LOCALAPPDATA%\Temp`.
 - **Cross-platform targets** — macOS (`arm64` & Universal `arm64+x86_64`), Windows 7 SP1 x86, Windows 10/11 x64, and Linux (X11/XTest/XRandR/XFixes CLI).
 
 ## Supported platforms
@@ -46,7 +46,7 @@ It is an independent, from-scratch C++17 implementation of a Synergy-style core 
 | macOS 11+ | arm64 / Universal (`arm64+x86_64`) | Native `.app` with Menu Bar icon & `.icns`; `CGEventTap` capture, `CGEvent` injection, multi-monitor; requires Accessibility permission |
 | Windows 7 SP1 | 32-bit (x86) | Low-level hooks (`WH_KEYBOARD_LL` / `WH_MOUSE_LL`), `SendInput` (`MOUSEEVENTF_VIRTUALDESK` multi-monitor); static CRT, ComCtl32 v6 manifest & system tray |
 | Windows 10 / 11 | 64-bit (x64) | Same code base; UCRT ships with the OS |
-| Linux | x86_64 / arm64 | X11 (`XTest` / `XRandR` / `XFixes`) CLI backend (uses `xclip` for clipboard when installed; falls back to `null` test backend when X11 dev headers are absent) |
+| Linux | x86_64 / arm64 | X11 (`XTest` / `XRandR` / `XFixes`) CLI backend with event-driven `XFixes` clipboard monitoring (uses `xclip` with full `TARGETS` support for text/PNG/BMP/files; falls back to `null` test backend when X11 dev headers are absent) |
 
 macOS, Windows, and Linux (X11 CLI) all support both roles (host and client).
 
@@ -80,11 +80,11 @@ Build outputs: `build/OpenSynergy.app` (GUI), `build/open-synergy-cli` (CLI), an
 To build, test, ad-hoc sign, and archive the release bundle:
 
 ```sh
-./scripts/package-macos.sh              # dist/OpenSynergy-0.0.2-macOS-arm64.zip
-UNIVERSAL=1 ./scripts/package-macos.sh  # dist/OpenSynergy-0.0.2-macOS-universal.zip
+./scripts/package-macos.sh              # dist/OpenSynergy-0.0.3-macOS-<arch>.zip
+UNIVERSAL=1 ./scripts/package-macos.sh  # dist/OpenSynergy-0.0.3-macOS-universal.zip
 ```
 
-Both modes also copy the signed bundle to `dist/OpenSynergy.app` and accept `VERSION=<version>` (default `0.0.2`).
+Both modes also copy the signed bundle to `dist/OpenSynergy.app` and accept `VERSION=<version>` (default `0.0.3`).
 
 ### Linux (X11 CLI)
 
@@ -133,13 +133,13 @@ On macOS: `brew install mingw-w64 cmake nsis zip`. On Debian/Ubuntu the build sc
 
 What the scripts do:
 
-- **`build-windows-cross.sh` (Win7 x86)** configures with `cmake/mingw-i686-win7.cmake` (`_WIN32_WINNT=0x0601`, subsystem version 6.1, static `libgcc`/`libstdc++`/`libwinpthread`, system `msvcrt.dll` CRT). Before packaging it audits the PE headers: x86 machine, subsystem 6.1, and no `api-ms-win-*` / VC++ / libstdc++ / libwinpthread imports. Outputs:
-  - `dist/OpenSynergy-0.0.2-win7-x86-setup.exe` — NSIS MUI2 installer (admin install, Start Menu & optional Desktop shortcuts, optional Windows Firewall rules for TCP 24800 / UDP 24801, uninstall entry)
-  - `dist/OpenSynergy-0.0.2-win32-portable.zip` — portable build
+- **`build-windows-cross.sh` (Win7 x86)** configures with `cmake/mingw-i686-win7.cmake` (`_WIN32_WINNT=0x0601`, subsystem version 6.1, static `libgcc`/`libstdc++`/`libwinpthread`, system `msvcrt.dll` CRT). Before packaging it audits the PE headers: x86 machine, subsystem 6.1, and no `api-ms-win-*` / VC++ / libstdc++ / libwinpthread imports. (Note: macOS Homebrew `mingw-w64` links UCRT; build official Win7 SP1 packages on Debian/Ubuntu CI or Visual Studio 2019.) Outputs:
+  - `dist/OpenSynergy-0.0.3-win7-x86-setup.exe` — NSIS MUI2 installer (admin install, Start Menu & optional Desktop shortcuts, optional Windows Firewall rules for TCP 24800 / UDP 24801, uninstall entry)
+  - `dist/OpenSynergy-0.0.3-win32-portable.zip` — portable build
 - **`build-windows-cross-x64.sh` (Win10/11 x64)** configures with `cmake/mingw-x86_64-win10.cmake`, static `libgcc`/`libstdc++`/`libwinpthread`, subsystem version 6.1. PE audit: x86_64, subsystem 6.1, no `VCRUNTIME` / `MSVCP` / libstdc++ / libwinpthread imports (UCRT `api-ms-win-crt-*` imports are allowed; Windows 10/11 ship them). Outputs:
-  - `dist/OpenSynergy-0.0.2-win10-x64-setup.exe` — NSIS MUI2 installer (installs to `Program Files\OpenSynergy`, 64-bit registry view; silently removes an old 32-bit Win7 install first)
-  - `dist/OpenSynergy-0.0.2-win64-portable.zip` — portable build
-- Both scripts accept `VERSION=<version>` (default `0.0.2`) and `SKIP_PACKAGE=1` (skip NSIS/zip) and print SHA-256 checksums of the packages.
+  - `dist/OpenSynergy-0.0.3-win10-x64-setup.exe` — NSIS MUI2 installer (installs to `Program Files\OpenSynergy`, 64-bit registry view; silently removes an old 32-bit Win7 install first)
+  - `dist/OpenSynergy-0.0.3-win64-portable.zip` — portable build
+- Both scripts accept `VERSION=<version>` (default `0.0.3`) and `SKIP_PACKAGE=1` (skip NSIS/zip) and print SHA-256 checksums of the packages.
 
 Manual cross-configure if you prefer not to use the wrapper scripts:
 
@@ -173,7 +173,7 @@ Build `open-synergy-cli` from source (see [Linux (X11 CLI)](#linux-x11-cli)) and
 
 ### Quick start (GUI)
 
-The GUI is **bilingual (`zh-CN` / `en-US`)**: it auto-detects your system language and can be switched live via **Config → Language** (**连接配置 → 界面语言 / Language**).
+The GUI is **bilingual (`zh-CN` / `en-US`)**: it auto-detects your system language and can be switched **live (without restart, auto-saved)** from the **Main Window** language selector, the **Connection & Advanced Settings** window, the **Config → Language** menu (**连接配置 → 界面语言 / Language**), or the **Menu Bar / System Tray** menu.
 
 Before the first run:
 
@@ -224,7 +224,7 @@ Enable **Clipboard Sync** (menu **Config → Clipboard Sync (Live)**, or `clipbo
 - **Streaming, low-RAM I/O:** text, images (PNG; Windows writes `CF_DIB` + PNG, and text + image can coexist), and files/folders stream directly between disk and socket in bounded chunks (~2 MB peak RAM, safe for large transfers even on 32-bit Windows 7).
 - **Per-type filters & controls:** independently enable/disable Text (`clipSyncText`), Images (`clipSyncImage`), and Files (`clipSyncFiles`); monitor live transfer progress and cancel in-flight transfers from the UI.
 - **Optional Lazy (metadata-first) pull:** enable `clipLazy=1` so items larger than `clipLazyThresholdKB` (default `512` KB) announce metadata first and are pulled only when requested.
-- **Received files:** staged under `<temp>/OpenSynergy-Clipboard/` (keeping only the two most recent transfers) and placed on the local clipboard — just paste.
+- **Received files:** staged under a user-private directory (Linux/macOS: `$XDG_RUNTIME_DIR` or `~/.cache/OpenSynergy-Clipboard/` with `0700` permissions; Windows: `%LOCALAPPDATA%\Temp\OpenSynergy-Clipboard`, including when running under the `LocalSystem` lock-screen service via active console user impersonation) keeping only the two most recent transfers, then placed on the local clipboard — just paste.
 - **Cross-machine file drag-and-drop (`dragDrop=1`):** hold left click while dragging files across a shared bright-green edge to stream them to the target machine.
 - **Size limit:** defaults to 100 MB (`clipboardMaxMB`, max `1024`). Bulk clipboard/drag traffic uses bounded low-priority frames so keyboard and mouse latency stays responsive.
 - macOS may ask for file-access permission when reading files from Desktop, Documents, or Downloads; allow it.
@@ -238,7 +238,8 @@ Windows isolates the lock screen, the login screen and UAC prompts in the `WinSt
    - The installed Windows service is named `OpenSynergy` (`LocalSystem`, starts automatically at boot).
    - The service runs in Session 0 and launches `open-synergy-cli.exe --service-worker` as `SYSTEM` in the active interactive console session (`WTSGetActiveConsoleSessionId`).
    - Input capture and injection threads follow desktop switches between `Default` and `Winlogon` via `OpenInputDesktop` + `SetThreadDesktop`. Clipboard sync is skipped on the lock-screen desktop to avoid leaking clipboard content, and re-attaches cleanly to the `Default` desktop after logon.
-   - The configuration file is copied to `%ProgramData%\OpenSynergy\open-synergy.conf` (UTF-8 safe for non-ASCII usernames and pre-logon boot); service logs are written to `%ProgramData%\OpenSynergy\service.log`.
+   - The service binary (`open-synergy-cli.exe`), configuration (`open-synergy.conf`), and identity key (`identity.key`) are automatically isolated into ACL-locked `%ProgramData%\OpenSynergy\` (writable only by `SYSTEM` and `Administrators`, rejecting symlinks/reparse points); service logs are written to `%ProgramData%\OpenSynergy\service.log`.
+   - Received clipboard and drag-and-drop files are written to the active console user's private `%LOCALAPPDATA%\Temp` via `WTSQueryUserToken` impersonation instead of `C:\Users\Public`.
 3. After changing the configuration, stop and restart the service (**Service → Stop / Start Lock-Screen Service**) so the new settings take effect.
 4. The same operations are available from an elevated command prompt:
 
@@ -278,12 +279,13 @@ open-synergy-cli --backend null --role client --name ClientA \
 | `--listen-host <ip>` | Listen address (server role; default `0.0.0.0`) |
 | `--backend real\|null` | Input backend (`null` = no real capture/injection, for testing) |
 | `--no-clipboard` | Disable clipboard sync (text / images / files) |
-| `--no-encryption` | Disable Noise_XX E2E encryption (plaintext debug mode) |
+| `--no-encryption` | Disable OSE2/Noise_XX E2E encryption (plaintext debug mode) |
 | `--require-pairing` | Require 6-digit PIN or trusted peer fingerprint |
 | `--pin <6-digits>` | Pairing PIN (server expected PIN / client PIN) |
 | `--no-discovery` | Disable UDP LAN auto-discovery |
 | `--dead-corner <px>` | Dead corner size at screen edges in pixels (default `32`) |
 | `--switch-delay <ms>` | Dwell delay before edge switching in milliseconds |
+| `--language auto\|zh\|en` | Preferred UI language saved in config (`auto`, `zh`, or `en`) |
 | `--client <name>=<x>,<y>,<w>,<h>@<ip>[:<port>]` | Add or update a client screen in the layout |
 | `--demo` | Synthesize mouse/keyboard events (null-backend integration demo) |
 | `--install-service` / `--uninstall-service` / `--start-service` / `--stop-service` / `--restart-service` | Windows only: manage the lock-screen background service (elevated) |
@@ -351,7 +353,7 @@ invertScrollH=0
 mouseScale=1
 
 [trusted]
-WinPC=A1B2:C3D4:E5F6:7890
+"WinPC"=a1b2c3d4e5f67890a1b2c3d4e5f67890a1b2c3d4e5f67890a1b2c3d4e5f67890
 ```
 
 | Key | Meaning |
@@ -371,7 +373,7 @@ WinPC=A1B2:C3D4:E5F6:7890
 | `encryption`, `requirePairing`, `pairingPin`, `identityKeyPath` | Noise_XX E2E encryption (default `1`), PIN/TOFU pairing mode, optional 6-digit PIN, custom identity key file path |
 | `discovery`, `discoveryPort` | UDP LAN auto-discovery toggle (default `1`) and UDP port (default `24801`) |
 | `[screen "<name>"]` | Screen rectangle (`x`, `y`, `w`, `h`, `ip`, `port`, `host=1\|0`) plus per-client `swapCmdCtrl`, `invertScrollV`, `invertScrollH`, `mouseScale` (`0.25`–`4.0`) |
-| `[trusted]` | Trusted peer identity fingerprints (`<peerName>=<fingerprint>`) for TOFU pairing |
+| `[trusted]` | Quoted & escaped trusted peer 256-bit SHA-256 key hashes (`"<peerName>"=<64-hex>`) for TOFU pinning (legacy short fingerprints remain backward-compatible on read) |
 
 ## Architecture
 
@@ -397,7 +399,7 @@ packaging/        NSIS MUI2 installer, Windows VERSIONINFO .rc, ComCtl32 v6 mani
 
 - **Canonical key mapping:** the wire protocol uses USB HID usage codes (`src/core/KeyMap.cpp`) plus a Unicode codepoint fallback (`KeyUnicode`) so macOS virtual key codes, Windows scan codes, and Linux X11 KeySyms translate cleanly.
 - **Coordinate space:** mouse events use absolute coordinates inside the target screen's virtual desktop space (spanning all monitors on that machine), independent of pointer acceleration on either end.
-- **Encrypted transport:** after TCP connect, peers perform an authenticated Noise_XX-style handshake (X25519 + ChaCha20-Poly1305 + SHA-256/HKDF) and wrap all subsequent frames in AEAD packets with monotonic 64-bit nonces.
+- **Encrypted transport (`OSE2`):** after TCP connect, peers perform an authenticated Noise_XX + CPace-X25519 PAKE handshake (X25519 + Elligator2 + ChaCha20-Poly1305 + SHA-256/HKDF) with client-side 256-bit server key pinning before Msg 3 and post-`(se, ss)` AEAD proof-of-possession, then wrap all subsequent frames in AEAD packets with monotonic 64-bit nonces.
 - **Single-owner state machine:** `Engine` (`src/core/Engine.cpp`) owns switching state, hotkeys, multi-monitor geometry updates, and streaming clipboard/drag workers (`src/core/EngineClipboard.cpp`). Clients are stateless injection endpoints.
 
 ## Testing
@@ -409,18 +411,18 @@ ctest --test-dir build --output-on-failure     # same tests via CTest
 
 On Linux: `ctest --test-dir build-linux --output-on-failure`. For MSVC: `ctest --test-dir build-win -C Release --output-on-failure`. Cross-builds also emit `build-win-cross/synergy-tests.exe` and `build-win-cross-x64/synergy-tests.exe`.
 
-Test suite coverage (`tests/test_main.cpp`):
+Test suite coverage (`tests/test_main.cpp`, verified under Debug ASan+UBSan, ThreadSanitizer, and Release):
 
-- Frame codec & incremental `FrameParser` (fragmented feeds, cursor compaction, bad headers)
-- Cryptographic RFC test vectors (FIPS 180-4 SHA-256, RFC 2104 HMAC-SHA256, RFC 5869 HKDF, RFC 7748 X25519, RFC 8439 ChaCha20-Poly1305) & encrypted Noise_XX transport handshake
-- UDP LAN discovery beacon encode/decode
-- Layout adjacency, multi-client snapping, and resize overlap avoidance
-- Cross-platform HID & X11 key maps
-- Atomic UTF-8 INI config round-trip (including per-client ergonomics and `[trusted]` peers)
-- Two-engine encrypted loopback integration (edge switching, dead corners, hotkeys, Ctrl↔Cmd swap, scroll inversion, Unicode keys, release-all on return, one-click approval)
-- Streaming clipboard (`OSCB`), lazy metadata pull, path sanitization, file staging, echo-loop prevention, and cross-machine file drag-and-drop
-- Shared `GuiModel` canvas math & bilingual `I18n` helpers
-- Non-blocking TCP connect cancellation latency
+- Frame codec & incremental `FrameParser` (fragmented feeds, buffer caps, UTF-8 safe truncation, bad headers)
+- Cryptographic RFC test vectors (FIPS 180-4 SHA-256, RFC 2104 HMAC-SHA256, RFC 5869 HKDF, RFC 7748 X25519, RFC 8439 ChaCha20-Poly1305), Elligator2 CPace-X25519 commutativity, `0600` identity persistence, and live `"OSE2"` handshake security (PIN verification, MITM server key mismatch rejection, forged Msg 3 rejection)
+- UDP LAN discovery beacon validation & concurrent start/probe/stop safety
+- Layout multi-neighbor edge crossing, L-shaped subtree resize, multi-client snapping, and overlap avoidance
+- Cross-platform HID, Windows NumLock/scan-code, and Linux X11 level-0 numpad key maps
+- Atomic UTF-8 INI config round-trip, INI injection defense, UTF-8 BOM, unknown section isolation, and `NaN`/`Inf` resilience
+- Two-engine encrypted loopback integration & TSan concurrency stress tests (edge switching, dead corners, host-origin modifier auto-repeat non-sticking, hotkeys, Ctrl↔Cmd swap, scroll inversion, TOFU server pinning, one-click fingerprint-verified approval)
+- Streaming clipboard (`OSCB`) security & I/O (32-bit overflow & OOM DoS defense, sequence validation, strict hash verification, mid-stream file-error abort, incomplete dir cleanup, fast copy-and-leave, non-drag gating, lazy pull, and cross-machine drag-and-drop)
+- Shared `GuiModel` canvas math, bilingual `I18n` helpers, and concurrent `Logger::setSink(nullptr)` UAF regression
+- Non-blocking TCP connect and mid-flight handshake cancellation latency
 
 ## Known limitations
 
@@ -432,9 +434,15 @@ Test suite coverage (`tests/test_main.cpp`):
 
 ## Security notes
 
-Starting in **0.0.2**, OpenSynergy enables **zero-dependency End-to-End Encryption (Noise_XX: X25519 key exchange + ChaCha20-Poly1305 AEAD + SHA-256/HKDF persistent fingerprints)** by default for all keyboard, mouse, clipboard, and drag-and-drop traffic. On shared networks, enable Pairing Mode (`requirePairing=1` / `--require-pairing`) to require a 6-digit PIN or explicit TOFU fingerprint approval. For debugging or interoperability with v0.0.1, plaintext mode can still be opted into via `encryption=0` or `--no-encryption`.
+Starting in **0.0.3**, OpenSynergy uses the hardened **`OSE2`** end-to-end encrypted transport (**Noise_XX + CPace-X25519 PAKE + ChaCha20-Poly1305 AEAD + 256-bit SHA-256 TOFU server key pinning**) by default for all keyboard, mouse, clipboard, and drag-and-drop traffic:
+
+- **Upgrade note:** `OSE2` replaces the legacy `OSE1` handshake from v0.0.2 to prevent active MITM offline PIN brute-forcing and enforce full client static key proof-of-possession before handshake completion. Upgrade both Host and Clients together to **0.0.3** when using encryption (plaintext mode `encryption=0` / `--no-encryption` remains available for local debugging).
+- **Pairing & Rate Limiting:** on shared networks, enable Pairing Mode (`requirePairing=1` / `--require-pairing`) for CPace 6-digit PIN pairing or fingerprint-checked one-click host approval, backed by per-IP authentication rate limiting.
+- **OS-level Isolation:** identity keys and POSIX configs are saved atomically with `0600` permissions; POSIX clipboard staging uses user-private `0700` directories; the Windows `LocalSystem` lock-screen service runs from ACL-locked `%ProgramData%\OpenSynergy\bin\` and stages files into the active user's private `%LOCALAPPDATA%\Temp`.
 
 ## Roadmap
+
+Shipped in **0.0.3**: comprehensive P0–P2 security, concurrency, and stability hardening — `OSE2` (CPace-X25519 PAKE + strict Msg 3 confirmation + 256-bit TOFU server key pinning), hardened Windows `LocalSystem` service binary/config/temp isolation & GDI+ safe loading, event-driven Linux `XFixes` clipboard + safe `fork/execvp("xclip")` with full `TARGETS` support, X25519 UB fix, serialized cursor transitions & non-sticking host modifier auto-repeat, multi-neighbor & L-shape layout engine, macOS/Windows GUI thread-safety & live language switching (`auto`/`zh`/`en`) polish, NSIS x64 upgrade/uninstall & MSVC manifest fixes, and ASan/UBSan/TSan CI verification (224 regression checks).
 
 Shipped in **0.0.2**: Noise_XX E2E encryption & PIN/TOFU pairing, UDP LAN auto-discovery & one-click host approval, multi-monitor virtual desktop & hot geometry sync, per-client Ctrl↔Cmd swap / scroll inversion / mouse speed scaling, dead corners & edge switch delay / modifier / double-tap, global hotkeys, Menu Bar / System Tray & launch at login, zero-RAM streaming clipboard & lazy pull, cross-machine file drag-and-drop, Linux X11 CLI backend, macOS Universal Binary, bilingual zh/en UI, custom app/tray branding, and GitHub Actions CI.
 

@@ -1,25 +1,39 @@
 // Windows clipboard backend (Windows 7 SP1 compatible): CF_UNICODETEXT,
 // images (registered "PNG" format + CF_DIB) and zero-RAM streaming Explorer
 // file copies (CF_HDROP). Automatically re-attaches to Default desktop when
-// running as LocalSystem service after pre-logon boot.
+// running as LocalSystem service after pre-logon boot, and writes received
+// files into the active console user's private %LOCALAPPDATA%\Temp instead
+// of world-writable C:\Users\Public.
 #ifndef UNICODE
 #define UNICODE
 #endif
 #include <windows.h>
 #include <ole2.h>
 #include <shellapi.h>
+#include <userenv.h>
+#include <wtsapi32.h>
 #include "Clipboard.h"
 #include "Logger.h"
 #include "PlatformReal.h"
+#include <climits>
+#include <cstdint>
 #include <cstring>
+#include <new>
 #include <string>
 #include <vector>
+
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
 
 namespace osyn {
 namespace {
 
+constexpr uint64_t kMaxDibImageBytes = 256ULL * 1024ULL * 1024ULL;
+constexpr LONG kMaxDibDimension = 32768;
+
 std::wstring utf8ToWide(const std::string& s) {
-  if (s.empty()) return L"";
+  if (s.empty() || s.size() > size_t(INT_MAX)) return L"";
   int need = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
   if (need <= 0) return L"";
   std::wstring out(size_t(need), L'\0');
@@ -28,13 +42,34 @@ std::wstring utf8ToWide(const std::string& s) {
 }
 
 std::string wideToUtf8(const wchar_t* w, size_t n) {
-  if (!w || n == 0) return "";
+  if (!w || n == 0 || n > size_t(INT_MAX)) return "";
   int need = WideCharToMultiByte(CP_UTF8, 0, w, int(n), nullptr, 0, nullptr, nullptr);
   if (need <= 0) return "";
   std::string out(size_t(need), '\0');
   WideCharToMultiByte(CP_UTF8, 0, w, int(n), &out[0], need, nullptr, nullptr);
   return out;
 }
+
+struct ClipboardGuard {
+  bool open = false;
+  explicit ClipboardGuard(bool isOpen) : open(isOpen) {}
+  ~ClipboardGuard() { if (open) CloseClipboard(); }
+  ClipboardGuard(const ClipboardGuard&) = delete;
+  ClipboardGuard& operator=(const ClipboardGuard&) = delete;
+};
+
+struct GlobalLockGuard {
+  HANDLE h = nullptr;
+  const void* ptr = nullptr;
+  explicit GlobalLockGuard(HANDLE handle) : h(handle) {
+    if (h) ptr = GlobalLock(h);
+  }
+  ~GlobalLockGuard() {
+    if (ptr && h) GlobalUnlock(h);
+  }
+  GlobalLockGuard(const GlobalLockGuard&) = delete;
+  GlobalLockGuard& operator=(const GlobalLockGuard&) = delete;
+};
 
 HGLOBAL globalFromBytes(const void* data, size_t n) {
   HGLOBAL h = GlobalAlloc(GMEM_MOVEABLE, n ? n : 1);
@@ -46,13 +81,18 @@ HGLOBAL globalFromBytes(const void* data, size_t n) {
   return h;
 }
 
-bool bytesFromGlobal(HANDLE h, std::vector<uint8_t>& out) {
+bool bytesFromGlobal(HANDLE h, size_t maxBytes, std::vector<uint8_t>& out, bool& tooLarge) {
+  tooLarge = false;
   if (!h) return false;
   SIZE_T n = GlobalSize(h);
-  const void* p = GlobalLock(h);
-  if (!p) return false;
-  out.assign(static_cast<const uint8_t*>(p), static_cast<const uint8_t*>(p) + n);
-  GlobalUnlock(h);
+  if (n == 0) return false;
+  if (n > maxBytes) {
+    tooLarge = true;
+    return false;
+  }
+  GlobalLockGuard lk(h);
+  if (!lk.ptr) return false;
+  out.assign(static_cast<const uint8_t*>(lk.ptr), static_cast<const uint8_t*>(lk.ptr) + n);
   return true;
 }
 
@@ -78,6 +118,19 @@ using FnDisposeImage = int(WINAPI*)(void*);
 
 const CLSID kPngEncoder = {0x557CF406, 0x1A04, 0x11D3, {0x9A, 0x73, 0x00, 0x00, 0xF8, 0x1E, 0xF3, 0x2E}};
 
+HMODULE loadSystemGdiplus() {
+  HMODULE mod = LoadLibraryExW(L"gdiplus.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (mod) return mod;
+  // Fallback for Windows 7 without KB2533623: resolve explicit System32 absolute path.
+  wchar_t sysDir[MAX_PATH] = {};
+  UINT n = GetSystemDirectoryW(sysDir, MAX_PATH);
+  if (n > 0 && n < MAX_PATH - 16) {
+    std::wstring full = std::wstring(sysDir, n) + L"\\gdiplus.dll";
+    mod = LoadLibraryExW(full.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+  }
+  return mod;
+}
+
 struct Gdiplus {
   HMODULE dll = nullptr;
   ULONG_PTR token = 0;
@@ -91,7 +144,7 @@ struct Gdiplus {
   bool init() {
     if (ok) return true;
     if (dll) return false;
-    dll = LoadLibraryW(L"gdiplus.dll");
+    dll = loadSystemGdiplus();
     if (!dll) return false;
     auto startup = reinterpret_cast<FnStartup>(reinterpret_cast<void*>(GetProcAddress(dll, "GdiplusStartup")));
     shutdown = reinterpret_cast<FnShutdown>(reinterpret_cast<void*>(GetProcAddress(dll, "GdiplusShutdown")));
@@ -120,38 +173,46 @@ IStream* streamFromBytes(const std::vector<uint8_t>& b) {
   return s;
 }
 
-bool bytesFromStream(IStream* s, std::vector<uint8_t>& out) {
+bool bytesFromStream(IStream* s, size_t maxBytes, std::vector<uint8_t>& out) {
   HGLOBAL h = nullptr;
   if (GetHGlobalFromStream(s, &h) != S_OK) return false;
   STATSTG st{};
   if (s->Stat(&st, STATFLAG_NONAME) != S_OK) return false;
+  if (st.cbSize.QuadPart > maxBytes) return false;
   size_t n = size_t(st.cbSize.QuadPart);
-  const void* p = GlobalLock(h);
-  if (!p) return false;
-  out.assign(static_cast<const uint8_t*>(p), static_cast<const uint8_t*>(p) + n);
-  GlobalUnlock(h);
+  GlobalLockGuard lk(h);
+  if (!lk.ptr) return false;
+  out.assign(static_cast<const uint8_t*>(lk.ptr), static_cast<const uint8_t*>(lk.ptr) + n);
   return true;
 }
 
 bool dibToBmpFile(const std::vector<uint8_t>& dib, std::vector<uint8_t>& bmp) {
   if (dib.size() < sizeof(BITMAPINFOHEADER)) return false;
+  uint64_t totalFileSize = 14ULL + uint64_t(dib.size());
+  if (totalFileSize > 0xFFFFFFFFULL) return false;
   BITMAPINFOHEADER bih;
   std::memcpy(&bih, dib.data(), sizeof(bih));
   if (bih.biSize < sizeof(BITMAPINFOHEADER) || bih.biSize > dib.size()) return false;
-  size_t colors = bih.biClrUsed ? bih.biClrUsed : (bih.biBitCount <= 8 ? (size_t(1) << bih.biBitCount) : 0);
-  size_t masks = 0;
+  uint64_t colors = 0;
+  if (bih.biClrUsed != 0) {
+    if (bih.biClrUsed > 256) return false;
+    colors = bih.biClrUsed;
+  } else if (bih.biBitCount >= 1 && bih.biBitCount <= 8) {
+    colors = uint64_t(1) << bih.biBitCount;
+  }
+  uint64_t masks = 0;
   if (bih.biSize == sizeof(BITMAPINFOHEADER)) {
     if (bih.biCompression == BI_BITFIELDS) masks = 12;
     else if (bih.biCompression == 6) masks = 16;
   }
-  size_t off = 14 + bih.biSize + masks + colors * 4;
-  if (off > 14 + dib.size()) return false;
+  uint64_t off = 14ULL + uint64_t(bih.biSize) + masks + colors * 4ULL;
+  if (off > totalFileSize) return false;
   bmp.clear();
-  bmp.reserve(14 + dib.size());
+  bmp.reserve(size_t(totalFileSize));
   auto put16 = [&](uint16_t v) { bmp.push_back(uint8_t(v)); bmp.push_back(uint8_t(v >> 8)); };
   auto put32 = [&](uint32_t v) { put16(uint16_t(v)); put16(uint16_t(v >> 16)); };
   bmp.push_back('B'); bmp.push_back('M');
-  put32(uint32_t(14 + dib.size()));
+  put32(uint32_t(totalFileSize));
   put16(0); put16(0);
   put32(uint32_t(off));
   bmp.insert(bmp.end(), dib.begin(), dib.end());
@@ -166,20 +227,26 @@ bool looksLikeBmp(const std::vector<uint8_t>& b) {
 }
 
 bool isRunningAsSystem() {
-  static int cached = -1;
-  if (cached >= 0) return cached != 0;
-  cached = 0;
-  HANDLE tok = nullptr;
-  if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
-    BYTE buf[SECURITY_MAX_SID_SIZE + sizeof(TOKEN_USER)] = {};
-    DWORD len = 0;
-    if (GetTokenInformation(tok, TokenUser, buf, sizeof(buf), &len)) {
-      auto* tu = reinterpret_cast<TOKEN_USER*>(buf);
-      if (IsWellKnownSid(tu->User.Sid, WinLocalSystemSid)) cached = 1;
+  static const bool cached = []() {
+    bool isSys = false;
+    HANDLE tok = nullptr;
+    if (OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &tok)) {
+      BYTE buf[SECURITY_MAX_SID_SIZE + sizeof(TOKEN_USER)] = {};
+      DWORD len = 0;
+      if (GetTokenInformation(tok, TokenUser, buf, sizeof(buf), &len)) {
+        auto* tu = reinterpret_cast<TOKEN_USER*>(buf);
+        if (IsWellKnownSid(tu->User.Sid, WinLocalSystemSid)) isSys = true;
+      }
+      CloseHandle(tok);
     }
-    CloseHandle(tok);
-  }
-  return cached != 0;
+    return isSys;
+  }();
+  return cached;
+}
+
+bool isReparsePointPath(const std::wstring& path) {
+  DWORD attr = GetFileAttributesW(path.c_str());
+  return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0);
 }
 
 std::wstring getDesktopName(HDESK d) {
@@ -198,28 +265,93 @@ bool isDefaultInputDesktop() {
   return _wcsicmp(name.c_str(), L"Default") == 0;
 }
 
-std::string windowsClipboardReceiveRoot() {
-  if (isRunningAsSystem()) {
-    wchar_t pub[MAX_PATH] = {};
-    DWORD n = GetEnvironmentVariableW(L"PUBLIC", pub, MAX_PATH);
-    if (n > 0 && n < MAX_PATH) return wideToUtf8(pub, n) + "\\OpenSynergy-Clipboard";
-    return "C:\\Users\\Public\\OpenSynergy-Clipboard";
+// Resolve a private receive directory owned by the active console user (when running as LocalSystem)
+// instead of world-writable C:\Users\Public, rejecting any NTFS reparse points / junctions.
+std::string windowsPrivateReceiveRoot(const wchar_t* leafName, const std::string& normalFallback) {
+  if (!isRunningAsSystem()) return normalFallback;
+
+  DWORD sid = WTSGetActiveConsoleSessionId();
+  if (sid != 0xFFFFFFFFu) {
+    HANDLE userTok = nullptr;
+    if (WTSQueryUserToken(sid, &userTok)) {
+      DWORD cap = MAX_PATH;
+      std::wstring prof(cap, L'\0');
+      BOOL gotProf = GetUserProfileDirectoryW(userTok, &prof[0], &cap);
+      if (!gotProf && GetLastError() == ERROR_INSUFFICIENT_BUFFER && cap > 0 && cap <= 32768) {
+        prof.resize(cap);
+        gotProf = GetUserProfileDirectoryW(userTok, &prof[0], &cap);
+      }
+      if (gotProf) {
+        size_t nul = prof.find(L'\0');
+        if (nul != std::wstring::npos) prof.resize(nul);
+        while (!prof.empty() && (prof.back() == L'\\' || prof.back() == L'/')) prof.pop_back();
+        std::wstring pAppData = prof + L"\\AppData";
+        std::wstring pLocal = pAppData + L"\\Local";
+        std::wstring pTemp = pLocal + L"\\Temp";
+        std::wstring pTarget = pTemp + L"\\" + leafName;
+        if (!prof.empty() &&
+            !isReparsePointPath(prof) && !isReparsePointPath(pAppData) &&
+            !isReparsePointPath(pLocal) && !isReparsePointPath(pTemp) &&
+            !isReparsePointPath(pTarget)) {
+          // Briefly impersonate the logged-in console user so any newly created leaf directory
+          // inherits that user's private ACL and ownership.
+          if (ImpersonateLoggedOnUser(userTok)) {
+            CreateDirectoryW(pTemp.c_str(), nullptr);
+            CreateDirectoryW(pTarget.c_str(), nullptr);
+            RevertToSelf();
+          } else {
+            CreateDirectoryW(pTemp.c_str(), nullptr);
+            CreateDirectoryW(pTarget.c_str(), nullptr);
+          }
+          DWORD attr = GetFileAttributesW(pTarget.c_str());
+          if (attr != INVALID_FILE_ATTRIBUTES &&
+              (attr & FILE_ATTRIBUTE_DIRECTORY) != 0 &&
+              (attr & FILE_ATTRIBUTE_REPARSE_POINT) == 0) {
+            CloseHandle(userTok);
+            return wideToUtf8(pTarget.c_str(), pTarget.size());
+          }
+        }
+      }
+      CloseHandle(userTok);
+    }
   }
-  return defaultClipboardReceiveRoot();
+
+  // Fallback when no interactive user is logged in: private ProgramData subdir (never C:\Users\Public).
+  wchar_t pd[MAX_PATH] = {};
+  DWORD n = GetEnvironmentVariableW(L"ProgramData", pd, MAX_PATH);
+  std::wstring base = (n > 0 && n < MAX_PATH) ? std::wstring(pd, n) : L"C:\\ProgramData";
+  std::wstring dir = base + L"\\OpenSynergy\\" + leafName;
+  if (!isReparsePointPath(base + L"\\OpenSynergy") && !isReparsePointPath(dir)) {
+    CreateDirectoryW((base + L"\\OpenSynergy").c_str(), nullptr);
+    CreateDirectoryW(dir.c_str(), nullptr);
+    return wideToUtf8(dir.c_str(), dir.size());
+  }
+  return "";
+}
+
+std::string windowsClipboardReceiveRoot() {
+  return windowsPrivateReceiveRoot(L"OpenSynergy-Clipboard", defaultClipboardReceiveRoot());
+}
+
+std::string windowsDragReceiveRoot() {
+  return windowsPrivateReceiveRoot(L"OpenSynergy-Drop", defaultDragDropReceiveRoot());
 }
 
 struct WinClipboard : IClipboard {
   HWND hwnd = nullptr;
+  HDESK origDesk = nullptr;
   HDESK ownedDesk = nullptr;
   Gdiplus gdip;
   UINT cfPng = RegisterClipboardFormatW(L"PNG");
   UINT cfDropEffect = RegisterClipboardFormatW(L"Preferred DropEffect");
 
-  // P0 fix: if worker booted on Winlogon before user login, actively re-attach
-  // the clipboard thread to Default desktop once user logs in!
+  // If worker booted on Winlogon before user login, actively re-attach
+  // the clipboard thread to Default desktop once user logs in.
   bool ensureOnDefaultDesktop() {
     if (!isDefaultInputDesktop()) return false;
-    std::wstring cur = getDesktopName(GetThreadDesktop(GetCurrentThreadId()));
+    HDESK curDesk = GetThreadDesktop(GetCurrentThreadId());
+    if (!origDesk) origDesk = curDesk;
+    std::wstring cur = getDesktopName(curDesk);
     if (_wcsicmp(cur.c_str(), L"Default") == 0) return true;
 
     HDESK defDesk = OpenDesktopW(L"Default", 0, FALSE,
@@ -256,6 +388,7 @@ struct WinClipboard : IClipboard {
   bool openClipboard() {
     if (!ensureOnDefaultDesktop()) return false;
     ensureWindow();
+    if (!hwnd) return false;
     for (int i = 0; i < 20; ++i) {
       if (OpenClipboard(hwnd)) return true;
       Sleep(15);
@@ -264,6 +397,7 @@ struct WinClipboard : IClipboard {
   }
 
   std::string receiveRoot() const override { return windowsClipboardReceiveRoot(); }
+  std::string dragReceiveRoot() const override { return windowsDragReceiveRoot(); }
 
   uint64_t changeCount() override {
     if (!ensureOnDefaultDesktop()) return 0;
@@ -286,12 +420,15 @@ struct WinClipboard : IClipboard {
   void threadShutdown() override {
     if (hwnd) DestroyWindow(hwnd);
     hwnd = nullptr;
-    if (ownedDesk) CloseDesktop(ownedDesk);
-    ownedDesk = nullptr;
+    if (ownedDesk) {
+      if (origDesk) SetThreadDesktop(origDesk);
+      CloseDesktop(ownedDesk);
+      ownedDesk = nullptr;
+    }
     gdip.term();
   }
 
-  std::vector<uint8_t> dibToPng(const std::vector<uint8_t>& dib) {
+  std::vector<uint8_t> dibToPng(const std::vector<uint8_t>& dib, size_t maxBytes) {
     std::vector<uint8_t> bmp;
     if (!dibToBmpFile(dib, bmp)) return {};
     if (!gdip.init()) return bmp;
@@ -302,7 +439,7 @@ struct WinClipboard : IClipboard {
     if (gdip.fromStream(in, &bitmap) == 0 && bitmap) {
       IStream* out = nullptr;
       if (CreateStreamOnHGlobal(nullptr, TRUE, &out) == S_OK) {
-        if (gdip.save(bitmap, out, &kPngEncoder, nullptr) == 0) bytesFromStream(out, png);
+        if (gdip.save(bitmap, out, &kPngEncoder, nullptr) == 0) bytesFromStream(out, maxBytes, png);
         out->Release();
       }
       gdip.dispose(bitmap);
@@ -326,23 +463,35 @@ struct WinClipboard : IClipboard {
     in->Release();
     if (!hbm) return {};
     BITMAP bm{};
-    if (GetObjectW(hbm, sizeof(bm), &bm) && bm.bmWidth > 0 && bm.bmHeight > 0) {
-      BITMAPINFOHEADER bih{};
-      bih.biSize = sizeof(bih);
-      bih.biWidth = bm.bmWidth;
-      bih.biHeight = bm.bmHeight;
-      bih.biPlanes = 1;
-      bih.biBitCount = 24;
-      bih.biCompression = BI_RGB;
-      size_t stride = (size_t(bm.bmWidth) * 3 + 3) & ~size_t(3);
-      bih.biSizeImage = DWORD(stride * size_t(bm.bmHeight));
-      dib.resize(sizeof(bih) + bih.biSizeImage);
-      std::memcpy(dib.data(), &bih, sizeof(bih));
-      HDC dc = GetDC(nullptr);
-      int lines = GetDIBits(dc, hbm, 0, UINT(bm.bmHeight), dib.data() + sizeof(bih),
-                            reinterpret_cast<BITMAPINFO*>(dib.data()), DIB_RGB_COLORS);
-      ReleaseDC(nullptr, dc);
-      if (lines <= 0) dib.clear();
+    if (GetObjectW(hbm, sizeof(bm), &bm) &&
+        bm.bmWidth > 0 && bm.bmHeight > 0 &&
+        bm.bmWidth <= kMaxDibDimension && bm.bmHeight <= kMaxDibDimension) {
+      uint64_t stride64 = (uint64_t(bm.bmWidth) * 3ULL + 3ULL) & ~3ULL;
+      uint64_t imgBytes64 = stride64 * uint64_t(bm.bmHeight);
+      uint64_t total64 = uint64_t(sizeof(BITMAPINFOHEADER)) + imgBytes64;
+      if (imgBytes64 > 0 && imgBytes64 <= kMaxDibImageBytes && total64 <= SIZE_MAX) {
+        BITMAPINFOHEADER bih{};
+        bih.biSize = sizeof(bih);
+        bih.biWidth = bm.bmWidth;
+        bih.biHeight = bm.bmHeight;
+        bih.biPlanes = 1;
+        bih.biBitCount = 24;
+        bih.biCompression = BI_RGB;
+        bih.biSizeImage = DWORD(imgBytes64);
+        HDC dc = GetDC(nullptr);
+        if (dc) {
+          try {
+            dib.resize(size_t(total64));
+            std::memcpy(dib.data(), &bih, sizeof(bih));
+            int lines = GetDIBits(dc, hbm, 0, UINT(bm.bmHeight), dib.data() + sizeof(bih),
+                                  reinterpret_cast<BITMAPINFO*>(dib.data()), DIB_RGB_COLORS);
+            if (lines <= 0) dib.clear();
+          } catch (const std::bad_alloc&) {
+            dib.clear();
+          }
+          ReleaseDC(nullptr, dc);
+        }
+      }
     }
     DeleteObject(hbm);
     return dib;
@@ -354,56 +503,77 @@ struct WinClipboard : IClipboard {
     if (!ensureOnDefaultDesktop()) return false;
     std::vector<std::string> paths;
     std::vector<uint8_t> png, dib;
+    bool textTooLarge = false;
+    bool imgTooLarge = false;
     if (!openClipboard()) {
       note = "clipboard is busy (held by another application)";
       return false;
     }
-    if (allowFiles && IsClipboardFormatAvailable(CF_HDROP)) {
-      HDROP drop = static_cast<HDROP>(GetClipboardData(CF_HDROP));
-      if (drop) {
-        UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
-        for (UINT i = 0; i < count; ++i) {
-          UINT len = DragQueryFileW(drop, i, nullptr, 0);
-          std::wstring w(size_t(len) + 1, L'\0');
-          UINT got = DragQueryFileW(drop, i, &w[0], len + 1);
-          if (got) paths.push_back(wideToUtf8(w.c_str(), got));
+    try {
+      ClipboardGuard cg(true);
+      if (allowFiles && IsClipboardFormatAvailable(CF_HDROP)) {
+        HDROP drop = static_cast<HDROP>(GetClipboardData(CF_HDROP));
+        if (drop) {
+          UINT count = DragQueryFileW(drop, 0xFFFFFFFF, nullptr, 0);
+          for (UINT i = 0; i < count; ++i) {
+            UINT len = DragQueryFileW(drop, i, nullptr, 0);
+            std::wstring w(size_t(len) + 1, L'\0');
+            UINT got = DragQueryFileW(drop, i, &w[0], len + 1);
+            if (got) paths.push_back(wideToUtf8(w.c_str(), got));
+          }
         }
       }
-    }
-    if (paths.empty()) {
-      if (allowText && IsClipboardFormatAvailable(CF_UNICODETEXT)) {
-        HANDLE h = GetClipboardData(CF_UNICODETEXT);
-        const wchar_t* w = h ? static_cast<const wchar_t*>(GlobalLock(h)) : nullptr;
-        if (w) {
-          size_t cap = GlobalSize(h) / sizeof(wchar_t);
-          size_t n = 0;
-          while (n < cap && w[n]) ++n;
-          out.text = normalizeNewlinesLF(wideToUtf8(w, n));
-          GlobalUnlock(h);
+      if (paths.empty()) {
+        if (allowText && IsClipboardFormatAvailable(CF_UNICODETEXT)) {
+          HANDLE h = GetClipboardData(CF_UNICODETEXT);
+          if (h) {
+            SIZE_T rawBytes = GlobalSize(h);
+            if (rawBytes > maxBytes * 4 + 16) {
+              textTooLarge = true;
+            } else {
+              GlobalLockGuard lk(h);
+              if (lk.ptr) {
+                const wchar_t* w = static_cast<const wchar_t*>(lk.ptr);
+                size_t cap = rawBytes / sizeof(wchar_t);
+                size_t n = 0;
+                while (n < cap && w[n]) ++n;
+                out.text = normalizeNewlinesLF(wideToUtf8(w, n));
+              }
+            }
+          }
+        }
+        // Preserve image alongside text when both exist.
+        if (allowImage) {
+          // Allow uncompressed CF_DIB up to 4x maxBytes (capped at 256MB) before PNG compression.
+          size_t dibCap = std::min<size_t>(size_t(kMaxDibImageBytes),
+                                           maxBytes <= SIZE_MAX / 4 ? maxBytes * 4 : SIZE_MAX);
+          if (cfPng && IsClipboardFormatAvailable(cfPng)) {
+            bytesFromGlobal(GetClipboardData(cfPng), maxBytes, png, imgTooLarge);
+          }
+          if (png.empty() && !imgTooLarge && IsClipboardFormatAvailable(CF_DIB)) {
+            bytesFromGlobal(GetClipboardData(CF_DIB), dibCap, dib, imgTooLarge);
+          }
         }
       }
-      // P2: preserve image alongside text when both exist.
-      if (allowImage) {
-        if (cfPng && IsClipboardFormatAvailable(cfPng)) bytesFromGlobal(GetClipboardData(cfPng), png);
-        if (png.empty() && IsClipboardFormatAvailable(CF_DIB)) bytesFromGlobal(GetClipboardData(CF_DIB), dib);
-      }
+    } catch (const std::bad_alloc&) {
+      note = "clipboard memory allocation failed";
+      return false;
     }
-    CloseClipboard();
 
-    // Zero-RAM streaming: hand paths directly to ClipStreamEncoder without loading files into RAM!
+    // Zero-RAM streaming: hand paths directly to ClipStreamEncoder without loading files into RAM.
     if (!paths.empty()) {
       out.filePaths = std::move(paths);
       return true;
     }
-    if (out.text.size() > maxBytes) {
+    if (textTooLarge || out.text.size() > maxBytes) {
       note = "copied text exceeds the clipboard size limit, not synced";
       out.text.clear();
     }
     if (allowImage) {
       std::vector<uint8_t> encoded;
       if (looksLikePng(png)) encoded = std::move(png);
-      else if (!dib.empty()) encoded = dibToPng(dib);
-      if (encoded.size() > maxBytes) {
+      else if (!dib.empty()) encoded = dibToPng(dib, maxBytes);
+      if (imgTooLarge || encoded.size() > maxBytes) {
         if (out.text.empty()) note = "copied image exceeds the clipboard size limit, not synced";
       } else if (!encoded.empty() && out.text.size() + encoded.size() <= maxBytes) {
         out.image = std::move(encoded);
@@ -421,7 +591,7 @@ struct WinClipboard : IClipboard {
     std::vector<std::string> top = in.filePaths;
     if (top.empty() && !in.files.empty()) {
       std::string err;
-      materializeClipboardFiles(in.files, windowsClipboardReceiveRoot(), top, err);
+      materializeClipboardFiles(in.files, receiveRoot(), top, err);
       if (!err.empty()) note = err;
     }
     std::vector<uint8_t> dropBytes;
@@ -456,6 +626,7 @@ struct WinClipboard : IClipboard {
       note = "clipboard is busy (held by another application)";
       return false;
     }
+    ClipboardGuard cg(true);
     EmptyClipboard();
     bool ok = true;
     auto put = [&](UINT fmt, const void* data, size_t n) {
@@ -471,7 +642,6 @@ struct WinClipboard : IClipboard {
     if (!text.empty()) put(CF_UNICODETEXT, text.c_str(), (text.size() + 1) * sizeof(wchar_t));
     if (!dib.empty()) put(CF_DIB, dib.data(), dib.size());
     if (pngPtr && cfPng) put(cfPng, pngPtr->data(), pngPtr->size());
-    CloseClipboard();
     return ok;
   }
 };

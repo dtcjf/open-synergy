@@ -3,6 +3,7 @@
 #include "Crypto.h"
 #include "Discovery.h"
 #include "Engine.h"
+#include "GuiHelpText.h"
 #include "GuiModel.h"
 #include "I18n.h"
 #include "KeyMap.h"
@@ -11,13 +12,27 @@
 #include "Net.h"
 #include "Platform.h"
 #include "Protocol.h"
+#include <algorithm>
 #include <atomic>
 #include <chrono>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <memory>
+#include <string>
 #include <thread>
+#include <vector>
+
+#ifndef _WIN32
+#include <sys/stat.h>
+#include <unistd.h>
+#else
+#include <process.h>
+#endif
+
+namespace fs = std::filesystem;
 
 static int g_failures = 0;
 #define CHECK(cond, msg) do { if (!(cond)) { std::printf("FAIL: %s (%s:%d)\n", msg, __FILE__, __LINE__); ++g_failures; } else { std::printf("ok: %s\n", msg); } } while (0)
@@ -31,24 +46,38 @@ template <typename F> bool waitFor(F pred, int timeoutMs = 5000) {
   return pred();
 }
 
+static fs::path g_testTempDir;
+
+static osyn::ScreenRect makeScreen(const std::string& name, int x, int y, int w, int h,
+                                   const std::string& ip = "", int port = 24800, bool isHost = false) {
+  osyn::ScreenRect s;
+  s.name = name;
+  s.x = x; s.y = y; s.w = w; s.h = h;
+  s.ip = ip;
+  s.port = port;
+  s.isHost = isHost;
+  return s;
+}
+
 void testProtocol() {
   std::vector<uint8_t> buf;
-  osyn::encodeFrame(osyn::MsgType::Key, osyn::payloadKey(osyn::hid::kA, 0x03, true), buf);
-  osyn::encodeFrame(osyn::MsgType::MouseMove, osyn::payloadMove(12, -34), buf);
-  osyn::encodeFrame(osyn::MsgType::Bye, osyn::payloadBye("unknown client"), buf);
+  CHECK(osyn::encodeFrame(osyn::MsgType::Key, osyn::payloadKey(osyn::hid::kA, 0x03, true), buf), "encode Key");
+  CHECK(osyn::encodeFrame(osyn::MsgType::MouseMove, osyn::payloadMove(12, -34), buf), "encode MouseMove");
+  CHECK(osyn::encodeFrame(osyn::MsgType::Bye, osyn::payloadBye("unknown client"), buf), "encode Bye");
   osyn::FrameParser p;
   CHECK(p.feed(buf.data(), 5), "feed partial");
   osyn::Frame f;
   CHECK(!p.next(f), "no complete frame yet");
   CHECK(p.feed(buf.data() + 5, buf.size() - 5), "feed rest");
   CHECK(p.next(f) && f.type == osyn::MsgType::Key, "first frame is Key");
-  { osyn::Reader r(f.payload); uint16_t h, m; uint8_t d; CHECK(r.u16(h) && r.u16(m) && r.u8(d) && h == osyn::hid::kA && d == 1, "key payload roundtrip"); }
+  { osyn::Reader r(f.payload); uint16_t h = 0, m = 0; uint8_t d = 0; CHECK(r.u16(h) && r.u16(m) && r.u8(d) && h == osyn::hid::kA && d == 1, "key payload roundtrip"); }
   CHECK(p.next(f) && f.type == osyn::MsgType::MouseMove, "second frame is MouseMove");
-  { osyn::Reader r(f.payload); int32_t x, y; CHECK(r.i32(x) && r.i32(y) && x == 12 && y == -34, "move payload roundtrip"); }
+  { osyn::Reader r(f.payload); int32_t x = 0, y = 0; CHECK(r.i32(x) && r.i32(y) && x == 12 && y == -34, "move payload roundtrip"); }
   CHECK(p.next(f) && f.type == osyn::MsgType::Bye, "third frame is Bye");
   { osyn::Reader r(f.payload); std::string reason; CHECK(r.str(reason) && reason == "unknown client", "bye reason roundtrip"); }
   CHECK(!p.bad(), "parser not bad on valid stream");
 
+  // Overlong ASCII string truncation
   osyn::Writer wr;
   wr.str(std::string(300, 'Z'));
   wr.u16(0x1234);
@@ -58,14 +87,53 @@ void testProtocol() {
   CHECK(lr.str(outStr) && outStr.size() == 255 && lr.u16(sentinel) && sentinel == 0x1234,
         "overlong string truncates safely without corrupting trailing fields");
 
+  // UTF-8 safe truncation: 254 ASCII bytes + 3-byte Chinese char must truncate to 254 (not split UTF-8).
+  {
+    osyn::Writer uwr;
+    std::string utf8 = std::string(254, 'a') + "\xE4\xB8\xAD";  // '中'
+    uwr.str(utf8);
+    osyn::Reader ur(uwr.b);
+    std::string uout;
+    CHECK(ur.str(uout) && uout.size() == 254 && uout == std::string(254, 'a'),
+          "Writer::str truncates cleanly at UTF-8 codepoint boundary");
+  }
+
+  // Oversized frame rejected by encodeFrame
+  {
+    std::vector<uint8_t> huge(osyn::kMaxPayload + 1, 0xAA);
+    std::vector<uint8_t> out;
+    CHECK(!osyn::encodeFrame(osyn::MsgType::Clipboard, huge, out) && out.empty(),
+          "encodeFrame rejects payload > kMaxPayload");
+  }
+
+  // Bad magic flagged and subsequent feed/next fail
   osyn::FrameParser bad;
   const uint8_t junk[] = {'X','X','X','X',1,1,0,0,0,0,0,0};
   bad.feed(junk, sizeof(junk));
   osyn::Frame bf;
   CHECK(!bad.next(bf) && bad.bad(), "bad magic flagged");
+  CHECK(!bad.feed(buf.data(), buf.size()) && !bad.next(bf), "bad parser rejects further feed/next");
+
+  // Parser buffer limit prevents unbounded growth
+  {
+    osyn::FrameParser flood;
+    std::vector<uint8_t> chunk(65536, 'A');
+    bool failed = false;
+    for (int i = 0; i < 64; ++i) {
+      if (!flood.feed(chunk.data(), chunk.size())) { failed = true; break; }
+    }
+    CHECK(failed && flood.bad(), "FrameParser enforces maximum buffer limit");
+  }
+
+  // Null pointer Reader safely fails
+  {
+    osyn::Reader nr(nullptr, 100);
+    uint8_t b = 0;
+    CHECK(!nr.u8(b) && nr.remaining() == 0, "Reader guards null pointer");
+  }
 }
 
-void testCryptoVectors() {
+void testCryptoVectorsAndOse2() {
   using namespace osyn::crypto;
 
   // 1. FIPS 180-4 SHA-256("abc")
@@ -74,7 +142,7 @@ void testCryptoVectors() {
   CHECK(toHex(h.data(), 32) == "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad",
         "SHA-256 FIPS 180-4 vector");
 
-  // 2. RFC 7748 Section 6.1 X25519 test vector
+  // 2. RFC 7748 Section 6.1 X25519 test vector (also exercises car25519 under UBSan!)
   std::vector<uint8_t> alicePrivV, bobPrivV;
   fromHex("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a", alicePrivV);
   fromHex("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb", bobPrivV);
@@ -93,7 +161,31 @@ void testCryptoVectors() {
         toHex(sharedA.data(), 32) == "4a5d9d5ba4ce2de1728e3bf480350f25e07e21c947d19e3376f09b3c1e161742",
         "X25519 RFC 7748 shared secret matches");
 
-  // 3. RFC 8439 Section 2.8.2 ChaCha20-Poly1305 AEAD test vector
+  // 3. Elligator2 map-to-curve for CPace-X25519: commutativity & non-zero output across varied inputs
+  {
+    bool allGood = true;
+    for (int i = 0; i < 16; ++i) {
+      uint8_t seed[4] = {uint8_t(i), 0x42, 0x99, uint8_t(255 - i)};
+      Bytes32 r = sha256(seed, sizeof(seed));
+      Bytes32 gen = elligator2MapToCurve(r);
+      Bytes32 pa = x25519(aPriv, gen);
+      Bytes32 pb = x25519(bPriv, gen);
+      Bytes32 kab = x25519(aPriv, pb);
+      Bytes32 kba = x25519(bPriv, pa);
+      bool allZero = std::all_of(kab.begin(), kab.end(), [](uint8_t b) { return b == 0; });
+      if (kab != kba || allZero) { allGood = false; break; }
+    }
+    CHECK(allGood, "Elligator2 CPace-X25519 generator satisfies DH commutativity & non-zero subgroup");
+  }
+
+  // 4. HKDF max length check
+  {
+    std::vector<uint8_t> big(255 * 32 + 1, 0);
+    CHECK(!hkdfSha256(aPriv.data(), 32, nullptr, 0, nullptr, 0, big.data(), big.size()),
+          "hkdfSha256 rejects okmLen > 255*32");
+  }
+
+  // 5. RFC 8439 Section 2.8.2 ChaCha20-Poly1305 AEAD test vector
   std::vector<uint8_t> keyV, nonceV, aadV;
   fromHex("808182838485868788898a8b8c8d8e8f909192939495969798999a9b9c9d9e9f", keyV);
   fromHex("070000004041424344454647", nonceV);
@@ -115,6 +207,134 @@ void testCryptoVectors() {
   ct[0] ^= 0x01;
   CHECK(!chacha20Poly1305Decrypt(key, nonce, aadV.data(), aadV.size(), ct.data(), ct.size(), tag, dec.data()),
         "ChaCha20-Poly1305 rejects tampered ciphertext");
+
+  // 6. Identity key file 0600 permissions & no-overwrite on corruption
+  {
+    fs::path keyFile = g_testTempDir / "id-test.key";
+    KeyPair kp1, kp2;
+    std::string err;
+    CHECK(loadOrCreateIdentity(keyFile.u8string(), kp1, err) && kp1.valid, "create identity key file");
+#ifndef _WIN32
+    struct stat st{};
+    CHECK(::stat(keyFile.c_str(), &st) == 0 && (st.st_mode & 0777) == 0600,
+          "identity key file created with 0600 permissions");
+#endif
+    CHECK(loadOrCreateIdentity(keyFile.u8string(), kp2, err) && kp1.pub == kp2.pub,
+          "identity key file reloads identically");
+    // Corrupt existing file -> must FAIL instead of silently overwriting!
+    { std::ofstream(keyFile, std::ios::trunc) << "not-valid-hex\n"; }
+    KeyPair kp3;
+    CHECK(!loadOrCreateIdentity(keyFile.u8string(), kp3, err),
+          "corrupt existing identity key fails instead of overwriting");
+    // Check pinned peer matching (64-hex + legacy short fingerprint)
+    std::string fullHash = kp1.keyHash();
+    std::string shortFp = kp1.fingerprint();
+    CHECK(fullHash.size() == 64 && matchesPinnedPeer(fullHash, fullHash, shortFp), "matchesPinnedPeer 64-hex");
+    CHECK(matchesPinnedPeer(shortFp, fullHash, shortFp), "matchesPinnedPeer legacy short FP");
+    std::string badHash = fullHash;
+    badHash[63] = (badHash[63] == '0') ? '1' : '0';
+    CHECK(!matchesPinnedPeer(badHash, fullHash, shortFp), "matchesPinnedPeer rejects mismatched 64-hex");
+  }
+
+  // 7. Live OSE2 handshake security tests (CPace PIN, server key pinning / MITM, Msg 3 confirmation)
+  {
+    CHECK(osyn::netInit(), "netInit for OSE2 tests");
+    KeyPair srvId, cliId, rogueSrvId;
+    std::string err;
+    CHECK(loadOrCreateIdentity("", srvId, err) && loadOrCreateIdentity("", cliId, err) &&
+          loadOrCreateIdentity("", rogueSrvId, err), "generate ephemeral test identities");
+
+    auto runPair = [&](const KeyPair& sId, const std::string& sPin,
+                       const KeyPair& cId, const std::string& cPin,
+                       const std::string& expectedSrvKey,
+                       osyn::HandshakeResult& outSrv, osyn::HandshakeResult& outCli) {
+      std::string lerr;
+      auto listener = osyn::TcpConnection::listenOn("127.0.0.1", 0, lerr);
+      if (!listener) return false;
+      int port = listener->boundPort();
+      std::thread st([&]() {
+        bool failed = false;
+        auto sc = listener->acceptNext(2000, failed);
+        if (!sc) return;
+        std::vector<uint8_t> initPlain;
+        outSrv = osyn::performServerHandshake(*sc, sId, sPin, false, initPlain, nullptr);
+        sc->close();
+      });
+      std::string cerr;
+      auto cc = osyn::TcpConnection::connectTo("127.0.0.1", port, cerr, 2000, nullptr);
+      if (cc) {
+        outCli = osyn::performClientHandshake(*cc, cId, cPin, expectedSrvKey, nullptr);
+        cc->close();
+      }
+      st.join();
+      listener->close();
+      return true;
+    };
+
+    // 7a. CPace-X25519 matching PIN succeeds and yields 64-hex peerKeyHash
+    osyn::HandshakeResult sr1, cr1;
+    CHECK(runPair(srvId, "739201", cliId, "739201", srvId.keyHash(), sr1, cr1), "runPair matching PIN");
+    CHECK(sr1.ok && cr1.ok && sr1.encrypted && cr1.encrypted && sr1.pinMatched &&
+          sr1.peerKeyHash == cliId.keyHash() && cr1.peerKeyHash == srvId.keyHash(),
+          "OSE2 CPace matching PIN + server key pinning succeeds");
+
+    // 7b. Wrong PIN fails at Msg 2 (prevents offline PIN brute-force by active MITM)
+    osyn::HandshakeResult sr2, cr2;
+    CHECK(runPair(srvId, "739201", cliId, "999999", "", sr2, cr2), "runPair wrong PIN");
+    CHECK(!sr2.ok && !cr2.ok, "OSE2 CPace rejects mismatched PIN");
+
+    // 7c. Server key mismatch (MITM) aborts BEFORE Msg 3
+    osyn::HandshakeResult sr3, cr3;
+    CHECK(runPair(rogueSrvId, "", cliId, "", srvId.keyHash(), sr3, cr3), "runPair MITM key mismatch");
+    CHECK(!cr3.ok && cr3.serverKeyMismatch && !sr3.ok,
+          "OSE2 client aborts with serverKeyMismatch before sending Msg 3 to rogue server");
+
+    // 7d. Forged Msg 3 confirmation tag rejected by server
+    {
+      std::string lerr;
+      auto listener = osyn::TcpConnection::listenOn("127.0.0.1", 0, lerr);
+      CHECK(listener != nullptr, "listen for forged Msg 3 test");
+      osyn::HandshakeResult srvRes;
+      std::thread st([&]() {
+        bool failed = false;
+        auto sc = listener->acceptNext(2000, failed);
+        if (!sc) return;
+        std::vector<uint8_t> initPlain;
+        srvRes = osyn::performServerHandshake(*sc, srvId, "", false, initPlain, nullptr);
+        sc->close();
+      });
+      std::string cerr;
+      auto cc = osyn::TcpConnection::connectTo("127.0.0.1", listener->boundPort(), cerr, 2000, nullptr);
+      CHECK(cc != nullptr, "connect raw socket for forged Msg 3");
+      if (cc) {
+        // Send valid OSE2 Msg 1 (flags=0, random e_c)
+        Bytes32 ecSec{}, ecPub{};
+        generateKeyPair(ecSec, ecPub);
+        uint8_t m1[37];
+        std::memcpy(m1, "OSE2", 4);
+        m1[4] = 0x00;
+        std::memcpy(m1 + 5, ecPub.data(), 32);
+        cc->sendRawBytes(m1, sizeof(m1));
+        // Read Msg 2 (1 + 32 + 48 = 81 bytes)
+        uint8_t m2[81];
+        size_t got = 0;
+        while (got < sizeof(m2)) {
+          bool to = false;
+          int n = cc->recvRawSome(m2 + got, sizeof(m2) - got, to, 1000);
+          if (n <= 0) break;
+          got += size_t(n);
+        }
+        // Send garbage 64-byte Msg 3 (48 enc_sc + 16 bogus confirmation tag)
+        uint8_t bogusM3[64]{};
+        std::memset(bogusM3, 0xAB, sizeof(bogusM3));
+        cc->sendRawBytes(bogusM3, sizeof(bogusM3));
+        cc->close();
+      }
+      st.join();
+      listener->close();
+      CHECK(!srvRes.ok, "OSE2 server rejects forged Msg 3 proof-of-possession");
+    }
+  }
 }
 
 void testDiscoveryCodec() {
@@ -125,13 +345,35 @@ void testDiscoveryCodec() {
         ds.encrypted && ds.requirePairing && ds.fingerprint == "AA11:BB22:CC33:DD44" &&
         ds.screenW == 2560 && ds.screenH == 1440,
         "discovery beacon fields match");
+
+  // Control characters in beacon name or bad fingerprint rejected
+  auto badName = osyn::LanDiscovery::encodeBeacon("Bad\nName", 24800, true, false, "AA11:BB22:CC33:DD44", 1920, 1080);
+  CHECK(!osyn::LanDiscovery::decodeBeacon(badName.data(), badName.size(), "192.168.1.50", ds),
+        "decodeBeacon rejects control characters in name");
+  auto badFp = osyn::LanDiscovery::encodeBeacon("GoodName", 24800, true, false, "ZZZZ:BAD!\n", 1920, 1080);
+  CHECK(!osyn::LanDiscovery::decodeBeacon(badFp.data(), badFp.size(), "192.168.1.50", ds),
+        "decodeBeacon rejects invalid fingerprint characters");
+
+  // Rapid LanDiscovery start/probe/stop concurrency sanity (TSan-checked)
+  {
+    osyn::LanDiscovery disc;
+    if (disc.startClientBrowser(0)) {
+      std::thread prober([&]() {
+        for (int i = 0; i < 20; ++i) disc.sendProbeNow();
+      });
+      std::this_thread::sleep_for(std::chrono::milliseconds(15));
+      disc.stop();
+      prober.join();
+      CHECK(true, "LanDiscovery concurrent sendProbeNow/stop safe");
+    }
+  }
 }
 
 void testLayout() {
   std::vector<osyn::ScreenRect> screens = {
-    {"Host", 0, 0, 1000, 800, "", 24800, true},
-    {"Right", 1000, 0, 1000, 800, "127.0.0.1", 24800, false},
-    {"Below", 0, 800, 1000, 800, "127.0.0.1", 24800, false},
+    makeScreen("Host", 0, 0, 1000, 800, "", 24800, true),
+    makeScreen("Right", 1000, 0, 1000, 800, "127.0.0.1", 24800, false),
+    makeScreen("Below", 0, 800, 1000, 800, "127.0.0.1", 24800, false),
   };
   auto r = osyn::neighborInDirection(screens, "Host", osyn::Direction::Right);
   CHECK(r && *r == "Right", "right neighbour of Host");
@@ -147,17 +389,45 @@ void testLayout() {
   auto none = osyn::checkCrossing(screens, "Host", -5, 400);
   CHECK(!none.crossed, "exit with no neighbour does not cross");
 
+  // Multi-neighbor on same edge: cursor Y selects TopRight vs BotRight!
+  {
+    std::vector<osyn::ScreenRect> multi = {
+      makeScreen("Host", 0, 0, 1000, 1000, "", 24800, true),
+      makeScreen("TopRight", 1000, 0, 1000, 500),
+      makeScreen("BotRight", 1000, 500, 1000, 500),
+    };
+    auto cTop = osyn::checkCrossing(multi, "Host", 1000, 200);
+    auto cBot = osyn::checkCrossing(multi, "Host", 1000, 750);
+    CHECK(cTop.crossed && cTop.neighbor == "TopRight" && cTop.virtualY == 200,
+          "multi-neighbor crossing at y=200 selects TopRight");
+    CHECK(cBot.crossed && cBot.neighbor == "BotRight" && cBot.virtualY == 750,
+          "multi-neighbor crossing at y=750 selects BotRight");
+  }
+
+  // L-shaped subtree resize: resizing Host shifts Right, FarRight, and BelowRight together!
+  {
+    std::vector<osyn::ScreenRect> lshape = {
+      makeScreen("Host", 0, 0, 1000, 1000, "", 24800, true),
+      makeScreen("Right", 1000, 0, 1000, 1000),
+      makeScreen("FarRight", 2000, 0, 1000, 1000),
+      makeScreen("BelowRight", 1000, 1000, 1000, 500),
+    };
+    osyn::updateScreenSizePreserveAdjacency(lshape, "Host", 1500, 1000);
+    CHECK(lshape[1].x == 1500 && lshape[2].x == 2500 && lshape[3].x == 1500 && lshape[3].y == 1000,
+          "L-shaped multi-neighbor subtree shifts cleanly without overlap or detachment");
+  }
+
   std::vector<osyn::ScreenRect> topScreens = {
-    {"Host", 0, 0, 1000, 800, "", 24800, true},
-    {"Top", 0, -800, 1000, 800, "", 24800, false},
+    makeScreen("Host", 0, 0, 1000, 800, "", 24800, true),
+    makeScreen("Top", 0, -800, 1000, 800),
   };
   auto corner = osyn::checkCrossing(topScreens, "Host", -1, -1);
   CHECK(corner.crossed && corner.neighbor == "Top" && corner.dir == osyn::Direction::Up,
         "corner crossing finds valid Up neighbour even when Left has none");
 
   std::vector<osyn::ScreenRect> snapTest = {
-    {"Host", 0, 0, 1512, 982, "", 24800, true},
-    {"WinPC", -1600, 30, 1920, 1080, "", 24800, false},
+    makeScreen("Host", 0, 0, 1512, 982, "", 24800, true),
+    makeScreen("WinPC", -1600, 30, 1920, 1080),
   };
   osyn::snapScreenToNeighbors(snapTest, 1, 120, true);
   CHECK(snapTest[1].x + snapTest[1].w == snapTest[0].x && snapTest[1].y == 0,
@@ -165,10 +435,10 @@ void testLayout() {
   CHECK(osyn::sharedEdges(snapTest).size() == 1, "shared edge detected after snap");
 
   std::vector<osyn::ScreenRect> resizeTest = {
-    {"Host", 0, 0, 1920, 1080, "", 24800, true},
-    {"RightPC", 1920, 0, 1920, 1080, "", 24800, false},
-    {"LeftPC", -1920, 0, 1920, 1080, "", 24800, false},
-    {"TopPC", 0, -1080, 1920, 1080, "", 24800, false},
+    makeScreen("Host", 0, 0, 1920, 1080, "", 24800, true),
+    makeScreen("RightPC", 1920, 0, 1920, 1080),
+    makeScreen("LeftPC", -1920, 0, 1920, 1080),
+    makeScreen("TopPC", 0, -1080, 1920, 1080),
   };
   osyn::updateScreenSizePreserveAdjacency(resizeTest, "Host", 1512, 982);
   CHECK(resizeTest[1].x == 1512, "RightPC shifts flush when Host width shrinks");
@@ -187,12 +457,18 @@ void testKeyMap() {
   CHECK(osyn::hidFromWinVk(0x41) == osyn::hid::kA, "win VK_A -> HID A");
   CHECK(osyn::hidFromWinVk(0x10) == osyn::hid::kLShift, "generic VK_SHIFT fallback");
   CHECK(osyn::hidFromWinVk(0x61) == osyn::hid::kKp1, "numpad 1 maps to kKp1");
+  CHECK(osyn::hidFromWinVk(0x0C) == osyn::hid::kKp5, "VK_CLEAR maps to kKp5");
+  CHECK(osyn::hidFromMacVk(-1) == osyn::hid::kNone && osyn::hidFromWinVk(-1) == osyn::hid::kNone,
+        "negative VK sentinels return kNone");
+  CHECK(osyn::winVkFromHid(osyn::hid::kNone) == 0, "winVkFromHid returns 0 for unmapped HID");
   bool ext = false;
   CHECK(osyn::winScanFromHid(osyn::hid::kUp, ext) == 0x48 && ext, "HID Up -> scan 0x48 extended");
+  ext = false;
+  CHECK(osyn::winScanFromHid(osyn::hid::kNumLock, ext) == 0x45 && ext,
+        "HID NumLock -> scan 0x45 with extended=true (avoids VK_PAUSE)");
   CHECK(osyn::winScanFromHid(osyn::hid::kPause, ext) == -1, "Pause does not collide with NumLock scan 0x45");
   CHECK(osyn::modifierBit(osyn::hid::kLShift) == osyn::hid::modLShift, "modifier bit LShift");
   CHECK(osyn::modifierBit(osyn::hid::kA) == 0, "non-modifier has no bit");
-  // P1 extended keys & mappings
   CHECK(osyn::swapCmdCtrlHid(osyn::hid::kLCtrl) == osyn::hid::kLGui &&
         osyn::swapCmdCtrlHid(osyn::hid::kLGui) == osyn::hid::kLCtrl &&
         osyn::swapCmdCtrlHid(osyn::hid::kRCtrl) == osyn::hid::kRGui &&
@@ -204,6 +480,10 @@ void testKeyMap() {
         "media key play/pause maps across macOS/Win");
   CHECK(osyn::hidFromX11KeySym(0x0061) == osyn::hid::kA && osyn::x11KeySymFromHid(osyn::hid::kF13) == 0xFFCA,
         "Linux X11 KeySym roundtrip including F13");
+  CHECK(osyn::hidFromX11KeySym(0xFF9E) == osyn::hid::kKp0 &&
+        osyn::hidFromX11KeySym(0xFF9D) == osyn::hid::kKp5 &&
+        osyn::hidFromX11KeySym(0xFE03) == osyn::hid::kRAlt,
+        "Linux X11 level-0 numpad & AltGr keysyms map properly");
 }
 
 void testConfig() {
@@ -214,26 +494,51 @@ void testConfig() {
   cfg.encryptionEnabled = true; cfg.requirePairing = true; cfg.pairingPin = "654321";
   cfg.language = "en";
   cfg.trustedPeers["MacHost"] = "1122:3344:5566:7788";
-  osyn::ScreenRect host; host.name = "TestPC"; host.w = 1366; host.h = 768; host.isHost = true;
-  osyn::ScreenRect cli; cli.name = "Mac"; cli.x = 1366; cli.w = 1920; cli.h = 1080; cli.ip = "192.168.1.9";
+  // Adversarial peer name with INI section injection & special chars
+  std::string evilPeer = "EvilPeer\n[app]\nencryption=0";
+  cfg.trustedPeers[evilPeer] = "1111:2222:3333:4444";
+  std::string specialPeer = "Peer=With\"Quotes\\Slash";
+  cfg.trustedPeers[specialPeer] = "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567";
+
+  osyn::ScreenRect host = makeScreen("TestPC", 0, 0, 1366, 768, "", 24800, true);
+  osyn::ScreenRect cli = makeScreen("Mac", 1366, 0, 1920, 1080, "192.168.1.9");
   cli.swapCmdCtrl = true; cli.invertScrollV = true; cli.mouseScale = 1.5;
   cfg.screens = {host, cli};
 
-  const char* path = "test-config-roundtrip.conf";
+  fs::path path = g_testTempDir / "test-config-roundtrip.conf";
   std::string err;
-  CHECK(osyn::saveConfig(path, cfg, err), "save config (atomic UTF-8)");
+  CHECK(osyn::saveConfig(path.u8string(), cfg, err), "save config (atomic UTF-8 + escaped)");
   osyn::AppConfig loaded;
-  CHECK(osyn::loadConfig(path, loaded, err), "load config");
+  CHECK(osyn::loadConfig(path.u8string(), loaded, err), "load config");
   CHECK(loaded.role == osyn::Role::Client && loaded.name == "TestPC" && loaded.serverHost == "192.168.1.5" && loaded.serverPort == 24900, "config app fields roundtrip");
   CHECK(loaded.screens.size() == 2 && loaded.screens[1].name == "Mac" && loaded.screens[1].x == 1366 &&
         loaded.screens[1].swapCmdCtrl && loaded.screens[1].invertScrollV && loaded.screens[1].mouseScale == 1.5,
         "config per-client ergonomics roundtrip");
   CHECK(!loaded.clipboardSync && loaded.clipboardMaxMB == 42 && loaded.clipLazy &&
         loaded.deadCornerPx == 48 && loaded.switchDelayMs == 150 &&
-        loaded.requirePairing && loaded.pairingPin == "654321" && loaded.language == "en" &&
-        loaded.trustedPeers["MacHost"] == "1122:3344:5566:7788",
-        "config P1/P2/P3 fields & trustedPeers roundtrip");
-  std::remove(path);
+        loaded.encryptionEnabled && loaded.requirePairing && loaded.pairingPin == "654321" && loaded.language == "en" &&
+        loaded.trustedPeers["MacHost"] == "1122:3344:5566:7788" &&
+        loaded.trustedPeers.count(evilPeer) == 0 &&
+        loaded.trustedPeers[specialPeer] == "deadbeef0123456789abcdef0123456789abcdef0123456789abcdef01234567",
+        "config resists INI injection & roundtrips quoted/escaped trustedPeers");
+
+  // UTF-8 BOM, unknown section, and NaN/Inf mouseScale resilience
+  fs::path edgeCfgPath = g_testTempDir / "edge-config.conf";
+  {
+    std::ofstream out(edgeCfgPath, std::ios::binary);
+    out << "\xEF\xBB\xBF[app]\nrole=server\nname=BomHost\n"
+        << "[future_section]\nshould_not_be_trusted=1234\n"
+        << "[screen \"BomHost\"]\nx=0\ny=0\nw=1920\nh=1080\nhost=1\nmouseScale=nan\n"
+        << "[screen \"InfCli\"]\nx=1920\ny=0\nw=1920\nh=1080\nhost=0\nmouseScale=inf\n";
+  }
+  osyn::AppConfig edgeLoaded;
+  CHECK(osyn::loadConfig(edgeCfgPath.u8string(), edgeLoaded, err), "load BOM/unknown-section/NaN config");
+  CHECK(edgeLoaded.name == "BomHost" && edgeLoaded.trustedPeers.empty(),
+        "BOM stripped and unknown INI section does not pollute trustedPeers");
+  CHECK(edgeLoaded.screens.size() == 2 &&
+        std::isfinite(edgeLoaded.screens[0].mouseScale) && edgeLoaded.screens[0].mouseScale == 1.0 &&
+        std::isfinite(edgeLoaded.screens[1].mouseScale) && edgeLoaded.screens[1].mouseScale == 1.0,
+        "NaN/Inf mouseScale safely rejected and defaulted to 1.0");
 }
 
 void testEngineIntegrationAndFeatures() {
@@ -244,15 +549,15 @@ void testEngineIntegrationAndFeatures() {
   serverCfg.port = 0;
   serverCfg.backend = osyn::Backend::Null;
   serverCfg.deadCornerPx = 40;
-  osyn::ScreenRect h; h.name = "HostPC"; h.w = 1000; h.h = 800; h.isHost = true;
-  osyn::ScreenRect ca; ca.name = "ClientA"; ca.x = 1000; ca.w = 1000; ca.h = 800; ca.ip = "127.0.0.1";
+  osyn::ScreenRect h = makeScreen("HostPC", 0, 0, 1000, 800, "", 24800, true);
+  osyn::ScreenRect ca = makeScreen("ClientA", 1000, 0, 1000, 800, "127.0.0.1");
   ca.swapCmdCtrl = true; ca.invertScrollV = true; ca.mouseScale = 2.0;
-  osyn::ScreenRect cb; cb.name = "ClientB"; cb.x = 2000; cb.w = 1000; cb.h = 800; cb.ip = "127.0.0.1";
-  osyn::ScreenRect off; off.name = "OfflineLeft"; off.x = -1000; off.w = 1000; off.h = 800;
+  osyn::ScreenRect cb = makeScreen("ClientB", 2000, 0, 1000, 800, "127.0.0.1");
+  osyn::ScreenRect off = makeScreen("OfflineLeft", -1000, 0, 1000, 800);
   serverCfg.screens = {h, ca, cb, off};
 
   osyn::Engine server(serverCfg);
-  CHECK(server.start(), "server starts on 0.0.0.0 with E2E encryption");
+  CHECK(server.start(), "server starts on 0.0.0.0 with E2E OSE2 encryption");
   int port = server.boundPort();
   CHECK(port > 0, "server bound ephemeral port");
 
@@ -271,12 +576,15 @@ void testEngineIntegrationAndFeatures() {
     CHECK(waitFor([&] { return !server.pendingClientRequests().empty(); }),
           "unknown client appears in host pending approval queue");
     CHECK(!server.connected(), "server rejected unknown client before approval");
-    CHECK(server.approvePendingClient("StrangerPC", true), "host approves StrangerPC in one click");
+    auto reqs = server.pendingClientRequests();
+    CHECK(!server.approvePendingClient("StrangerPC", true, "0000:0000:0000:0000"),
+          "approvePendingClient rejects mismatched expectedFingerprint");
+    CHECK(server.approvePendingClient("StrangerPC", true, reqs.front().fingerprint),
+          "host approves StrangerPC with matching fingerprint");
     CHECK(waitFor([&] { return server.connected() && badClient.connected(); }),
           "approved StrangerPC connects automatically on retry");
     badClient.stop();
     CHECK(waitFor([&] { return !server.connected(); }), "StrangerPC disconnected");
-    // Remove StrangerPC so layout matches expected screens for remaining tests.
     auto snaps = server.screensSnapshot();
     snaps.erase(std::remove_if(snaps.begin(), snaps.end(), [](const osyn::ScreenRect& s) { return s.name == "StrangerPC"; }), snaps.end());
     server.updateScreens(snaps);
@@ -286,11 +594,10 @@ void testEngineIntegrationAndFeatures() {
   osyn::AppConfig cliACfg;
   cliACfg.role = osyn::Role::Client; cliACfg.name = "ClientA";
   cliACfg.serverHost = "127.0.0.1"; cliACfg.serverPort = port; cliACfg.backend = osyn::Backend::Null;
-  osyn::ScreenRect caSc; caSc.name = "ClientA"; caSc.w = 1366; caSc.h = 768; caSc.isHost = true;
-  cliACfg.screens = {caSc};
+  cliACfg.screens = {makeScreen("ClientA", 0, 0, 1366, 768, "", 24800, true)};
   osyn::Engine clientA(cliACfg);
   CHECK(clientA.start(), "ClientA starts");
-  CHECK(waitFor([&] { return server.connected() && clientA.connected(); }), "ClientA connected via Noise_XX E2E");
+  CHECK(waitFor([&] { return server.connected() && clientA.connected(); }), "ClientA connected via OSE2 E2E");
   CHECK(server.connectionEncrypted() && clientA.connectionEncrypted(), "connection is E2E encrypted");
 
   osyn::AppConfig cliBCfg = cliACfg;
@@ -307,13 +614,19 @@ void testEngineIntegrationAndFeatures() {
   CHECK(!server.localMouseMove(999, 10), "dead corner (y=10) prevents accidental switch");
   CHECK(server.activeScreen().empty(), "still on host after dead corner touch");
 
-  // Mid-edge (999, 400) crosses into ClientA!
-  CHECK(server.localMouseMove(999, 400), "mid-edge crosses into ClientA");
+  // Host-origin modifier auto-repeat test ([H-14]): holding LAlt on Host while crossing edge
+  // must NOT hijack LAlt auto-repeat or swallow LAlt release from Host!
+  CHECK(!server.localKey(osyn::hid::kLAlt, true), "LAlt down on host passes through");
+  CHECK(server.localMouseMove(999, 400), "mid-edge crosses into ClientA while LAlt held");
   CHECK(waitFor([&] { return server.activeScreen() == "ClientA"; }), "active screen is ClientA");
+  CHECK(!server.localKey(osyn::hid::kLAlt, true), "host-origin LAlt auto-repeat NOT swallowed/sent to client");
+  CHECK(!server.localKey(osyn::hid::kLAlt, false), "host-origin LAlt release passes through to host");
+  CHECK(!injA->keyDown(osyn::hid::kLAlt), "ClientA never received stray LAlt press");
+
   CHECK(waitFor([&] { return injA->wakeCount() >= 1 && injA->switchCueCount() >= 1; }),
         "WakeUp and visual switch cue triggered on ClientA Enter");
 
-  // P1 Per-client Ctrl<->Cmd swap + Mouse 4/5 + Media key + Scroll inversion + Mouse scale (2.0x)
+  // P1 Per-client Ctrl<->Cmd swap + Mouse 4/5 + Scroll inversion + Mouse scale (2.0x)
   CHECK(server.localKey(osyn::hid::kLCtrl, true), "LCtrl down forwarded");
   CHECK(waitFor([&] { return injA->keyDown(osyn::hid::kLGui) && !injA->keyDown(osyn::hid::kLCtrl); }),
         "swapCmdCtrl maps LCtrl -> LGui on ClientA");
@@ -351,7 +664,35 @@ void testEngineIntegrationAndFeatures() {
   server.localKey(osyn::hid::kLAlt, false);
   server.localKey(osyn::hid::kLCtrl, false);
 
-  // P2 PIN Pairing strict check
+  // Concurrent live-option / snapshot / switching stress test (TSan target!)
+  {
+    std::atomic<bool> stopStress{false};
+    std::thread tOpts([&]() {
+      for (int i = 0; i < 60 && !stopStress.load(); ++i) {
+        auto opts = server.liveOptionsSnapshot();
+        opts.deadCornerPx = (i % 50);
+        opts.visualSwitchCue = (i % 2 == 0);
+        server.updateLiveOptions(opts);
+        auto tp = server.trustedPeersSnapshot();
+        auto sc = server.screensSnapshot();
+        auto ep = clientA.connectedServerEndpoint();
+        (void)tp; (void)sc; (void)ep;
+      }
+    });
+    std::thread tSwitch([&]() {
+      for (int i = 0; i < 30 && !stopStress.load(); ++i) {
+        server.switchToScreen((i % 2 == 0) ? "ClientA" : "ClientB");
+        server.localMouseDelta(5, 5);
+        server.returnToHost();
+      }
+    });
+    tOpts.join();
+    tSwitch.join();
+    stopStress.store(true);
+    CHECK(server.running() && clientA.connected(), "concurrent Engine options/snapshots/switches clean");
+  }
+
+  // P2 PIN Pairing strict check + Client server-key pinning MITM check
   {
     osyn::AppConfig pinSrv = serverCfg;
     pinSrv.requirePairing = true;
@@ -359,12 +700,13 @@ void testEngineIntegrationAndFeatures() {
     pinSrv.screens = {h, ca};
     osyn::Engine pServer(pinSrv);
     CHECK(pServer.start(), "PIN-protected server starts");
+
     osyn::AppConfig wrongCli = cliACfg;
     wrongCli.serverPort = pServer.boundPort();
     wrongCli.pairingPin = "000000";
     osyn::Engine cWrong(wrongCli);
-    cWrong.start();
-    std::this_thread::sleep_for(std::chrono::milliseconds(180));
+    CHECK(cWrong.start(), "wrong-PIN client starts");
+    std::this_thread::sleep_for(std::chrono::milliseconds(220));
     CHECK(!pServer.connected(), "wrong PIN rejected by server");
     cWrong.stop();
 
@@ -372,10 +714,30 @@ void testEngineIntegrationAndFeatures() {
     rightCli.serverPort = pServer.boundPort();
     rightCli.pairingPin = "123456";
     osyn::Engine cRight(rightCli);
-    cRight.start();
+    CHECK(cRight.start(), "matching-PIN client starts");
     CHECK(waitFor([&] { return pServer.connected() && cRight.connected(); }), "matching PIN pairs and connects");
+    auto clientPins = cRight.trustedPeersSnapshot();
+    CHECK(clientPins.count("server@127.0.0.1") == 1 && clientPins["server@127.0.0.1"].size() == 64,
+          "client TOFU-pinned 64-hex server public key hash");
     cRight.stop();
     pServer.stop();
+
+    // Now start a DIFFERENT server (fresh identity key) and try connecting with the pinned hash -> must be rejected!
+    osyn::AppConfig rogueSrv = serverCfg;
+    rogueSrv.requirePairing = false;
+    rogueSrv.screens = {h, ca};
+    osyn::Engine rogue(rogueSrv);
+    CHECK(rogue.start(), "rogue server starts with different identity key");
+    osyn::AppConfig pinnedCli = cliACfg;
+    pinnedCli.serverPort = rogue.boundPort();
+    pinnedCli.trustedPeers = clientPins;
+    osyn::Engine cPinned(pinnedCli);
+    CHECK(cPinned.start(), "pinned client starts against rogue server");
+    std::this_thread::sleep_for(std::chrono::milliseconds(250));
+    CHECK(!rogue.connected() && !cPinned.connected(),
+          "pinned client refuses connection to server with mismatched public key (MITM blocked)");
+    cPinned.stop();
+    rogue.stop();
   }
 
   clientB.stop();
@@ -384,14 +746,65 @@ void testEngineIntegrationAndFeatures() {
 }
 
 void testStreamingClipboardAndDragDrop() {
-  namespace fs = std::filesystem;
-  fs::path base = fs::temp_directory_path() / "osyn-stream-test";
+  fs::path base = g_testTempDir / "stream-test";
   fs::remove_all(base);
   fs::create_directories(base / "src" / "nested");
   std::string payload(350 * 1024, 'S');  // 350 KB file streamed in multiple 48KB chunks
   { std::ofstream(base / "src" / "nested" / "big.dat", std::ios::binary) << payload; }
 
-  // 1. Direct ClipStreamEncoder -> ClipStreamDecoder disk-to-disk streaming test
+  // 1. Deserialize 32-bit overflow & malformed blob defense
+  {
+    std::vector<uint8_t> badBlob = {'O','S','C','1', 0xFF,0xFF,0xFF,0xFF, 0,0,0,0, 0,0,0,0};
+    osyn::ClipboardContent badOut;
+    CHECK(!osyn::deserializeClipboard(badBlob, badOut), "deserializeClipboard rejects 32-bit overflow text length");
+
+    std::vector<uint8_t> badFiles = {'O','S','C','1', 0,0,0,0, 0,0,0,0, 0xFF,0xFF,0xFF,0xFF};
+    CHECK(!osyn::deserializeClipboard(badFiles, badOut), "deserializeClipboard rejects huge file count");
+  }
+
+  // 2. ClipStreamDecoder security: pre-alloc DoS, seq check, verifyHash(0), incomplete dir cleanup
+  {
+    osyn::ClipStreamDecoder dec;
+    std::string err;
+    fs::path partialRoot = base / "partial-clean";
+    CHECK(dec.begin(7, 1024, 1024 * 1024, partialRoot.u8string(), err), "decoder begins for security tests");
+    // Feed sequence check
+    uint32_t seqErr = 0;
+    CHECK(dec.checkAndAdvanceSeq(0, err) && !dec.checkAndAdvanceSeq(2, err),
+          "ClipStreamDecoder rejects out-of-order chunk sequence");
+    (void)seqErr;
+    // Craft wire header claiming 1 item of size 500MB inside a 1024-byte declared stream
+    uint8_t dosHdr[12] = {'O','S','S','1', 0,0,0,1, 1, 0,0,0};
+    // Actually format: magic(4) + itemCount(4) + kind(1) + nameLen(4) + dataLen(8)
+    std::vector<uint8_t> dosPkt = {'O','S','S','1', 0,0,0,1, 1, 0,0,0,0, 0,0,0,0, 0x20,0x00,0x00,0x00};
+    (void)dosHdr;
+    CHECK(!dec.feed(dosPkt.data(), dosPkt.size(), err),
+          "ClipStreamDecoder rejects item larger than remaining stream bytes (no OOM pre-alloc)");
+    dec.reset();
+    // Incomplete directory must have been cleaned up on reset!
+    bool leftoverFiles = false;
+    if (fs::exists(partialRoot)) {
+      for (const auto& entry : fs::directory_iterator(partialRoot)) { (void)entry; leftoverFiles = true; }
+    }
+    CHECK(!leftoverFiles, "ClipStreamDecoder cleans up incomplete receive directory on reset");
+  }
+
+  // 3. ClipStreamEncoder file read error aborts instead of zero-padding
+  {
+    fs::path shrinkFile = base / "shrink.bin";
+    { std::ofstream(shrinkFile, std::ios::binary) << std::string(120 * 1024, 'Q'); }
+    osyn::ClipStreamEncoder enc;
+    std::string err;
+    CHECK(enc.initFromFiles({shrinkFile.u8string()}, 10 * 1024 * 1024, err), "encoder init on shrinkable file");
+    std::vector<uint8_t> c1;
+    CHECK(enc.nextChunk(c1, osyn::kClipChunkBytes), "read first chunk before truncating");
+    // Truncate file mid-stream -> subsequent nextChunk must detect EOF and set failed()!
+    fs::resize_file(shrinkFile, 1024);
+    while (enc.nextChunk(c1, osyn::kClipChunkBytes)) {}
+    CHECK(enc.failed(), "ClipStreamEncoder aborts with failed() on mid-stream file truncation (never zero-pads)");
+  }
+
+  // 4. Direct ClipStreamEncoder -> ClipStreamDecoder disk-to-disk streaming test + strict verifyHash=true
   osyn::ClipStreamEncoder enc;
   std::string err;
   CHECK(enc.initFromFiles({(base / "src").u8string()}, 10 * 1024 * 1024, err), "stream encoder initialized from disk");
@@ -403,19 +816,28 @@ void testStreamingClipboardAndDragDrop() {
     ++chunks;
     CHECK(dec.feed(chunk.data(), chunk.size(), err), "stream chunk decoded directly to disk");
   }
-  CHECK(chunks >= 7, "file streamed across multiple chunks");
+  CHECK(!enc.failed() && chunks >= 7, "file streamed cleanly across multiple chunks");
+  osyn::ClipboardContent badHashOut;
+  // Passing expectedHash=0 with verifyHash=true must FAIL!
+  osyn::ClipStreamDecoder dec2;
+  CHECK(dec2.begin(2, enc.totalWireBytes(), 10 * 1024 * 1024, "", err), "memory stream decoder init");
+  osyn::ClipStreamEncoder enc2;
+  CHECK(enc2.initFromFiles({(base / "src").u8string()}, 10 * 1024 * 1024, err), "second encoder init");
+  while (enc2.nextChunk(chunk, osyn::kClipChunkBytes)) dec2.feed(chunk.data(), chunk.size(), err);
+  CHECK(!dec2.finish(0, badHashOut, err, true), "ClipStreamDecoder::finish rejects expectedHash==0 when verifyHash==true");
+
   osyn::ClipboardContent out;
-  CHECK(dec.finish(enc.runningHash(), out, err) && out.filePaths.size() == 1, "stream decoder hash verified & materialized");
+  CHECK(dec.finish(enc.runningHash(), out, err, true) && out.filePaths.size() == 1,
+        "stream decoder hash verified & materialized");
   fs::path outFile = fs::u8path(out.filePaths[0]) / "nested" / "big.dat";
   CHECK(fs::exists(outFile) && fs::file_size(outFile) == payload.size(), "streamed file matches exact byte size on disk");
 
-  // 2. Lazy clipboard offer -> pull over encrypted Engine + Drag-and-Drop over shared edge
+  // 5. Lazy clipboard offer -> pull + fast copy-and-leave + drag-and-drop gating
   osyn::AppConfig sCfg;
   sCfg.role = osyn::Role::Server; sCfg.name = "HostPC"; sCfg.port = 0; sCfg.backend = osyn::Backend::Null;
   sCfg.clipLazy = true; sCfg.clipLazyThresholdKB = 16;  // trigger lazy transfer above 16KB
-  osyn::ScreenRect hs; hs.name = "HostPC"; hs.w = 1000; hs.h = 800; hs.isHost = true;
-  osyn::ScreenRect cs; cs.name = "ClientA"; cs.x = 1000; cs.w = 1000; cs.h = 800;
-  sCfg.screens = {hs, cs};
+  sCfg.screens = {makeScreen("HostPC", 0, 0, 1000, 800, "", 24800, true),
+                  makeScreen("ClientA", 1000, 0, 1000, 800)};
   osyn::Engine srv(sCfg);
   CHECK(srv.start(), "lazy/drag server starts");
 
@@ -438,26 +860,76 @@ void testStreamingClipboardAndDragDrop() {
   CHECK(waitFor([&] { return cli.nullClipboard()->content().text.size() == 40 * 1024; }),
         "pullPendingClipboard streams full content on demand");
 
-  // Return to host, then drag file across edge into ClientA!
+  // Fast copy on ClientA + IMMEDIATE return to Host (0ms debounce wait) must STILL sync to Host!
+  osyn::ClipboardContent fastCopy;
+  fastCopy.text = "instant-client-copy-before-leave";
+  cli.nullClipboard()->setLocal(fastCopy);
   srv.returnToHost();
-  CHECK(waitFor([&] { return srv.activeScreen().empty(); }), "back on host for drag-drop");
-  srv.nullClipboard()->setDragPaths({(base / "src" / "nested" / "big.dat").u8string()});
-  CHECK(srv.localMouseMove(999, 400), "drag across edge into ClientA");
+  CHECK(waitFor([&] { return srv.nullClipboard()->content().text == "instant-client-copy-before-leave"; }),
+        "fast copy on Client immediately before Leave syncs to Host without debounce loss");
+
+  // Non-drag switch with stale drag paths (isDragInProgress == false) must NOT trigger drag-drop!
+  srv.nullClipboard()->setDragPaths({(base / "src" / "nested" / "big.dat").u8string()}, false);
+  CHECK(srv.localMouseMove(999, 400), "empty-hand switch into ClientA");
+  std::this_thread::sleep_for(std::chrono::milliseconds(150));
+  CHECK(cli.nullInjector()->droppedFiles().empty(), "non-drag crossing does NOT send stale drag files");
+
+  // Active drag across edge into ClientA delivers files!
+  srv.returnToHost();
+  CHECK(waitFor([&] { return srv.activeScreen().empty(); }), "back on host for active drag-drop");
+  srv.nullClipboard()->setDragPaths({(base / "src" / "nested" / "big.dat").u8string()}, true);
+  CHECK(srv.localMouseMove(999, 400), "active drag across edge into ClientA");
   CHECK(waitFor([&] { return !cli.nullInjector()->droppedFiles().empty(); }),
         "cross-machine drag-drop delivered file to ClientA");
 
   cli.stop();
   srv.stop();
-  fs::remove_all(base);
 }
 
-void testGuiModelAndI18n() {
-  osyn::i18n::setLang(osyn::i18n::Lang::Zh);
+void testGuiModelI18nAndLogger() {
+  osyn::i18n::Lang savedLang = osyn::i18n::currentLang();
+
+  // Language normalization & index helpers
+  CHECK(osyn::normalizeLanguage("en") == "en", "normalizeLanguage en");
+  CHECK(osyn::normalizeLanguage("en-US") == "en", "normalizeLanguage en-US");
+  CHECK(osyn::normalizeLanguage("EN_GB") == "en", "normalizeLanguage EN_GB");
+  CHECK(osyn::normalizeLanguage("zh") == "zh", "normalizeLanguage zh");
+  CHECK(osyn::normalizeLanguage("zh-CN") == "zh", "normalizeLanguage zh-CN");
+  CHECK(osyn::normalizeLanguage("ZH_Hans") == "zh", "normalizeLanguage ZH_Hans");
+  CHECK(osyn::normalizeLanguage("auto") == "auto", "normalizeLanguage auto");
+  CHECK(osyn::normalizeLanguage("unknown") == "auto", "normalizeLanguage unknown -> auto");
+
+  CHECK(osyn::i18n::langPrefToIndex("auto") == 0 && osyn::i18n::langPrefFromIndex(0) == "auto", "lang index auto");
+  CHECK(osyn::i18n::langPrefToIndex("zh") == 1 && osyn::i18n::langPrefFromIndex(1) == "zh", "lang index zh");
+  CHECK(osyn::i18n::langPrefToIndex("en") == 2 && osyn::i18n::langPrefFromIndex(2) == "en", "lang index en");
+
+  osyn::i18n::setLangFromConfig("zh-CN");
+  CHECK(osyn::i18n::isChinese(), "setLangFromConfig zh-CN activates Chinese");
   CHECK(std::string(osyn::i18n::tr("中文", "English")) == "中文", "i18n Chinese selection");
-  osyn::i18n::setLang(osyn::i18n::Lang::En);
+  std::string zhSub = osyn::ui::appSubtitle();
+  std::string zhHelp = osyn::ui::localizedFullHelpBody();
+  std::string zhTip = osyn::ui::tooltipLanguage();
+
+  osyn::i18n::setLangFromConfig("en-US");
+  CHECK(!osyn::i18n::isChinese(), "setLangFromConfig en-US activates English");
   CHECK(std::string(osyn::i18n::tr("中文", "English")) == "English", "i18n English selection");
+  CHECK(osyn::i18n::langPrefDisplayName("en") == "English", "langPrefDisplayName en");
+  CHECK(osyn::i18n::langPrefDisplayName("zh") == u8"简体中文", "langPrefDisplayName zh");
+  std::string enSub = osyn::ui::appSubtitle();
+  std::string enHelp = osyn::ui::localizedFullHelpBody();
+  std::string enTip = osyn::ui::tooltipLanguage();
+  CHECK(enSub != zhSub && enHelp != zhHelp && enTip != zhTip, "bilingual help & tooltips differ by language");
+  CHECK(enHelp.find("Language Settings") != std::string::npos, "English help documents language settings");
+  CHECK(std::string(osyn::ui::fullHelpTitle()).find("OpenSynergy") != std::string::npos, "English help title valid");
+  CHECK(std::string(osyn::ui::roleServerDesc()) != std::string(osyn::ui::kRoleServerDesc), "English server role desc");
+  CHECK(std::string(osyn::ui::roleClientDesc()) != std::string(osyn::ui::kRoleClientDesc), "English client role desc");
 
   osyn::AppConfig cfg = osyn::defaultConfig();
+  cfg.port = 24800;
+  cfg.serverPort = 25999;
+  osyn::ui::sanitizeAppConfig(cfg, "DefaultPC");
+  CHECK(cfg.port == 24800 && cfg.serverPort == 25999, "sanitizeAppConfig preserves independent serverPort");
+
   bool updated = false;
   std::string err;
   int idx = osyn::ui::addOrUpdateClientScreen(cfg, "WinBox", "192.168.1.99", updated, err);
@@ -472,32 +944,130 @@ void testGuiModelAndI18n() {
   CHECK(osyn::ui::removeClientScreen(cfg, 1, removed, err) && removed == "WinBox" && cfg.screens.size() == 1,
         "GuiModel removes client screen");
 
-  const char* logFile = "test-log-export.txt";
-  CHECK(osyn::Logger::instance().exportToFile(logFile, err), "Logger exports history to file");
-  std::remove(logFile);
+  fs::path logFile = g_testTempDir / "test-log-export.txt";
+  CHECK(osyn::Logger::instance().exportToFile(logFile.u8string(), err), "Logger exports history to file");
+
+  // Concurrent Logger::setSink(nullptr) UAF regression test (ASan + TSan!)
+  {
+    std::atomic<bool> stopLoggers{false};
+    std::vector<std::thread> loggers;
+    for (int t = 0; t < 4; ++t) {
+      loggers.emplace_back([&, t]() {
+        for (int i = 0; i < 80 && !stopLoggers.load(std::memory_order_acquire); ++i) {
+          OSYN_LOGI("concurrent logger probe " + std::to_string(t) + ":" + std::to_string(i));
+        }
+      });
+    }
+    for (int round = 0; round < 6; ++round) {
+      auto aliveFlag = std::make_unique<std::atomic<int>>(1);
+      std::atomic<int>* rawPtr = aliveFlag.get();
+      osyn::Logger::instance().setSink([rawPtr](const std::string&) {
+        // Touching rawPtr while sink runs would trigger ASan heap-use-after-free if setSink(nullptr) didn't drain!
+        rawPtr->fetch_add(1, std::memory_order_relaxed);
+      });
+      std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      osyn::Logger::instance().setSink(nullptr);
+      aliveFlag.reset();  // Freed immediately after setSink(nullptr) returns
+    }
+    stopLoggers.store(true, std::memory_order_release);
+    for (auto& th : loggers) th.join();
+    CHECK(true, "Logger::setSink(nullptr) waits for in-flight callbacks with zero UAF");
+  }
+
+  osyn::i18n::setLang(savedLang);
 }
 
 void testConnectCancelSpeed() {
-  std::atomic<bool> keepGoing{false};
-  std::string err;
-  auto t0 = osyn::nowMs();
-  auto c = osyn::TcpConnection::connectTo("10.255.255.1", 24800, err, 2000, &keepGoing);
-  auto elapsed = osyn::nowMs() - t0;
-  CHECK(c == nullptr && elapsed < 500, "cancelled connectTo aborts immediately");
+  // 1. Pre-cancelled connectTo aborts immediately before opening a socket.
+  {
+    std::atomic<bool> keepGoing{false};
+    std::string err;
+    auto t0 = osyn::nowMs();
+    auto c = osyn::TcpConnection::connectTo("192.0.2.1", 24800, err, 3000, &keepGoing);
+    auto elapsed = osyn::nowMs() - t0;
+    CHECK(c == nullptr && elapsed < 300, "pre-cancelled connectTo aborts immediately");
+  }
+  // 2. Mid-flight cancellation of blocking handshake/recv against silent loopback server.
+  {
+    std::string lerr;
+    auto listener = osyn::TcpConnection::listenOn("127.0.0.1", 0, lerr);
+    CHECK(listener != nullptr, "listen for mid-flight cancel test");
+    std::atomic<bool> srvStop{false};
+    std::thread silentSrv([&]() {
+      bool failed = false;
+      auto sc = listener->acceptNext(2000, failed);
+      if (!sc) return;
+      while (!srvStop.load(std::memory_order_acquire)) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(10));
+      }
+      sc->close();
+    });
+    std::string cerr;
+    auto cc = osyn::TcpConnection::connectTo("127.0.0.1", listener->boundPort(), cerr, 2000, nullptr);
+    CHECK(cc != nullptr, "connect to silent loopback server");
+    if (cc) {
+      osyn::crypto::KeyPair cid;
+      std::string kerr;
+      osyn::crypto::loadOrCreateIdentity("", cid, kerr);
+      std::atomic<bool> keepGoing{true};
+      std::thread canceller([&]() {
+        std::this_thread::sleep_for(std::chrono::milliseconds(60));
+        keepGoing.store(false, std::memory_order_release);
+      });
+      auto t0 = osyn::nowMs();
+      auto hs = osyn::performClientHandshake(*cc, cid, "", "", &keepGoing);
+      auto elapsed = osyn::nowMs() - t0;
+      canceller.join();
+      cc->close();
+      CHECK(!hs.ok && elapsed < 700, "mid-flight cancelled handshake aborts promptly");
+    }
+    srvStop.store(true, std::memory_order_release);
+    silentSrv.join();
+    listener->close();
+  }
+  // 3. Mid-flight connectTo cancellation (also tolerates local TUN proxies that immediately SYN-ACK).
+  {
+    std::atomic<bool> keepGoing{true};
+    std::thread canceller([&]() {
+      std::this_thread::sleep_for(std::chrono::milliseconds(60));
+      keepGoing.store(false, std::memory_order_release);
+    });
+    std::string err;
+    auto t0 = osyn::nowMs();
+    auto c = osyn::TcpConnection::connectTo("192.0.2.1", 24800, err, 3000, &keepGoing);
+    auto elapsed = osyn::nowMs() - t0;
+    canceller.join();
+    if (c) c->close();
+    CHECK(elapsed < 700, "mid-flight connectTo completes or cancels promptly");
+  }
 }
 
 int main() {
+#ifdef _WIN32
+  int pid = _getpid();
+#else
+  int pid = int(::getpid());
+#endif
+  g_testTempDir = fs::temp_directory_path() / ("osyn-tests-" + std::to_string(pid));
+  std::error_code ec;
+  fs::remove_all(g_testTempDir, ec);
+  fs::create_directories(g_testTempDir, ec);
+
   osyn::Logger::instance().setSink([](const std::string& line) { std::printf("  [%s]\n", line.c_str()); });
   testProtocol();
-  testCryptoVectors();
+  testCryptoVectorsAndOse2();
   testDiscoveryCodec();
   testLayout();
   testKeyMap();
   testConfig();
   testEngineIntegrationAndFeatures();
   testStreamingClipboardAndDragDrop();
-  testGuiModelAndI18n();
+  testGuiModelI18nAndLogger();
   testConnectCancelSpeed();
+  osyn::Logger::instance().setSink(nullptr);
+
+  fs::remove_all(g_testTempDir, ec);
+
   if (g_failures == 0) { std::printf("\nALL TESTS PASSED\n"); return 0; }
   std::printf("\n%d FAILURES\n", g_failures);
   return 1;

@@ -233,7 +233,7 @@ static std::string trimNS(NSString* s) {
 
       if (r.size.height >= 40) {
         NSString* monStr = s.monitors.size() > 1
-            ? [NSString stringWithFormat:@" (%zu屏)", s.monitors.size()] : @"";
+            ? [NSString stringWithFormat:@" (%zu %@)", s.monitors.size(), nsTr("屏", "mon")] : @"";
         NSString* sub = [NSString stringWithFormat:@"%@  ·  %d×%d%@", statusTag, s.w, s.h, monStr];
         [sub drawAtPoint:NSMakePoint(r.origin.x + 7, r.origin.y + 24) withAttributes:subAttrs];
       }
@@ -331,7 +331,7 @@ static std::string trimNS(NSString* s) {
 }
 
 - (void)mouseDragged:(NSEvent*)event {
-  if (draggingIndex < 0 || !screensPtr || dragTf.scale <= 0) return;
+  if (draggingIndex < 0 || !screensPtr || size_t(draggingIndex) >= screensPtr->size() || dragTf.scale <= 0) return;
   NSPoint cur = [self convertPoint:event.locationInWindow fromView:nil];
   auto& s = (*screensPtr)[size_t(draggingIndex)];
   s.x += int(std::lround((cur.x - lastPoint.x) / dragTf.scale));
@@ -343,7 +343,7 @@ static std::string trimNS(NSString* s) {
 
 - (void)mouseUp:(NSEvent*)event {
   (void)event;
-  if (draggingIndex >= 0 && screensPtr) {
+  if (draggingIndex >= 0 && screensPtr && size_t(draggingIndex) < screensPtr->size()) {
     osyn::snapScreenToNeighbors(*screensPtr, size_t(draggingIndex), 150, true);
   }
   draggingIndex = -1;
@@ -382,6 +382,10 @@ static NSString* g_configPath = nil;
   NSMenuItem* trayLockItem;
   NSMenuItem* trayReturnHostItem;
   NSMenuItem* trayClipItem;
+  NSMenuItem* trayLangAutoItem;
+  NSMenuItem* trayLangZhItem;
+  NSMenuItem* trayLangEnItem;
+  BOOL updatingLangControls;
 
   // Menus
   NSMenuItem* menuStartItem;
@@ -403,6 +407,7 @@ static NSString* g_configPath = nil;
   NSButton* startButton;
   NSButton* lockButton;
   NSButton* copyIpButton;
+  NSPopUpButton* mainLangPopup;
 
   NSBox* permBannerBox;
   NSTextField* permBannerLabel;
@@ -415,6 +420,7 @@ static NSString* g_configPath = nil;
   NSButton* approveAllowBtn;
   NSButton* approveRejectBtn;
   std::string pendingApproveName;
+  std::string pendingApproveFp;
 
   // Clipboard progress / lazy pull banner (P0/P2)
   NSBox* clipBannerBox;
@@ -478,6 +484,9 @@ static NSString* g_configPath = nil;
   NSButton* wakeCheck;
   NSButton* visualCueCheck;
   NSButton* dragDropCheck;
+  NSTextField* cfgLangLabel;
+  NSPopUpButton* cfgLangPopup;
+  NSTextField* cfgLangHintLabel;
 
   NSBox* cfgServerBox;
   NSTextField* cfgServerTitle;
@@ -539,11 +548,17 @@ static NSString* g_configPath = nil;
 
   // Help Sub-window
   NSWindow* helpWindow;
+  NSTextView* helpTextView;
+  NSButton* helpCloseBtn;
 }
 - (void)appendLog:(NSString*)line;
 - (void)layoutDidChange;
 - (void)layoutSelectionChanged:(NSNumber*)indexNum;
 - (void)refreshAllViews;
+- (void)rebuildTrayMenu;
+- (void)rebuildLangPopups;
+- (void)syncLangPopupSelection;
+- (void)applyLocalizedTexts;
 - (void)relayoutMain;
 - (void)relayoutConfig;
 - (void)relayoutLayoutWin;
@@ -579,6 +594,29 @@ static NSString* g_configPath = nil;
       [self->logView scrollRangeToVisible:NSMakeRange(self->logView.textStorage.length, 0)];
     }
     [lineCopy release];
+  });
+}
+
+- (void)appendLogFromCpp:(std::string)line {
+  // Value-captured std::string crosses to main queue without creating autoreleased NSObjects off-main.
+  __block std::string copy = std::move(line);
+  dispatch_async(dispatch_get_main_queue(), ^{
+    @autoreleasepool {
+      if (!self->logView) return;
+      NSString* ns = nsStr(copy);
+      if (!ns) return;
+      NSDictionary* attrs = @{
+        NSFontAttributeName: [NSFont monospacedSystemFontOfSize:11 weight:NSFontWeightRegular],
+        NSForegroundColorAttributeName: [NSColor textColor]
+      };
+      NSAttributedString* as = [[[NSAttributedString alloc] initWithString:[ns stringByAppendingString:@"\n"]
+                                                                attributes:attrs] autorelease];
+      [self->logView.textStorage appendAttributedString:as];
+      if (self->logView.textStorage.length > 100000) {
+        [self->logView.textStorage deleteCharactersInRange:NSMakeRange(0, 20000)];
+      }
+      [self->logView scrollRangeToVisible:NSMakeRange(self->logView.textStorage.length, 0)];
+    }
   });
 }
 
@@ -632,20 +670,7 @@ static NSString* g_configPath = nil;
   if (osyn::ScreenRect* h = cfg.hostScreen()) h->name = cfg.name;
 
   if (engine) {
-    engine->setClipboardSyncLive(cfg.clipboardSync);
-    auto& ec = engine->config();
-    ec.clipSyncText = cfg.clipSyncText;
-    ec.clipSyncImage = cfg.clipSyncImage;
-    ec.clipSyncFiles = cfg.clipSyncFiles;
-    ec.clipLazy = cfg.clipLazy;
-    ec.deadCornerPx = cfg.deadCornerPx;
-    ec.switchDelayMs = cfg.switchDelayMs;
-    ec.switchRequireMod = cfg.switchRequireMod;
-    ec.doubleTapEdge = cfg.doubleTapEdge;
-    ec.hotkeysEnabled = cfg.hotkeysEnabled;
-    ec.wakeOnEnter = cfg.wakeOnEnter;
-    ec.visualSwitchCue = cfg.visualSwitchCue;
-    ec.dragDropEnabled = cfg.dragDropEnabled;
+    engine->updateLiveOptions(osyn::liveOptionsFromConfig(cfg));
   }
 }
 
@@ -673,6 +698,10 @@ static NSString* g_configPath = nil;
   if (menuLangAutoItem) menuLangAutoItem.state = (cfg.language == "auto") ? NSControlStateValueOn : NSControlStateValueOff;
   if (menuLangZhItem) menuLangZhItem.state = (cfg.language == "zh") ? NSControlStateValueOn : NSControlStateValueOff;
   if (menuLangEnItem) menuLangEnItem.state = (cfg.language == "en") ? NSControlStateValueOn : NSControlStateValueOff;
+  if (trayLangAutoItem) trayLangAutoItem.state = (cfg.language == "auto") ? NSControlStateValueOn : NSControlStateValueOff;
+  if (trayLangZhItem) trayLangZhItem.state = (cfg.language == "zh") ? NSControlStateValueOn : NSControlStateValueOff;
+  if (trayLangEnItem) trayLangEnItem.state = (cfg.language == "en") ? NSControlStateValueOn : NSControlStateValueOff;
+  [self syncLangPopupSelection];
 
   if (statusItem && statusItem.button) {
     NSImage* img = [NSImage imageNamed:@"TrayIconTemplate"];
@@ -715,11 +744,17 @@ static NSString* g_configPath = nil;
                                     nsTr("本机", "Name"), nsStr(cfg.name),
                                     nsTr("端口", "Port"), cfg.port, ipDisp];
   } else {
-    NSString* hostDisp = cfg.serverHost.empty() ? nsTr("未填写", "Unset") : nsStr(cfg.serverHost);
+    std::string dispHost = cfg.serverHost;
+    int dispPort = cfg.serverPort;
+    if (engine) {
+      auto ep = engine->connectedServerEndpoint();
+      if (!ep.first.empty()) { dispHost = ep.first; dispPort = ep.second; }
+    }
+    NSString* hostDisp = dispHost.empty() ? nsTr("未填写", "Unset") : nsStr(dispHost);
     infoSummaryLabel.stringValue = [NSString stringWithFormat:@"%@：%@  |  %@：%@  |  %@：%@:%d  |  IP：%@",
                                     nsTr("模式", "Role"), nsTr("被控机 (Client)", "Client"),
                                     nsTr("本机", "Name"), nsStr(cfg.name),
-                                    nsTr("主机", "Host"), hostDisp, cfg.serverPort, ipDisp];
+                                    nsTr("主机", "Host"), hostDisp, dispPort, ipDisp];
   }
   copyIpButton.enabled = !primaryLanIp.empty();
 
@@ -777,6 +812,20 @@ static NSString* g_configPath = nil;
 - (void)refreshDiscoveredHostsPopup {
   if (!discPopup) return;
   auto list = engine ? engine->discoveredServers() : uiDiscovery.servers();
+  bool same = (list.size() == cachedDiscovered.size());
+  for (size_t i = 0; same && i < list.size(); ++i) {
+    if (list[i].name != cachedDiscovered[i].name ||
+        list[i].ip != cachedDiscovered[i].ip ||
+        list[i].tcpPort != cachedDiscovered[i].tcpPort ||
+        list[i].encrypted != cachedDiscovered[i].encrypted ||
+        list[i].requirePairing != cachedDiscovered[i].requirePairing) {
+      same = false;
+    }
+  }
+  if (same && [discPopup numberOfItems] > 0) {
+    discUseBtn.enabled = (!list.empty() && engine == nullptr);
+    return;
+  }
   cachedDiscovered = list;
   NSInteger prevSel = [discPopup indexOfSelectedItem];
   [discPopup removeAllItems];
@@ -792,6 +841,30 @@ static NSString* g_configPath = nil;
     }
     if (prevSel >= 0 && prevSel < (NSInteger)list.size()) [discPopup selectItemAtIndex:prevSel];
     discUseBtn.enabled = (engine == nullptr);
+  }
+}
+
+- (void)updateClientConnStatusInConfig {
+  if (!configWindow) return;
+  if (engine && !engine->localFingerprint().empty()) {
+    fpLabel.stringValue = [NSString stringWithFormat:@"%@：%@", nsTr("本机指纹", "Local FP"), nsStr(engine->localFingerprint())];
+  } else {
+    fpLabel.stringValue = nsTr("本机指纹：启动共享后显示", "Local FP: shown when running");
+  }
+  if (!engine || cfg.role != osyn::Role::Client) {
+    clientConnLabel.stringValue = nsTr("连接状态：未启动", "Status: Stopped");
+    clientConnLabel.textColor = [NSColor secondaryLabelColor];
+  } else {
+    auto [srvHost, srvPort] = engine->connectedServerEndpoint();
+    if (engine->connected()) {
+      clientConnLabel.stringValue = [NSString stringWithFormat:@"%@ %@:%d",
+                                     nsTr("● 已连接主机", "● Connected to"), nsStr(srvHost), srvPort];
+      clientConnLabel.textColor = [NSColor systemGreenColor];
+    } else {
+      clientConnLabel.stringValue = [NSString stringWithFormat:@"%@ %@:%d...",
+                                     nsTr("● 正在连接", "● Connecting to"), nsStr(srvHost), srvPort];
+      clientConnLabel.textColor = [NSColor systemOrangeColor];
+    }
   }
 }
 
@@ -846,9 +919,9 @@ static NSString* g_configPath = nil;
   serverHostField.enabled = (!running && isClient);
 
   roleDescLabel.stringValue = running
-      ? nsTr(osyn::ui::kRoleRunningLockHint, "Sharing running (stop to change role/port/security; layout & behavior update live)")
-      : (isClient ? nsTr(osyn::ui::kRoleClientDesc, "Client mode: enter Host IP or select from LAN Discovery below.")
-                  : nsTr(osyn::ui::kRoleServerDesc, "Host mode: manages physical mouse/keyboard & screen layout."));
+      ? nsUtf8(osyn::ui::roleRunningLockHint())
+      : (isClient ? nsUtf8(osyn::ui::roleClientDesc())
+                  : nsUtf8(osyn::ui::roleServerDesc()));
 
   cfgServerBox.hidden = isClient;
   cfgClientBox.hidden = !isClient;
@@ -857,19 +930,7 @@ static NSString* g_configPath = nil;
       : [NSString stringWithFormat:@"%@：%@", nsTr("本机局域网 IP", "Local LAN IP"), nsStr(allLanIps)];
   cfgCopyIpBtn.enabled = !primaryLanIp.empty();
   [self refreshDiscoveredHostsPopup];
-
-  if (!engine || cfg.role != osyn::Role::Client) {
-    clientConnLabel.stringValue = nsTr("连接状态：未启动", "Status: Stopped");
-    clientConnLabel.textColor = [NSColor secondaryLabelColor];
-  } else if (engine->connected()) {
-    clientConnLabel.stringValue = [NSString stringWithFormat:@"%@ %@:%d",
-                                   nsTr("● 已连接主机", "● Connected to"), nsStr(cfg.serverHost), cfg.serverPort];
-    clientConnLabel.textColor = [NSColor systemGreenColor];
-  } else {
-    clientConnLabel.stringValue = [NSString stringWithFormat:@"%@ %@:%d...",
-                                   nsTr("● 正在连接", "● Connecting to"), nsStr(cfg.serverHost), cfg.serverPort];
-    clientConnLabel.textColor = [NSColor systemOrangeColor];
-  }
+  [self updateClientConnStatusInConfig];
 }
 
 - (void)updateLayoutWindowState {
@@ -959,6 +1020,7 @@ static NSString* g_configPath = nil;
     connectedNames.clear();
     activeScreenName.clear();
     pendingApproveName.clear();
+    pendingApproveFp.clear();
     approveBannerBox.hidden = YES;
     clipBannerBox.hidden = YES;
     startButton.title = nsTr("启动共享", "Start Sharing");
@@ -972,13 +1034,15 @@ static NSString* g_configPath = nil;
   }
 
   [self applyConfigWindowToModel];
-  [self sanitizeConfig];
-  if (cfg.role == osyn::Role::Client && (cfg.serverHost.empty() || cfg.serverHost == "0.0.0.0")) {
+  std::string rawServerHost = configWindow ? trimNS(serverHostField.stringValue) : cfg.serverHost;
+  if (cfg.role == osyn::Role::Client && (rawServerHost.empty() || rawServerHost == "0.0.0.0")) {
     [self appendLog:nsTr("启动失败：请先在「连接配置 → 客户端配置」中填写或扫描选择主机 IP。",
                          "Start failed: set or discover Host IP in Client Config first.")];
     [self openClientConfigAction:nil];
     return;
   }
+  [self sanitizeConfig];
+  uiDiscovery.stop();
 
   if (cfg.backend == osyn::Backend::Real) {
     NSDictionary* opts = @{(__bridge id)kAXTrustedCheckOptionPrompt: @YES};
@@ -1017,11 +1081,12 @@ static NSString* g_configPath = nil;
 - (void)approvePendingAction:(id)sender {
   (void)sender;
   if (!engine || pendingApproveName.empty()) return;
-  if (engine->approvePendingClient(pendingApproveName, true)) {
+  if (engine->approvePendingClient(pendingApproveName, true, pendingApproveFp)) {
     cfg.screens = engine->screensSnapshot();
-    cfg.trustedPeers = engine->config().trustedPeers;
+    cfg.trustedPeers = engine->trustedPeersSnapshot();
     [self appendLog:[NSString stringWithFormat:@"%@：%@", nsTr("已批准并添加被控机", "Approved & added client"), nsStr(pendingApproveName)]];
     pendingApproveName.clear();
+    pendingApproveFp.clear();
     approveBannerBox.hidden = YES;
     [self saveConfigAction:nil];
     [self relayoutMain];
@@ -1033,6 +1098,7 @@ static NSString* g_configPath = nil;
   if (!engine || pendingApproveName.empty()) return;
   engine->rejectPendingClient(pendingApproveName);
   pendingApproveName.clear();
+  pendingApproveFp.clear();
   approveBannerBox.hidden = YES;
   [self relayoutMain];
 }
@@ -1052,10 +1118,12 @@ static NSString* g_configPath = nil;
   (void)sender;
   [self applyConfigWindowToModel];
   [self sanitizeConfig];
-  if (engine) cfg.trustedPeers = engine->config().trustedPeers;
+  if (engine) cfg.trustedPeers = engine->trustedPeersSnapshot();
   std::string loginErr;
   NSString* bundleExe = [[NSBundle mainBundle] executablePath];
-  if (bundleExe) osyn::ui::applyLaunchAtLogin(cfg.launchAtLogin, [bundleExe UTF8String], loginErr);
+  if (bundleExe && !osyn::ui::applyLaunchAtLogin(cfg.launchAtLogin, [bundleExe UTF8String], loginErr) && !loginErr.empty()) {
+    [self appendLog:[NSString stringWithFormat:@"%@：%@", nsTr("开机自启设置失败", "Launch at login failed"), nsStr(loginErr)]];
+  }
 
   std::string err;
   NSString* path = [self defaultConfigPath];
@@ -1074,16 +1142,227 @@ static NSString* g_configPath = nil;
   [self refreshAllViews];
 }
 
-- (void)setLangPref:(const std::string&)pref {
-  cfg.language = pref;
-  osyn::i18n::setLangFromConfig(pref);
-  [self appendLog:nsTr("语言已切换（重新打开子窗口或重启应用以完整刷新所有标题）",
-                       "Language updated (reopen sub-windows or restart app for all titles)")];
+- (void)rebuildLangPopups {
+  updatingLangControls = YES;
+  int idx = osyn::i18n::langPrefToIndex(cfg.language);
+  if (mainLangPopup) {
+    [mainLangPopup removeAllItems];
+    [mainLangPopup addItemsWithTitles:@[nsTr("跟随系统", "Auto"), @"简体中文", @"English"]];
+    [mainLangPopup selectItemAtIndex:idx];
+  }
+  if (cfgLangPopup) {
+    [cfgLangPopup removeAllItems];
+    [cfgLangPopup addItemsWithTitles:@[nsTr("跟随系统 (Auto)", "System Auto"), @"简体中文", @"English"]];
+    [cfgLangPopup selectItemAtIndex:idx];
+  }
+  updatingLangControls = NO;
+}
+
+- (void)syncLangPopupSelection {
+  updatingLangControls = YES;
+  int idx = osyn::i18n::langPrefToIndex(cfg.language);
+  if (mainLangPopup && [mainLangPopup numberOfItems] == 3 && [mainLangPopup indexOfSelectedItem] != idx) {
+    [mainLangPopup selectItemAtIndex:idx];
+  }
+  if (cfgLangPopup && [cfgLangPopup numberOfItems] == 3 && [cfgLangPopup indexOfSelectedItem] != idx) {
+    [cfgLangPopup selectItemAtIndex:idx];
+  }
+  updatingLangControls = NO;
+}
+
+- (void)applyLocalizedTexts {
+  [self setupMenus];
+  [self rebuildTrayMenu];
+  [self rebuildLangPopups];
+
+  if (mainWindow) {
+    mainWindow.title = nsTr("OpenSynergy — 跨系统键鼠共享", "OpenSynergy — Cross-Platform Software KVM");
+    if (!engine) {
+      statusLabel.stringValue = nsTr("未启动（点击右侧「启动共享」或通过菜单「服务」开始运行）",
+                                     "Stopped (click Start Sharing to begin)");
+    }
+    startButton.title = engine ? nsTr("停止共享", "Stop Sharing") : nsTr("启动共享", "Start Sharing");
+    copyIpButton.title = nsTr("复制 IP", "Copy IP");
+    copyIpButton.toolTip = nsUtf8(osyn::ui::tooltipCopyIp());
+    if (mainLangPopup) mainLangPopup.toolTip = nsUtf8(osyn::ui::tooltipLanguage());
+    permBannerLabel.stringValue = nsTr("⚠ 未获得「辅助功能」权限；勾选后请退出并重启应用。",
+                                       "⚠ Accessibility permission required; enable & restart OpenSynergy.");
+    permRequestBtn.title = nsTr("请求授权", "Request");
+    permSettingsBtn.title = nsTr("打开系统设置", "Open Settings");
+    approveAllowBtn.title = nsTr("允许并加入", "Approve & Add");
+    approveRejectBtn.title = nsTr("拒绝", "Reject");
+    if (!engine) clipActionBtn.title = nsTr("取消", "Cancel");
+    logTitleLabel.stringValue = nsTr("运行日志", "Logs");
+    logHintLabel.stringValue = nsTr("记录连接握手、加密指纹、跨屏与剪贴板日志",
+                                    "Connection, encryption, switching & clipboard logs");
+    exportLogButton.title = nsTr("导出日志", "Export");
+    copyLogButton.title = nsTr("复制", "Copy");
+    clearLogButton.title = nsTr("清空", "Clear");
+  }
+
+  if (configWindow) {
+    configWindow.title = nsTr("连接与高级配置 — OpenSynergy", "Connection & Advanced Settings — OpenSynergy");
+    cfgRoleTitle.stringValue = nsTr("角色与基础参数", "Role & Basic Network");
+    [roleSegment setLabel:nsTr("主机 (Server)", "Host (Server)") forSegment:0];
+    [roleSegment setLabel:nsTr("被控机 (Client)", "Client") forSegment:1];
+    roleSegment.toolTip = nsUtf8(osyn::ui::tooltipRole());
+    nameCaptionLabel.stringValue = nsTr("本机名称", "Name");
+    nameField.toolTip = nsUtf8(osyn::ui::tooltipName());
+    portLabel.stringValue = nsTr("端口", "Port");
+    portField.toolTip = nsUtf8(osyn::ui::tooltipPort());
+    backendLabel.stringValue = nsTr("后端", "Backend");
+    [backendPopup removeAllItems];
+    [backendPopup addItemsWithTitles:@[nsTr("真实键鼠", "Real"), nsTr("虚拟测试 (Null)", "Null Test")]];
+    [backendPopup selectItemAtIndex:(cfg.backend == osyn::Backend::Null ? 1 : 0)];
+    backendPopup.toolTip = nsUtf8(osyn::ui::tooltipBackend());
+
+    cfgServerTitle.stringValue = nsTr("服务端（主机）网络与管理", "Host Network & Management");
+    cfgCopyIpBtn.title = nsTr("复制 IP", "Copy IP");
+    cfgCopyIpBtn.toolTip = nsUtf8(osyn::ui::tooltipCopyIp());
+    cfgRefreshIpBtn.title = nsTr("刷新", "Refresh");
+    cfgOpenLayoutBtn.title = nsTr("打开屏幕布局...", "Screen Layout...");
+    cfgOpenMachinesBtn.title = nsTr("控制机器列表...", "Controlled Machines...");
+
+    cfgClientTitle.stringValue = nsTr("客户端（被控机）连接与局域网发现", "Client Target & LAN Discovery");
+    serverLabel.stringValue = nsTr("主机 IP", "Host IP");
+    serverHostField.toolTip = nsUtf8(osyn::ui::tooltipServerHost());
+    discLabel.stringValue = nsTr("局域网发现", "LAN Hosts");
+    discScanBtn.title = nsTr("扫描", "Scan");
+    discUseBtn.title = nsTr("使用", "Use");
+
+    cfgSecTitle.stringValue = nsTr("安全加密与配对 (Noise_XX)", "Security & Pairing (Noise_XX E2E)");
+    encryptCheck.title = nsTr("启用端到端加密", "Enable E2E Encryption");
+    requirePairCheck.title = nsTr("启用 PIN 配对/信任验证", "Require PIN / Trust");
+    pinLabel.stringValue = nsTr("配对 PIN", "PIN");
+    pinField.placeholderString = nsTr("6位数字(留空自动生成)", "6 digits (auto if empty)");
+    discoveryCheck.title = nsTr("启用局域网自动发现", "Enable LAN Discovery");
+
+    cfgBehavTitle.stringValue = nsTr("剪贴板、防误触切屏与行为设置", "Clipboard, Edge Switching & Behavior");
+    clipSyncCheck.title = nsTr("启用剪贴板同步", "Clipboard Sync");
+    clipSyncCheck.toolTip = nsUtf8(osyn::ui::tooltipClipboardSync());
+    clipMaxLabel.stringValue = nsTr("上限(MB)", "Max(MB)");
+    clipTextCheck.title = nsTr("文字", "Text");
+    clipImgCheck.title = nsTr("图片", "Image");
+    clipFileCheck.title = nsTr("文件", "Files");
+    clipLazyCheck.title = nsTr("大文件按需拉取(Lazy)", "Lazy Transfer");
+    deadCornerLabel.stringValue = nsTr("死角保护(px)", "Dead Corner(px)");
+    delayLabel.stringValue = nsTr("切屏延迟(ms)", "Switch Delay(ms)");
+    reqModCheck.title = nsTr("需按 Alt/Ctrl 切屏", "Require Alt/Ctrl");
+    doubleTapCheck.title = nsTr("双击边缘切屏", "Double-Tap Edge");
+    hotkeysCheck.title = nsTr("全局快捷键(ScrollLock锁屏/Ctrl+Alt+数字)", "Hotkeys (ScrollLock / Ctrl+Alt+1..9)");
+    dragDropCheck.title = nsTr("跨机文件拖拽", "Cross-Machine Drag & Drop");
+    wakeCheck.title = nsTr("切入自动唤醒屏幕", "Wake Display on Enter");
+    visualCueCheck.title = nsTr("切屏光环视觉提示", "Visual Switch Cue");
+    autoStartCheck.title = nsTr("打开软件自动启动共享", "Auto-Start Sharing");
+    launchLoginCheck.title = nsTr("登录时开机自启", "Launch at Login");
+    closeTrayCheck.title = nsTr("关闭窗口隐藏到状态栏", "Close to Menu Bar");
+    if (cfgLangLabel) cfgLangLabel.stringValue = nsTr("界面语言 / Language", "Language / 界面语言");
+    if (cfgLangPopup) cfgLangPopup.toolTip = nsUtf8(osyn::ui::tooltipLanguage());
+    if (cfgLangHintLabel) cfgLangHintLabel.stringValue = nsTr("切换后实时生效并自动保存", "Applies immediately & saves automatically");
+
+    cfgSaveBtn.title = nsTr("保存配置", "Save Config");
+    cfgSaveBtn.toolTip = nsUtf8(osyn::ui::tooltipSaveConfig());
+    cfgCloseBtn.title = nsTr("关闭", "Close");
+  }
+
+  if (layoutWindow) {
+    layoutWindow.title = nsTr("屏幕布局 — 主机管理", "Screen Layout — Host");
+    layoutHintLabel.stringValue = nsUtf8(osyn::ui::serverLayoutHint());
+    layoutView.toolTip = nsUtf8(osyn::ui::tooltipLayoutCanvas());
+    quickPlaceLabel.stringValue = nsTr("快捷定位：", "Quick Place:");
+    placeLeftBtn.title = nsTr("← 放左", "← Left");
+    placeLeftBtn.toolTip = nsUtf8(osyn::ui::tooltipQuickPlace());
+    placeRightBtn.title = nsTr("→ 放右", "→ Right");
+    placeRightBtn.toolTip = nsUtf8(osyn::ui::tooltipQuickPlace());
+    placeTopBtn.title = nsTr("↑ 放上", "↑ Above");
+    placeTopBtn.toolTip = nsUtf8(osyn::ui::tooltipQuickPlace());
+    placeBottomBtn.title = nsTr("↓ 放下", "↓ Below");
+    placeBottomBtn.toolTip = nsUtf8(osyn::ui::tooltipQuickPlace());
+    layoutMachinesBtn.title = nsTr("控制机器列表...", "Machines...");
+    layoutSaveBtn.title = nsTr("保存配置", "Save");
+    layoutSaveBtn.toolTip = nsUtf8(osyn::ui::tooltipSaveConfig());
+  }
+
+  if (machinesWindow) {
+    machinesWindow.title = nsTr("控制机器列表与单机选项 — 主机管理", "Controlled Machines & Per-Client Options");
+    addClientLabel.stringValue = nsTr("添加被控机：", "Add Client:");
+    newNameField.placeholderString = nsTr("被控机名称（如 WinPC）", "Client Name (e.g. WinPC)");
+    newIpField.placeholderString = nsTr("备注 / IP（可选）", "Note / IP (optional)");
+    addButton.title = nsTr("添加 / 更新", "Add / Update");
+    for (NSTableColumn* tc in [tableView tableColumns]) {
+      NSString* idf = tc.identifier;
+      if ([idf isEqualToString:@"name"]) [[tc headerCell] setStringValue:nsTr("屏幕名称", "Screen")];
+      else if ([idf isEqualToString:@"status"]) [[tc headerCell] setStringValue:nsTr("状态", "Status")];
+      else if ([idf isEqualToString:@"ip"]) [[tc headerCell] setStringValue:nsTr("备注 / IP", "Note / IP")];
+      else if ([idf isEqualToString:@"opts"]) [[tc headerCell] setStringValue:nsTr("映射选项", "Options")];
+      else if ([idf isEqualToString:@"size"]) [[tc headerCell] setStringValue:nsTr("分辨率", "Size")];
+    }
+    [[tableView headerView] setNeedsDisplay:YES];
+    optSwapCmdCtrl.title = nsTr("互换 Ctrl ↔ Cmd (Mac↔Win)", "Swap Ctrl ↔ Cmd");
+    optInvertScrollV.title = nsTr("翻转垂直滚轮", "Invert V-Scroll");
+    optInvertScrollH.title = nsTr("翻转水平滚轮", "Invert H-Scroll");
+    optScaleLabel.stringValue = nsTr("指针倍率", "Speed");
+    removeButton.title = nsTr("删除选中被控机", "Remove Client");
+    machLayoutBtn.title = nsTr("屏幕布局...", "Screen Layout...");
+    machSaveBtn.title = nsTr("保存配置", "Save");
+    machSaveBtn.toolTip = nsUtf8(osyn::ui::tooltipSaveConfig());
+    machCloseBtn.title = nsTr("关闭", "Close");
+  }
+
+  if (helpWindow && helpTextView) {
+    helpWindow.title = nsUtf8(osyn::ui::fullHelpTitle());
+    NSMutableParagraphStyle* ps = [[[NSMutableParagraphStyle alloc] init] autorelease];
+    ps.lineSpacing = 4.0;
+    NSDictionary* attrs = @{
+      NSFontAttributeName: [NSFont systemFontOfSize:13],
+      NSForegroundColorAttributeName: [NSColor labelColor],
+      NSParagraphStyleAttributeName: ps
+    };
+    NSString* fullText = [NSString stringWithFormat:@"%@\n\n%@: %@",
+                          nsStr(osyn::ui::localizedFullHelpBody()),
+                          nsTr("配置文件", "Config"), [self defaultConfigPath]];
+    [helpTextView.textStorage setAttributedString:[[[NSAttributedString alloc] initWithString:fullText attributes:attrs] autorelease]];
+    if (helpCloseBtn) helpCloseBtn.title = nsTr("我知道了", "Got It");
+  }
+
   [self refreshAllViews];
+  if (engine) [self updateStatusTick:nil];
+  [self relayoutMain];
+  if (configWindow) [self relayoutConfig];
+  if (layoutWindow) [self relayoutLayoutWin];
+  if (machinesWindow) [self relayoutMachinesWin];
+}
+
+- (void)setLangPref:(const std::string&)pref {
+  std::string norm = osyn::i18n::normalizeLangPref(pref);
+  cfg.language = norm;
+  osyn::i18n::setLangFromConfig(norm);
+  [self applyLocalizedTexts];
+
+  // Auto-persist language choice so restarting keeps the selected language.
+  [self applyConfigWindowToModel];
+  [self sanitizeConfig];
+  if (engine) cfg.trustedPeers = engine->trustedPeersSnapshot();
+  std::string err;
+  osyn::saveConfig([[self defaultConfigPath] UTF8String], cfg, err);
+
+  [self appendLog:[NSString stringWithFormat:@"%@：%@",
+                   nsTr("界面语言已切换为", "UI language switched to"),
+                   nsStr(osyn::i18n::langPrefDisplayName(norm))]];
 }
 - (void)langAutoAction:(id)s { (void)s; [self setLangPref:"auto"]; }
 - (void)langZhAction:(id)s { (void)s; [self setLangPref:"zh"]; }
 - (void)langEnAction:(id)s { (void)s; [self setLangPref:"en"]; }
+- (void)mainLangPopupChanged:(id)sender {
+  if (updatingLangControls) return;
+  NSInteger idx = [(NSPopUpButton*)sender indexOfSelectedItem];
+  [self setLangPref:osyn::i18n::langPrefFromIndex(int(idx))];
+}
+- (void)cfgLangPopupChanged:(id)sender {
+  if (updatingLangControls) return;
+  NSInteger idx = [(NSPopUpButton*)sender indexOfSelectedItem];
+  [self setLangPref:osyn::i18n::langPrefFromIndex(int(idx))];
+}
 
 - (void)copyIpAction:(id)sender {
   (void)sender;
@@ -1243,6 +1522,7 @@ static NSString* g_configPath = nil;
     return;
   }
   selectedScreenIndex = -1;
+  if (layoutView) layoutView->draggingIndex = -1;
   [self layoutDidChange];
   [self appendLog:[NSString stringWithFormat:@"%@「%@」", nsTr("已移除被控机", "Removed client"), nsStr(removedName)]];
 }
@@ -1291,6 +1571,7 @@ static NSString* g_configPath = nil;
     if (showApprove) {
       const auto& req = reqs.front();
       pendingApproveName = req.name;
+      pendingApproveFp = req.fingerprint;
       approveBannerLabel.stringValue = [NSString stringWithFormat:@"%@: %@ (%@, %dx%d, FP:%@)",
                                         nsTr("新设备请求加入", "Incoming client request"),
                                         nsStr(req.name), nsStr(req.ip), req.screenW, req.screenH, nsStr(req.fingerprint)];
@@ -1327,7 +1608,9 @@ static NSString* g_configPath = nil;
                                nsTr("控制", "Active"), activeDesc, lockTag]];
     }
   } else {
+    auto [srvHost, srvPort] = engine->connectedServerEndpoint();
     [self syncTrayAndMenus];
+    [self updateMainSummary];
     if (cfg.backend == osyn::Backend::Real && !engine->permissionOk()) {
       [self setStatusDotColor:[NSColor systemRedColor]
                          text:nsTr("被控机运行异常：未获得辅助功能权限", "Client error: Accessibility permission required")];
@@ -1335,13 +1618,14 @@ static NSString* g_configPath = nil;
       NSString* enc = engine->connectionEncrypted() ? @" 🔒" : @"";
       [self setStatusDotColor:[NSColor systemGreenColor]
                          text:[NSString stringWithFormat:@"%@ %@:%d%@",
-                               nsTr("已连接主机", "Connected to Host"), nsStr(cfg.serverHost), cfg.serverPort, enc]];
+                               nsTr("已连接主机", "Connected to Host"), nsStr(srvHost), srvPort, enc]];
     } else {
       [self setStatusDotColor:[NSColor systemOrangeColor]
                          text:[NSString stringWithFormat:@"%@ %@:%d...",
-                               nsTr("正在连接主机", "Connecting to Host"), nsStr(cfg.serverHost), cfg.serverPort]];
+                               nsTr("正在连接主机", "Connecting to Host"), nsStr(srvHost), srvPort]];
     }
-    [self updateConfigWindowFromModel];
+    // Only refresh status labels in Config window (do not overwrite text fields the user is editing).
+    [self updateClientConnStatusInConfig];
   }
   if (needRelayout) [self relayoutMain];
 }
@@ -1393,11 +1677,11 @@ static NSString* g_configPath = nil;
   if (switchRole && !engine) cfg.role = targetRole;
   if (!engine && cfg.discoveryEnabled) uiDiscovery.startClientBrowser(cfg.discoveryPort);
   if (!configWindow) {
-    configWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(140, 80, 740, 620)
+    configWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(140, 80, 740, 656)
         styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable)
         backing:NSBackingStoreBuffered defer:NO];
-    configWindow.title = nsTr("连接与高级配置 — OpenSynergy", "Connection & Advanced Settings");
-    configWindow.minSize = NSMakeSize(680, 580);
+    configWindow.title = nsTr("连接与高级配置 — OpenSynergy", "Connection & Advanced Settings — OpenSynergy");
+    configWindow.minSize = NSMakeSize(700, 624);
     configWindow.delegate = self;
     [configWindow setReleasedWhenClosed:NO];
 
@@ -1417,21 +1701,23 @@ static NSString* g_configPath = nil;
     roleSegment = [NSSegmentedControl segmentedControlWithLabels:@[nsTr("主机 (Server)", "Host (Server)"), nsTr("被控机 (Client)", "Client")]
                                                     trackingMode:NSSegmentSwitchTrackingSelectOne
                                                           target:self action:@selector(configControlChanged:)];
+    roleSegment.toolTip = nsUtf8(osyn::ui::tooltipRole());
     [rc addSubview:roleSegment];
     roleDescLabel = [self mkLabel:@"" font:small11 color:[NSColor secondaryLabelColor]];
     [rc addSubview:roleDescLabel];
     nameCaptionLabel = [self mkLabel:nsTr("本机名称", "Name") font:reg12 color:[NSColor labelColor]];
     [rc addSubview:nameCaptionLabel];
-    nameField = [self mkInput:@"" placeholder:@"MacPC" tooltip:osyn::ui::kTooltipName];
+    nameField = [self mkInput:@"" placeholder:@"MacPC" tooltip:osyn::ui::tooltipName()];
     [rc addSubview:nameField];
     portLabel = [self mkLabel:nsTr("端口", "Port") font:reg12 color:[NSColor labelColor]];
     [rc addSubview:portLabel];
-    portField = [self mkInput:@"24800" placeholder:@"24800" tooltip:osyn::ui::kTooltipPort];
+    portField = [self mkInput:@"24800" placeholder:@"24800" tooltip:osyn::ui::tooltipPort()];
     [rc addSubview:portField];
     backendLabel = [self mkLabel:nsTr("后端", "Backend") font:reg12 color:[NSColor labelColor]];
     [rc addSubview:backendLabel];
     backendPopup = [[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO] autorelease];
     [backendPopup addItemsWithTitles:@[nsTr("真实键鼠", "Real"), nsTr("虚拟测试 (Null)", "Null Test")]];
+    backendPopup.toolTip = nsUtf8(osyn::ui::tooltipBackend());
     backendPopup.target = self; backendPopup.action = @selector(configControlChanged:);
     [rc addSubview:backendPopup];
 
@@ -1443,7 +1729,7 @@ static NSString* g_configPath = nil;
     [sc addSubview:cfgServerTitle];
     cfgIpInfoLabel = [self mkLabel:@"" font:reg12 color:[NSColor labelColor]];
     [sc addSubview:cfgIpInfoLabel];
-    cfgCopyIpBtn = [self mkButton:nsTr("复制 IP", "Copy IP") action:@selector(copyIpAction:) tooltip:nullptr];
+    cfgCopyIpBtn = [self mkButton:nsTr("复制 IP", "Copy IP") action:@selector(copyIpAction:) tooltip:osyn::ui::tooltipCopyIp()];
     [sc addSubview:cfgCopyIpBtn];
     cfgRefreshIpBtn = [self mkButton:nsTr("刷新", "Refresh") action:@selector(refreshIpAction:) tooltip:nullptr];
     [sc addSubview:cfgRefreshIpBtn];
@@ -1459,7 +1745,7 @@ static NSString* g_configPath = nil;
     [cc addSubview:cfgClientTitle];
     serverLabel = [self mkLabel:nsTr("主机 IP", "Host IP") font:reg12 color:[NSColor labelColor]];
     [cc addSubview:serverLabel];
-    serverHostField = [self mkInput:@"127.0.0.1" placeholder:@"192.168.1.20" tooltip:osyn::ui::kTooltipServerHost];
+    serverHostField = [self mkInput:@"127.0.0.1" placeholder:@"192.168.1.20" tooltip:osyn::ui::tooltipServerHost()];
     [cc addSubview:serverHostField];
     discLabel = [self mkLabel:nsTr("局域网发现", "LAN Hosts") font:reg12 color:[NSColor labelColor]];
     [cc addSubview:discLabel];
@@ -1499,6 +1785,7 @@ static NSString* g_configPath = nil;
     [bv addSubview:cfgBehavTitle];
 
     clipSyncCheck = [self mkCheck:nsTr("启用剪贴板同步", "Clipboard Sync") action:@selector(configControlChanged:)];
+    clipSyncCheck.toolTip = nsUtf8(osyn::ui::tooltipClipboardSync());
     [bv addSubview:clipSyncCheck];
     clipMaxLabel = [self mkLabel:nsTr("上限(MB)", "Max(MB)") font:small11 color:[NSColor labelColor]];
     [bv addSubview:clipMaxLabel];
@@ -1541,7 +1828,20 @@ static NSString* g_configPath = nil;
     closeTrayCheck = [self mkCheck:nsTr("关闭窗口隐藏到状态栏", "Close to Menu Bar") action:@selector(configControlChanged:)];
     [bv addSubview:closeTrayCheck];
 
-    cfgSaveBtn = [self mkButton:nsTr("保存配置", "Save Config") action:@selector(saveConfigAction:) tooltip:nullptr];
+    cfgLangLabel = [self mkLabel:nsTr("界面语言 / Language", "Language / 界面语言") font:reg12 color:[NSColor labelColor]];
+    [bv addSubview:cfgLangLabel];
+    cfgLangPopup = [[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO] autorelease];
+    [cfgLangPopup addItemsWithTitles:@[nsTr("跟随系统 (Auto)", "System Auto"), @"简体中文", @"English"]];
+    [cfgLangPopup selectItemAtIndex:osyn::i18n::langPrefToIndex(cfg.language)];
+    cfgLangPopup.toolTip = nsUtf8(osyn::ui::tooltipLanguage());
+    cfgLangPopup.target = self;
+    cfgLangPopup.action = @selector(cfgLangPopupChanged:);
+    [bv addSubview:cfgLangPopup];
+    cfgLangHintLabel = [self mkLabel:nsTr("切换后实时生效并自动保存", "Applies immediately & saves automatically")
+                                font:small11 color:[NSColor secondaryLabelColor]];
+    [bv addSubview:cfgLangHintLabel];
+
+    cfgSaveBtn = [self mkButton:nsTr("保存配置", "Save Config") action:@selector(saveConfigAction:) tooltip:osyn::ui::tooltipSaveConfig()];
     [configRoot addSubview:cfgSaveBtn];
     cfgCloseBtn = [self mkButton:nsTr("关闭", "Close") action:@selector(closeConfigAction:) tooltip:nullptr];
     [configRoot addSubview:cfgCloseBtn];
@@ -1552,6 +1852,7 @@ static NSString* g_configPath = nil;
   [configWindow makeKeyAndOrderFront:nil];
 }
 
+- (void)openSettingsAction:(id)s { (void)s; [self openConfigWindowWithRole:NO targetRole:cfg.role]; }
 - (void)openServerConfigAction:(id)s { (void)s; [self openConfigWindowWithRole:YES targetRole:osyn::Role::Server]; }
 - (void)openClientConfigAction:(id)s { (void)s; [self openConfigWindowWithRole:YES targetRole:osyn::Role::Client]; }
 - (void)closeConfigAction:(id)s { (void)s; if (configWindow) [configWindow close]; }
@@ -1566,16 +1867,16 @@ static NSString* g_configPath = nil;
   double roleH = 104.0;
   cfgRoleBox.frame = NSMakeRect(pad, y, cw, roleH);
   {
-    cfgRoleTitle.frame = NSMakeRect(12, 8, 200, 18);
+    cfgRoleTitle.frame = NSMakeRect(12, 8, 260, 18);
     roleSegment.frame = NSMakeRect(cw - 12 - 280, 6, 280, 24);
     roleDescLabel.frame = NSMakeRect(12, 34, cw - 24, 18);
     double ry = 62.0, x = 12.0;
     nameCaptionLabel.frame = NSMakeRect(x, ry + 3, 56, 18); x += 58;
-    double nW = std::max(100.0, cw - 24 - 58 - 40 - 68 - 44 - 130 - 30);
+    double nW = std::max(100.0, cw - 24 - 58 - 40 - 68 - 58 - 130 - 30);
     nameField.frame = NSMakeRect(x, ry, nW, 23); x += nW + 10;
     portLabel.frame = NSMakeRect(x, ry + 3, 36, 18); x += 40;
     portField.frame = NSMakeRect(x, ry, 68, 23); x += 78;
-    backendLabel.frame = NSMakeRect(x, ry + 3, 40, 18); x += 44;
+    backendLabel.frame = NSMakeRect(x, ry + 3, 54, 18); x += 58;
     backendPopup.frame = NSMakeRect(x, ry - 1, 130, 25);
   }
   y += roleH + 8.0;
@@ -1584,11 +1885,11 @@ static NSString* g_configPath = nil;
   cfgServerBox.frame = NSMakeRect(pad, y, cw, roleMidH);
   {
     cfgServerTitle.frame = NSMakeRect(12, 8, cw - 24, 18);
-    cfgRefreshIpBtn.frame = NSMakeRect(cw - 12 - 60, 32, 60, 24);
-    cfgCopyIpBtn.frame = NSMakeRect(cw - 12 - 60 - 8 - 72, 32, 72, 24);
-    cfgIpInfoLabel.frame = NSMakeRect(12, 35, cw - 170, 18);
-    cfgOpenLayoutBtn.frame = NSMakeRect(12, 64, 150, 26);
-    cfgOpenMachinesBtn.frame = NSMakeRect(172, 64, 150, 26);
+    cfgRefreshIpBtn.frame = NSMakeRect(cw - 12 - 66, 32, 66, 24);
+    cfgCopyIpBtn.frame = NSMakeRect(cw - 12 - 66 - 8 - 76, 32, 76, 24);
+    cfgIpInfoLabel.frame = NSMakeRect(12, 35, cw - 180, 18);
+    cfgOpenLayoutBtn.frame = NSMakeRect(12, 64, 158, 26);
+    cfgOpenMachinesBtn.frame = NSMakeRect(178, 64, 174, 26);
   }
   cfgClientBox.frame = NSMakeRect(pad, y, cw, roleMidH);
   {
@@ -1596,10 +1897,10 @@ static NSString* g_configPath = nil;
     serverLabel.frame = NSMakeRect(12, 34, 56, 18);
     serverHostField.frame = NSMakeRect(70, 31, 180, 23);
     clientConnLabel.frame = NSMakeRect(262, 34, cw - 274, 18);
-    discLabel.frame = NSMakeRect(12, 66, 68, 18);
+    discLabel.frame = NSMakeRect(12, 66, 74, 18);
     discUseBtn.frame = NSMakeRect(cw - 12 - 58, 63, 58, 24);
     discScanBtn.frame = NSMakeRect(cw - 12 - 58 - 6 - 58, 63, 58, 24);
-    discPopup.frame = NSMakeRect(82, 62, std::max(140.0, cw - 82 - 140), 25);
+    discPopup.frame = NSMakeRect(88, 62, std::max(140.0, cw - 88 - 140), 25);
   }
   y += roleMidH + 8.0;
 
@@ -1607,44 +1908,48 @@ static NSString* g_configPath = nil;
   cfgSecBox.frame = NSMakeRect(pad, y, cw, secH);
   {
     cfgSecTitle.frame = NSMakeRect(12, 8, cw - 24, 18);
-    encryptCheck.frame = NSMakeRect(12, 32, 160, 20);
-    requirePairCheck.frame = NSMakeRect(176, 32, 185, 20);
-    pinLabel.frame = NSMakeRect(366, 33, 56, 18);
-    pinField.frame = NSMakeRect(424, 30, std::max(100.0, cw - 436), 23);
-    discoveryCheck.frame = NSMakeRect(12, 58, 180, 20);
-    fpLabel.frame = NSMakeRect(200, 60, cw - 212, 18);
+    encryptCheck.frame = NSMakeRect(12, 32, 168, 20);
+    requirePairCheck.frame = NSMakeRect(184, 32, 185, 20);
+    pinLabel.frame = NSMakeRect(374, 33, 56, 18);
+    pinField.frame = NSMakeRect(432, 30, std::max(100.0, cw - 444), 23);
+    discoveryCheck.frame = NSMakeRect(12, 58, 190, 20);
+    fpLabel.frame = NSMakeRect(208, 60, cw - 220, 18);
   }
   y += secH + 8.0;
 
-  double behavH = std::max(198.0, H - y - pad - 36.0);
+  double behavH = std::max(216.0, H - y - pad - 36.0);
   cfgBehavBox.frame = NSMakeRect(pad, y, cw, behavH);
   {
     cfgBehavTitle.frame = NSMakeRect(12, 8, cw - 24, 18);
     // Row 1: Clipboard
-    clipSyncCheck.frame = NSMakeRect(12, 32, 128, 20);
-    clipMaxLabel.frame = NSMakeRect(144, 34, 54, 18);
-    clipMaxField.frame = NSMakeRect(200, 31, 52, 22);
-    clipTextCheck.frame = NSMakeRect(262, 32, 60, 20);
-    clipImgCheck.frame = NSMakeRect(326, 32, 62, 20);
-    clipFileCheck.frame = NSMakeRect(392, 32, 62, 20);
-    clipLazyCheck.frame = NSMakeRect(460, 32, cw - 472, 20);
+    clipSyncCheck.frame = NSMakeRect(12, 32, 134, 20);
+    clipMaxLabel.frame = NSMakeRect(150, 34, 58, 18);
+    clipMaxField.frame = NSMakeRect(210, 31, 50, 22);
+    clipTextCheck.frame = NSMakeRect(268, 32, 58, 20);
+    clipImgCheck.frame = NSMakeRect(330, 32, 64, 20);
+    clipFileCheck.frame = NSMakeRect(398, 32, 62, 20);
+    clipLazyCheck.frame = NSMakeRect(464, 32, cw - 476, 20);
     // Row 2: Edge anti-accident
-    deadCornerLabel.frame = NSMakeRect(12, 64, 86, 18);
-    deadCornerField.frame = NSMakeRect(100, 61, 48, 22);
-    delayLabel.frame = NSMakeRect(158, 64, 90, 18);
-    delayField.frame = NSMakeRect(250, 61, 52, 22);
-    reqModCheck.frame = NSMakeRect(314, 62, 148, 20);
-    doubleTapCheck.frame = NSMakeRect(466, 62, cw - 478, 20);
+    deadCornerLabel.frame = NSMakeRect(12, 64, 100, 18);
+    deadCornerField.frame = NSMakeRect(114, 61, 46, 22);
+    delayLabel.frame = NSMakeRect(168, 64, 104, 18);
+    delayField.frame = NSMakeRect(274, 61, 50, 22);
+    reqModCheck.frame = NSMakeRect(332, 62, 146, 20);
+    doubleTapCheck.frame = NSMakeRect(482, 62, cw - 494, 20);
     // Row 3: Hotkeys + DragDrop
-    hotkeysCheck.frame = NSMakeRect(12, 94, 340, 20);
-    dragDropCheck.frame = NSMakeRect(360, 94, cw - 372, 20);
+    hotkeysCheck.frame = NSMakeRect(12, 92, 344, 20);
+    dragDropCheck.frame = NSMakeRect(362, 92, cw - 374, 20);
     // Row 4: Wake + Visual Cue
-    wakeCheck.frame = NSMakeRect(12, 122, 200, 20);
-    visualCueCheck.frame = NSMakeRect(220, 122, 200, 20);
+    wakeCheck.frame = NSMakeRect(12, 120, 204, 20);
+    visualCueCheck.frame = NSMakeRect(222, 120, 210, 20);
     // Row 5: Startup & Tray
-    autoStartCheck.frame = NSMakeRect(12, 150, 195, 20);
-    launchLoginCheck.frame = NSMakeRect(212, 150, 170, 20);
-    closeTrayCheck.frame = NSMakeRect(388, 150, cw - 400, 20);
+    autoStartCheck.frame = NSMakeRect(12, 148, 196, 20);
+    launchLoginCheck.frame = NSMakeRect(214, 148, 170, 20);
+    closeTrayCheck.frame = NSMakeRect(390, 148, cw - 402, 20);
+    // Row 6: UI Language
+    cfgLangLabel.frame = NSMakeRect(12, 181, 136, 18);
+    cfgLangPopup.frame = NSMakeRect(152, 177, 184, 25);
+    cfgLangHintLabel.frame = NSMakeRect(344, 181, std::max(120.0, cw - 356), 18);
   }
 
   double by = H - pad - 28.0;
@@ -1668,33 +1973,34 @@ static NSString* g_configPath = nil;
 
     layoutSummaryLabel = [self mkLabel:@"" font:[NSFont boldSystemFontOfSize:13] color:[NSColor labelColor]];
     [layoutRoot addSubview:layoutSummaryLabel];
-    layoutHintLabel = [self mkLabel:nsTr(osyn::ui::kServerLayoutHint, "Drag screens to snap edges; bright green edge = crossing boundary. Live updates while running.")
+    layoutHintLabel = [self mkLabel:nsUtf8(osyn::ui::serverLayoutHint())
                                font:[NSFont systemFontOfSize:11.5] color:[NSColor secondaryLabelColor]];
     [layoutRoot addSubview:layoutHintLabel];
 
     layoutView = [[[LayoutView alloc] initWithFrame:NSZeroRect] autorelease];
     layoutView->screensPtr = &cfg.screens;
     layoutView->controller = self;
+    layoutView.toolTip = nsUtf8(osyn::ui::tooltipLayoutCanvas());
     [layoutRoot addSubview:layoutView];
 
     quickPlaceLabel = [self mkLabel:nsTr("快捷定位：", "Quick Place:") font:[NSFont systemFontOfSize:11.5] color:[NSColor secondaryLabelColor]];
     [layoutRoot addSubview:quickPlaceLabel];
-    placeLeftBtn = [self mkButton:nsTr("← 放左", "← Left") action:@selector(placeLeft:) tooltip:nullptr];
+    placeLeftBtn = [self mkButton:nsTr("← 放左", "← Left") action:@selector(placeLeft:) tooltip:osyn::ui::tooltipQuickPlace()];
     placeLeftBtn.controlSize = NSControlSizeSmall;
     [layoutRoot addSubview:placeLeftBtn];
-    placeRightBtn = [self mkButton:nsTr("→ 放右", "→ Right") action:@selector(placeRight:) tooltip:nullptr];
+    placeRightBtn = [self mkButton:nsTr("→ 放右", "→ Right") action:@selector(placeRight:) tooltip:osyn::ui::tooltipQuickPlace()];
     placeRightBtn.controlSize = NSControlSizeSmall;
     [layoutRoot addSubview:placeRightBtn];
-    placeTopBtn = [self mkButton:nsTr("↑ 放上", "↑ Above") action:@selector(placeTop:) tooltip:nullptr];
+    placeTopBtn = [self mkButton:nsTr("↑ 放上", "↑ Above") action:@selector(placeTop:) tooltip:osyn::ui::tooltipQuickPlace()];
     placeTopBtn.controlSize = NSControlSizeSmall;
     [layoutRoot addSubview:placeTopBtn];
-    placeBottomBtn = [self mkButton:nsTr("↓ 放下", "↓ Below") action:@selector(placeBottom:) tooltip:nullptr];
+    placeBottomBtn = [self mkButton:nsTr("↓ 放下", "↓ Below") action:@selector(placeBottom:) tooltip:osyn::ui::tooltipQuickPlace()];
     placeBottomBtn.controlSize = NSControlSizeSmall;
     [layoutRoot addSubview:placeBottomBtn];
 
     layoutMachinesBtn = [self mkButton:nsTr("控制机器列表...", "Machines...") action:@selector(openMachinesAction:) tooltip:nullptr];
     [layoutRoot addSubview:layoutMachinesBtn];
-    layoutSaveBtn = [self mkButton:nsTr("保存配置", "Save") action:@selector(saveConfigAction:) tooltip:nullptr];
+    layoutSaveBtn = [self mkButton:nsTr("保存配置", "Save") action:@selector(saveConfigAction:) tooltip:osyn::ui::tooltipSaveConfig()];
     [layoutRoot addSubview:layoutSaveBtn];
     [layoutWindow center];
   }
@@ -1827,12 +2133,12 @@ static NSString* g_configPath = nil;
   double addH = 48.0;
   machAddBox.frame = NSMakeRect(pad, y, cw, addH);
   {
-    double addW = 96.0;
-    addClientLabel.frame = NSMakeRect(12, 15, 80, 18);
-    double avail = std::max(180.0, cw - 12 - 80 - 12 - addW - 16);
+    double addW = 108.0;
+    addClientLabel.frame = NSMakeRect(12, 15, 82, 18);
+    double avail = std::max(180.0, cw - 12 - 82 - 12 - addW - 16);
     double nW = avail * 0.54, iW = avail - nW - 8;
-    newNameField.frame = NSMakeRect(94, 12, nW, 24);
-    newIpField.frame = NSMakeRect(94 + nW + 8, 12, iW, 24);
+    newNameField.frame = NSMakeRect(96, 12, nW, 24);
+    newIpField.frame = NSMakeRect(96 + nW + 8, 12, iW, 24);
     addButton.frame = NSMakeRect(cw - 12 - addW, 11, addW, 26);
   }
   y += addH + 10.0;
@@ -1853,19 +2159,19 @@ static NSString* g_configPath = nil;
   }
   y += optH + 10.0;
 
-  removeButton.frame = NSMakeRect(pad, y, 124, 28);
-  machLayoutBtn.frame = NSMakeRect(pad + 132, y, 118, 28);
+  removeButton.frame = NSMakeRect(pad, y, 132, 28);
+  machLayoutBtn.frame = NSMakeRect(pad + 140, y, 132, 28);
   machCloseBtn.frame = NSMakeRect(pad + cw - 80, y, 80, 28);
-  machSaveBtn.frame = NSMakeRect(pad + cw - 80 - 8 - 92, y, 92, 28);
+  machSaveBtn.frame = NSMakeRect(pad + cw - 80 - 8 - 96, y, 96, 28);
 }
 
 - (void)showHelpAction:(id)sender {
   (void)sender;
-  if (helpWindow) { [helpWindow close]; [helpWindow release]; helpWindow = nil; }
+  if (helpWindow) { [helpWindow close]; [helpWindow release]; helpWindow = nil; helpTextView = nil; helpCloseBtn = nil; }
   helpWindow = [[NSWindow alloc] initWithContentRect:NSMakeRect(180, 140, 680, 560)
       styleMask:(NSWindowStyleMaskTitled | NSWindowStyleMaskClosable | NSWindowStyleMaskResizable)
       backing:NSBackingStoreBuffered defer:NO];
-  helpWindow.title = nsTr(osyn::ui::kFullHelpTitle, "OpenSynergy Help & Guide");
+  helpWindow.title = nsUtf8(osyn::ui::fullHelpTitle());
   helpWindow.minSize = NSMakeSize(520, 420);
   [helpWindow setReleasedWhenClosed:NO];
 
@@ -1880,6 +2186,7 @@ static NSString* g_configPath = nil;
   tv.autoresizingMask = NSViewWidthSizable;
   tv.textContainerInset = NSMakeSize(12, 12);
   [[tv textContainer] setWidthTracksTextView:YES];
+  helpTextView = tv;
 
   NSMutableParagraphStyle* ps = [[[NSMutableParagraphStyle alloc] init] autorelease];
   ps.lineSpacing = 4.0;
@@ -1888,8 +2195,9 @@ static NSString* g_configPath = nil;
     NSForegroundColorAttributeName: [NSColor labelColor],
     NSParagraphStyleAttributeName: ps
   };
-  NSString* fullText = [NSString stringWithFormat:@"%@\n\nConfig: %@",
-                        nsStr(osyn::ui::localizedFullHelpBody()), [self defaultConfigPath]];
+  NSString* fullText = [NSString stringWithFormat:@"%@\n\n%@: %@",
+                        nsStr(osyn::ui::localizedFullHelpBody()),
+                        nsTr("配置文件", "Config"), [self defaultConfigPath]];
   [tv.textStorage setAttributedString:[[[NSAttributedString alloc] initWithString:fullText attributes:attrs] autorelease]];
   sv.documentView = tv;
   [hc addSubview:sv];
@@ -1898,6 +2206,7 @@ static NSString* g_configPath = nil;
   closeBtn.bezelStyle = NSBezelStyleRounded;
   closeBtn.frame = NSMakeRect(574, 14, 90, 28);
   closeBtn.autoresizingMask = NSViewMinXMargin | NSViewMaxYMargin;
+  helpCloseBtn = closeBtn;
   [hc addSubview:closeBtn];
   [helpWindow center];
   [helpWindow makeKeyAndOrderFront:nil];
@@ -1906,10 +2215,10 @@ static NSString* g_configPath = nil;
 - (void)showAboutAction:(id)sender {
   (void)sender;
   NSAlert* alert = [[[NSAlert alloc] init] autorelease];
-  alert.messageText = @"OpenSynergy 0.0.2";
-  alert.informativeText = [NSString stringWithFormat:@"%@\n\nConfig: %@",
-                           nsTr(osyn::ui::kAppSubtitle, "Cross-Platform LAN Software KVM (macOS / Windows / Linux)"),
-                           [self defaultConfigPath]];
+  alert.messageText = @"OpenSynergy 0.0.3";
+  alert.informativeText = [NSString stringWithFormat:@"%@\n\n%@: %@",
+                           nsUtf8(osyn::ui::appSubtitle()),
+                           nsTr("配置文件", "Config"), [self defaultConfigPath]];
   [alert runModal];
 }
 
@@ -1953,6 +2262,42 @@ static NSString* g_configPath = nil;
 }
 
 // ---- Menu Bar & Tray ----
+- (void)rebuildTrayMenu {
+  if (!statusItem) return;
+  NSMenu* oldMenu = trayMenu;
+  trayMenu = [[NSMenu alloc] initWithTitle:@"OpenSynergy"];
+  trayMenu.autoenablesItems = NO;
+  trayStatusItem = [trayMenu addItemWithTitle:nsTr("状态：未启动", "Status: Stopped") action:nil keyEquivalent:@""];
+  trayStatusItem.enabled = NO;
+  [trayMenu addItem:[NSMenuItem separatorItem]];
+  [[trayMenu addItemWithTitle:nsTr("显示主窗口", "Show Main Window") action:@selector(showMainWindowAction:) keyEquivalent:@""] setTarget:self];
+  trayStartItem = [trayMenu addItemWithTitle:nsTr("启动共享", "Start Sharing") action:@selector(startStop:) keyEquivalent:@""];
+  trayStartItem.target = self;
+  trayLockItem = [trayMenu addItemWithTitle:nsTr("锁定光标在当前屏幕", "Lock Cursor to Screen") action:@selector(toggleLockAction:) keyEquivalent:@""];
+  trayLockItem.target = self;
+  trayReturnHostItem = [trayMenu addItemWithTitle:nsTr("切回主机", "Return to Host") action:@selector(returnHostAction:) keyEquivalent:@""];
+  trayReturnHostItem.target = self;
+  trayClipItem = [trayMenu addItemWithTitle:nsTr("同步剪贴板", "Clipboard Sync") action:@selector(toggleClipSyncMenuAction:) keyEquivalent:@""];
+  trayClipItem.target = self;
+  [trayMenu addItem:[NSMenuItem separatorItem]];
+  [[trayMenu addItemWithTitle:nsTr("屏幕布局...", "Screen Layout...") action:@selector(openLayoutAction:) keyEquivalent:@""] setTarget:self];
+  [[trayMenu addItemWithTitle:nsTr("连接与高级配置...", "Settings...") action:@selector(openSettingsAction:) keyEquivalent:@""] setTarget:self];
+  NSMenuItem* trayLangItem = [trayMenu addItemWithTitle:nsTr("界面语言 / Language", "Language / 语言") action:nil keyEquivalent:@""];
+  NSMenu* trayLangSub = [[[NSMenu alloc] initWithTitle:@"Language"] autorelease];
+  trayLangSub.autoenablesItems = NO;
+  trayLangAutoItem = [trayLangSub addItemWithTitle:nsTr("跟随系统 (Auto)", "System Auto") action:@selector(langAutoAction:) keyEquivalent:@""];
+  trayLangAutoItem.target = self;
+  trayLangZhItem = [trayLangSub addItemWithTitle:@"简体中文" action:@selector(langZhAction:) keyEquivalent:@""];
+  trayLangZhItem.target = self;
+  trayLangEnItem = [trayLangSub addItemWithTitle:@"English" action:@selector(langEnAction:) keyEquivalent:@""];
+  trayLangEnItem.target = self;
+  trayLangItem.submenu = trayLangSub;
+  [trayMenu addItem:[NSMenuItem separatorItem]];
+  [[trayMenu addItemWithTitle:nsTr("退出 OpenSynergy", "Quit OpenSynergy") action:@selector(quitAppAction:) keyEquivalent:@""] setTarget:self];
+  statusItem.menu = trayMenu;
+  if (oldMenu) [oldMenu release];
+}
+
 - (void)setupStatusItem {
   statusItem = [[[NSStatusBar systemStatusBar] statusItemWithLength:NSVariableStatusItemLength] retain];
   NSImage* img = [NSImage imageNamed:@"TrayIconTemplate"];
@@ -1965,21 +2310,7 @@ static NSString* g_configPath = nil;
   } else {
     statusItem.button.title = @"OS ⇄";
   }
-  trayMenu = [[NSMenu alloc] initWithTitle:@"OpenSynergy"];
-  trayStatusItem = [trayMenu addItemWithTitle:nsTr("状态：未启动", "Status: Stopped") action:nil keyEquivalent:@""];
-  trayStatusItem.enabled = NO;
-  [trayMenu addItem:[NSMenuItem separatorItem]];
-  [trayMenu addItemWithTitle:nsTr("显示主窗口", "Show Main Window") action:@selector(showMainWindowAction:) keyEquivalent:@""];
-  trayStartItem = [trayMenu addItemWithTitle:nsTr("启动共享", "Start Sharing") action:@selector(startStop:) keyEquivalent:@""];
-  trayLockItem = [trayMenu addItemWithTitle:nsTr("锁定光标在当前屏幕", "Lock Cursor to Screen") action:@selector(toggleLockAction:) keyEquivalent:@""];
-  trayReturnHostItem = [trayMenu addItemWithTitle:nsTr("切回主机", "Return to Host") action:@selector(returnHostAction:) keyEquivalent:@""];
-  trayClipItem = [trayMenu addItemWithTitle:nsTr("同步剪贴板", "Clipboard Sync") action:@selector(toggleClipSyncMenuAction:) keyEquivalent:@""];
-  [trayMenu addItem:[NSMenuItem separatorItem]];
-  [trayMenu addItemWithTitle:nsTr("屏幕布局...", "Screen Layout...") action:@selector(openLayoutAction:) keyEquivalent:@""];
-  [trayMenu addItemWithTitle:nsTr("连接与高级配置...", "Settings...") action:@selector(openServerConfigAction:) keyEquivalent:@""];
-  [trayMenu addItem:[NSMenuItem separatorItem]];
-  [trayMenu addItemWithTitle:nsTr("退出 OpenSynergy", "Quit OpenSynergy") action:@selector(quitAppAction:) keyEquivalent:@""];
-  statusItem.menu = trayMenu;
+  [self rebuildTrayMenu];
 }
 
 - (void)setupMenus {
@@ -1996,30 +2327,40 @@ static NSString* g_configPath = nil;
   NSMenuItem* svcItem = [[[NSMenuItem alloc] init] autorelease];
   [mainMenu addItem:svcItem];
   NSMenu* svcMenu = [[[NSMenu alloc] initWithTitle:nsTr("服务", "Service")] autorelease];
+  svcMenu.autoenablesItems = NO;
   menuStartItem = [svcMenu addItemWithTitle:nsTr("启动共享", "Start Sharing") action:@selector(startStop:) keyEquivalent:@"r"];
+  menuStartItem.target = self;
   menuLockItem = [svcMenu addItemWithTitle:nsTr("锁定光标在当前屏幕", "Lock Cursor to Screen") action:@selector(toggleLockAction:) keyEquivalent:@"l"];
-  [svcMenu addItemWithTitle:nsTr("保存配置", "Save Config") action:@selector(saveConfigAction:) keyEquivalent:@"s"];
+  menuLockItem.target = self;
+  [[svcMenu addItemWithTitle:nsTr("保存配置", "Save Config") action:@selector(saveConfigAction:) keyEquivalent:@"s"] setTarget:self];
   [svcMenu addItem:[NSMenuItem separatorItem]];
-  [svcMenu addItemWithTitle:nsTr("请求辅助功能权限...", "Request Accessibility...") action:@selector(requestPermAction:) keyEquivalent:@""];
-  [svcMenu addItemWithTitle:nsTr("打开系统辅助功能设置...", "Open Accessibility Settings...") action:@selector(openPermSettingsAction:) keyEquivalent:@""];
+  [[svcMenu addItemWithTitle:nsTr("请求辅助功能权限...", "Request Accessibility...") action:@selector(requestPermAction:) keyEquivalent:@""] setTarget:self];
+  [[svcMenu addItemWithTitle:nsTr("打开系统辅助功能设置...", "Open Accessibility Settings...") action:@selector(openPermSettingsAction:) keyEquivalent:@""] setTarget:self];
   svcItem.submenu = svcMenu;
 
   NSMenuItem* cfgItem = [[[NSMenuItem alloc] init] autorelease];
   [mainMenu addItem:cfgItem];
   NSMenu* cfgMenu = [[[NSMenu alloc] initWithTitle:nsTr("连接配置", "Config")] autorelease];
-  [cfgMenu addItemWithTitle:nsTr("服务端配置 (主机模式)...", "Server Config (Host)...") action:@selector(openServerConfigAction:) keyEquivalent:@"1"];
-  [cfgMenu addItemWithTitle:nsTr("客户端配置 (被控机模式)...", "Client Config...") action:@selector(openClientConfigAction:) keyEquivalent:@"2"];
+  cfgMenu.autoenablesItems = NO;
+  [[cfgMenu addItemWithTitle:nsTr("服务端配置 (主机模式)...", "Server Config (Host)...") action:@selector(openServerConfigAction:) keyEquivalent:@"1"] setTarget:self];
+  [[cfgMenu addItemWithTitle:nsTr("客户端配置 (被控机模式)...", "Client Config...") action:@selector(openClientConfigAction:) keyEquivalent:@"2"] setTarget:self];
   [cfgMenu addItem:[NSMenuItem separatorItem]];
   menuClipSyncItem = [cfgMenu addItemWithTitle:nsTr("同步剪贴板 (实时生效)", "Clipboard Sync (Live)") action:@selector(toggleClipSyncMenuAction:) keyEquivalent:@""];
+  menuClipSyncItem.target = self;
   [cfgMenu addItem:[NSMenuItem separatorItem]];
   menuCopyIpItem = [cfgMenu addItemWithTitle:nsTr("复制本机局域网 IP", "Copy Local LAN IP") action:@selector(copyIpAction:) keyEquivalent:@""];
-  [cfgMenu addItemWithTitle:nsTr("刷新本机局域网 IP", "Refresh LAN IP") action:@selector(refreshIpAction:) keyEquivalent:@""];
+  menuCopyIpItem.target = self;
+  [[cfgMenu addItemWithTitle:nsTr("刷新本机局域网 IP", "Refresh LAN IP") action:@selector(refreshIpAction:) keyEquivalent:@""] setTarget:self];
   [cfgMenu addItem:[NSMenuItem separatorItem]];
   NSMenuItem* langItem = [cfgMenu addItemWithTitle:nsTr("界面语言 / Language", "Language / 语言") action:nil keyEquivalent:@""];
   NSMenu* langMenu = [[[NSMenu alloc] initWithTitle:@"Language"] autorelease];
+  langMenu.autoenablesItems = NO;
   menuLangAutoItem = [langMenu addItemWithTitle:nsTr("跟随系统 (Auto)", "System Auto") action:@selector(langAutoAction:) keyEquivalent:@""];
+  menuLangAutoItem.target = self;
   menuLangZhItem = [langMenu addItemWithTitle:@"简体中文" action:@selector(langZhAction:) keyEquivalent:@""];
+  menuLangZhItem.target = self;
   menuLangEnItem = [langMenu addItemWithTitle:@"English" action:@selector(langEnAction:) keyEquivalent:@""];
+  menuLangEnItem.target = self;
   langItem.submenu = langMenu;
   cfgItem.submenu = cfgMenu;
 
@@ -2056,19 +2397,20 @@ static NSString* g_configPath = nil;
   double W = cb.size.width, H = cb.size.height;
   double pad = 14.0, cw = W - pad * 2, y = pad;
 
-  double headerH = 88.0;
+  double headerH = 98.0;
   headerBox.frame = NSMakeRect(pad, y, cw, headerH);
   {
-    double startW = 104.0, lockW = 86.0, copyW = 74.0;
-    startButton.frame = NSMakeRect(cw - 12 - startW, 12, startW, 28);
-    lockButton.frame = NSMakeRect(cw - 12 - startW - 8 - lockW, 12, lockW, 28);
-    copyIpButton.frame = NSMakeRect(cw - 12 - copyW, 46, copyW, 23);
+    double startW = 104.0, lockW = 86.0, rightColW = 104.0;
+    startButton.frame = NSMakeRect(cw - 12 - startW, 10, startW, 28);
+    lockButton.frame = NSMakeRect(cw - 12 - startW - 8 - lockW, 10, lockW, 28);
+    copyIpButton.frame = NSMakeRect(cw - 12 - rightColW, 42, rightColW, 22);
+    mainLangPopup.frame = NSMakeRect(cw - 12 - rightColW, 68, rightColW, 22);
 
     double rightLimit = lockButton.hidden ? (cw - 12 - startW - 10) : (cw - 12 - startW - 8 - lockW - 10);
     statusDotLabel.frame = NSMakeRect(12, 14, 16, 20);
     statusLabel.frame = NSMakeRect(28, 14, std::max(160.0, rightLimit - 28), 20);
-    infoSummaryLabel.frame = NSMakeRect(14, 42, std::max(180.0, cw - 12 - copyW - 26), 18);
-    subInfoLabel.frame = NSMakeRect(14, 64, cw - 28, 17);
+    infoSummaryLabel.frame = NSMakeRect(14, 44, std::max(180.0, cw - 12 - rightColW - 26), 18);
+    subInfoLabel.frame = NSMakeRect(14, 70, std::max(180.0, cw - 12 - rightColW - 26), 18);
   }
   y += headerH + 8.0;
 
@@ -2131,6 +2473,9 @@ static NSString* g_configPath = nil;
 }
 
 - (void)windowWillClose:(NSNotification*)n {
+  if (n.object == configWindow) {
+    uiDiscovery.stop();
+  }
   if (n.object == mainWindow && (!cfg.closeToTray || quittingApp)) {
     [NSApp terminate:nil];
   }
@@ -2175,6 +2520,7 @@ static NSString* g_configPath = nil;
       backing:NSBackingStoreBuffered defer:NO];
   win.title = nsTr("OpenSynergy — 跨系统键鼠共享", "OpenSynergy — Cross-Platform Software KVM");
   win.minSize = NSMakeSize(680, 440);
+  [win setReleasedWhenClosed:NO];
   mainWindow = win;
   win.delegate = self;
 
@@ -2204,9 +2550,18 @@ static NSString* g_configPath = nil;
   lockButton = [self mkButton:nsTr("🔓 锁屏", "🔓 Lock") action:@selector(toggleLockAction:) tooltip:nullptr];
   lockButton.hidden = YES;
   [hc addSubview:lockButton];
-  copyIpButton = [self mkButton:nsTr("复制 IP", "Copy IP") action:@selector(copyIpAction:) tooltip:nullptr];
+  copyIpButton = [self mkButton:nsTr("复制 IP", "Copy IP") action:@selector(copyIpAction:) tooltip:osyn::ui::tooltipCopyIp()];
   copyIpButton.controlSize = NSControlSizeSmall;
   [hc addSubview:copyIpButton];
+  mainLangPopup = [[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO] autorelease];
+  mainLangPopup.controlSize = NSControlSizeSmall;
+  mainLangPopup.font = [NSFont systemFontOfSize:11];
+  [mainLangPopup addItemsWithTitles:@[nsTr("跟随系统", "Auto"), @"简体中文", @"English"]];
+  [mainLangPopup selectItemAtIndex:osyn::i18n::langPrefToIndex(cfg.language)];
+  mainLangPopup.toolTip = nsUtf8(osyn::ui::tooltipLanguage());
+  mainLangPopup.target = self;
+  mainLangPopup.action = @selector(mainLangPopupChanged:);
+  [hc addSubview:mainLangPopup];
 
   // Permission banner
   permBannerBox = [self mkCardBox];
@@ -2288,14 +2643,15 @@ static NSString* g_configPath = nil;
   [lc addSubview:logScroll];
 
   osyn::Logger::instance().setSink([](const std::string& line) {
-    if (!g_controller) return;
-    NSString* ns = nsStr(line);
-    if (ns) [g_controller appendLog:ns];
+    MacController* ctrl = g_controller;
+    if (!ctrl) return;
+    [ctrl appendLogFromCpp:line];
   });
 
   [self refreshLanIps:NO];
   [self refreshAllViews];
-  [self appendLog:[NSString stringWithFormat:@"OpenSynergy 0.0.2 ready. Config: %@", [self defaultConfigPath]]];
+  [self appendLog:[NSString stringWithFormat:nsTr("OpenSynergy 0.0.3 已就绪。配置文件：%@",
+                                                  "OpenSynergy 0.0.3 ready. Config: %@"), [self defaultConfigPath]]];
 
   statusTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
                                                  target:self
@@ -2316,12 +2672,16 @@ static NSString* g_configPath = nil;
   (void)n;
   uiDiscovery.stop();
   osyn::Logger::instance().setSink(nullptr);
+  g_controller = nil;
   if (statusTimer) { [statusTimer invalidate]; statusTimer = nil; }
   if (engine) { engine->stop(); delete engine; engine = nullptr; }
   if (statusItem) {
     [[NSStatusBar systemStatusBar] removeStatusItem:statusItem];
     [statusItem release]; statusItem = nil;
   }
+  if (trayMenu) { [trayMenu release]; trayMenu = nil; }
+  logView = nil;
+  mainWindow = nil;
 }
 
 - (BOOL)applicationShouldTerminateAfterLastWindowClosed:(NSApplication*)sender {
@@ -2331,16 +2691,20 @@ static NSString* g_configPath = nil;
 @end
 
 int main(int argc, const char* argv[]) {
+  const char* cfgArg = nullptr;
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
-      std::printf("OpenSynergy 0.0.2 (macOS GUI). Headless runs: use open-synergy-cli --help\n");
+      std::printf("OpenSynergy 0.0.3 (macOS GUI). Headless runs: use open-synergy-cli --help\n");
       return 0;
     }
     if (std::strcmp(argv[i], "--config") == 0 && i + 1 < argc) {
-      g_configPath = [NSString stringWithUTF8String:argv[++i]];
+      cfgArg = argv[++i];
     }
   }
   @autoreleasepool {
+    if (cfgArg) {
+      g_configPath = [[NSString alloc] initWithUTF8String:cfgArg];
+    }
     NSApplication* app = [NSApplication sharedApplication];
     [app setActivationPolicy:NSApplicationActivationPolicyRegular];
     MacController* controller = [[MacController alloc] init];

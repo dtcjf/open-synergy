@@ -25,6 +25,11 @@ struct SharedEdge {
 std::optional<std::string> neighborInDirection(const std::vector<ScreenRect>& screens,
                                                const std::string& from, Direction dir);
 
+// Cursor-aware neighbour lookup along `dir` that matches the neighbour whose perpendicular
+// edge interval covers `(vx, vy)` (supporting multiple stacked/side-by-side neighbours).
+std::optional<std::string> neighborAtPoint(const std::vector<ScreenRect>& screens,
+                                           const std::string& from, Direction dir, int vx, int vy);
+
 // If (vx,vy) is outside `current`'s rect, report which edge was exited,
 // which neighbour is entered, and the mapped entry point in virtual
 // coordinates (along-edge position mapped proportionally).

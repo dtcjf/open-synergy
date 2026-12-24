@@ -13,11 +13,18 @@
 #include "Logger.h"
 #include <algorithm>
 #include <cstddef>
+#include <filesystem>
 
 namespace osyn {
 
+namespace {
+uint64_t progressKey(bool sending, uint32_t transferId) {
+  return (uint64_t(sending ? 1ULL : 0ULL) << 32) | uint64_t(transferId);
+}
+}  // namespace
+
 size_t Engine::clipMaxBytes() const {
-  int mb = std::min(std::max(cfg_.clipboardMaxMB, 1), 1024);
+  int mb = std::clamp(liveOptionsSnapshot().clipboardMaxMB, 1, 1024);
   return size_t(mb) * 1024 * 1024;
 }
 
@@ -29,9 +36,20 @@ void Engine::postClipEvent(ClipEvent ev) {
 }
 
 void Engine::updateClipProgress(bool active, bool sending, const std::string& peer,
-                                const std::string& summary, uint64_t done, uint64_t total) {
+                                const std::string& summary, uint64_t done, uint64_t total,
+                                uint32_t transferId) {
   std::lock_guard<std::mutex> lk(clipProgressMu_);
-  clipProgress_.active = active;
+  uint64_t key = (transferId == 0) ? 0ULL : progressKey(sending, transferId);
+  if (!active) {
+    // Only clear progress if it belongs to this transfer (or unconditional reset when transferId == 0).
+    if (key == 0ULL || activeClipProgressKey_ == key) {
+      clipProgress_ = ClipTransferProgress{};
+      activeClipProgressKey_ = 0;
+    }
+    return;
+  }
+  activeClipProgressKey_ = key;
+  clipProgress_.active = true;
   clipProgress_.sending = sending;
   clipProgress_.peer = peer;
   clipProgress_.summary = summary;
@@ -96,10 +114,10 @@ void Engine::onClipboardStreamFrame(const Frame& f, ClipStreamDecoder& dec, cons
       std::string root = clipboard_ ? clipboard_->receiveRoot() : "";
       if (!dec.begin(id, total, clipMaxBytes(), root, err)) {
         if (!err.empty()) OSYN_LOGW("clipboard: " + err);
-        updateClipProgress(false, false, "", "", 0, 0);
+        updateClipProgress(false, false, "", "", 0, 0, id);
         return;
       }
-      updateClipProgress(true, false, origin.empty() ? "server" : origin, formatBytes(total), 0, total);
+      updateClipProgress(true, false, origin.empty() ? "server" : origin, formatBytes(total), 0, total, id);
       break;
     }
     case MsgType::ClipboardStreamChunk: {
@@ -107,13 +125,14 @@ void Engine::onClipboardStreamFrame(const Frame& f, ClipStreamDecoder& dec, cons
       if (!r.u32(id) || !r.u32(seq)) return;
       if (!dec.active() || dec.transferId() != id) return;
       std::string err;
-      if (!dec.feed(r.cur(), r.remaining(), err)) {
+      if (!dec.checkAndAdvanceSeq(seq, err) || !dec.feed(r.cur(), r.remaining(), err)) {
         if (!err.empty()) OSYN_LOGW("clipboard: " + err);
-        updateClipProgress(false, false, "", "", 0, 0);
+        dec.reset();
+        updateClipProgress(false, false, "", "", 0, 0, id);
         return;
       }
       updateClipProgress(true, false, origin.empty() ? "server" : origin,
-                         formatBytes(dec.totalBytes()), dec.bytesReceived(), dec.totalBytes());
+                         formatBytes(dec.totalBytes()), dec.bytesReceived(), dec.totalBytes(), id);
       break;
     }
     case MsgType::ClipboardStreamEnd: {
@@ -121,16 +140,17 @@ void Engine::onClipboardStreamFrame(const Frame& f, ClipStreamDecoder& dec, cons
       uint64_t hash = 0;
       uint8_t status = 0;
       if (!r.u32(id) || !r.u64(hash) || !r.u8(status)) return;
-      updateClipProgress(false, false, "", "", 0, 0);
+      updateClipProgress(false, false, "", "", 0, 0, id);
       if (!dec.active() || dec.transferId() != id) return;
       if (status != 0) {
         dec.reset();
-        OSYN_LOGI("clipboard stream cancelled/aborted by peer");
+        OSYN_LOGI(status == 1 ? "clipboard stream cancelled by peer"
+                              : "clipboard stream aborted due to peer read error");
         return;
       }
       ClipboardContent content;
       std::string err;
-      bool ok = dec.finish(hash, content, err);
+      bool ok = dec.finish(hash, content, err, true);
       if (!err.empty()) OSYN_LOGW("clipboard: " + err);
       if (!ok) return;
       ClipEvent ev;
@@ -173,7 +193,7 @@ void Engine::onClipboardStreamFrame(const Frame& f, ClipStreamDecoder& dec, cons
 }
 
 void Engine::onDragDropFrame(const Frame& f, ClipStreamDecoder& dec) {
-  if (!cfg_.dragDropEnabled) return;
+  if (!liveOptionsSnapshot().dragDropEnabled) return;
   Reader r(f.payload);
   switch (f.type) {
     case MsgType::DragDropStart: {
@@ -181,12 +201,13 @@ void Engine::onDragDropFrame(const Frame& f, ClipStreamDecoder& dec) {
       uint64_t total = 0;
       if (!r.u32(id) || !r.u64(total) || !r.u32(fileCount)) return;
       std::string err;
-      std::string root = (cfg_.backend == Backend::Null) ? "" : defaultDragDropReceiveRoot();
+      std::string root = clipboard_ ? clipboard_->dragReceiveRoot() : "";
       if (!dec.begin(id, total, clipMaxBytes(), root, err)) {
         if (!err.empty()) OSYN_LOGW("drag-drop: " + err);
+        updateClipProgress(false, false, "", "", 0, 0, id);
         return;
       }
-      updateClipProgress(true, false, "server", "drag-drop " + formatBytes(total), 0, total);
+      updateClipProgress(true, false, "server", "drag-drop " + formatBytes(total), 0, total, id);
       break;
     }
     case MsgType::DragDropChunk: {
@@ -194,13 +215,14 @@ void Engine::onDragDropFrame(const Frame& f, ClipStreamDecoder& dec) {
       if (!r.u32(id) || !r.u32(seq)) return;
       if (!dec.active() || dec.transferId() != id) return;
       std::string err;
-      if (!dec.feed(r.cur(), r.remaining(), err)) {
+      if (!dec.checkAndAdvanceSeq(seq, err) || !dec.feed(r.cur(), r.remaining(), err)) {
         if (!err.empty()) OSYN_LOGW("drag-drop: " + err);
-        updateClipProgress(false, false, "", "", 0, 0);
+        dec.reset();
+        updateClipProgress(false, false, "", "", 0, 0, id);
         return;
       }
       updateClipProgress(true, false, "server", "drag-drop " + formatBytes(dec.totalBytes()),
-                         dec.bytesReceived(), dec.totalBytes());
+                         dec.bytesReceived(), dec.totalBytes(), id);
       break;
     }
     case MsgType::DragDropEnd: {
@@ -208,12 +230,16 @@ void Engine::onDragDropFrame(const Frame& f, ClipStreamDecoder& dec) {
       int32_t x = 0, y = 0;
       uint8_t status = 0;
       if (!r.u32(id) || !r.i32(x) || !r.i32(y) || !r.u8(status)) return;
-      updateClipProgress(false, false, "", "", 0, 0);
+      updateClipProgress(false, false, "", "", 0, 0, id);
       if (!dec.active() || dec.transferId() != id) return;
-      if (status != 0) { dec.reset(); return; }
+      if (status != 0) {
+        dec.reset();
+        OSYN_LOGI(status == 1 ? "drag-drop cancelled by peer" : "drag-drop aborted by peer");
+        return;
+      }
       ClipboardContent content;
       std::string err;
-      bool ok = dec.finish(0, content, err);
+      bool ok = dec.finish(0, content, err, false);
       if (!err.empty()) OSYN_LOGW("drag-drop: " + err);
       if (!ok) return;
       std::vector<std::string> paths = content.filePaths;
@@ -221,12 +247,14 @@ void Engine::onDragDropFrame(const Frame& f, ClipStreamDecoder& dec) {
         for (const auto& fe : content.files) paths.push_back(fe.relPath);
       }
       if (injector_) injector_->notifyDroppedFiles(paths, int(x), int(y));
-      // Also put dropped files on clipboard so user can Cmd+V / Ctrl+V anywhere immediately.
-      ClipEvent ev;
-      ev.kind = ClipEvent::RemoteContent;
-      ev.name = "";
-      ev.content = std::make_shared<ClipboardContent>(std::move(content));
-      postClipEvent(std::move(ev));
+      // Put dropped files on clipboard only when clipboard sync is enabled.
+      if (clipEnabledLive_.load(std::memory_order_acquire)) {
+        ClipEvent ev;
+        ev.kind = ClipEvent::RemoteContent;
+        ev.name = "";
+        ev.content = std::make_shared<ClipboardContent>(std::move(content));
+        postClipEvent(std::move(ev));
+      }
       OSYN_LOGI("drag-drop received " + std::to_string(paths.size()) + " item(s)");
       break;
     }
@@ -257,7 +285,7 @@ bool Engine::sendClipboardStream(const std::shared_ptr<TcpConnection>& conn,
     return false;
   }
 
-  updateClipProgress(true, true, peerName, sum, 0, total);
+  updateClipProgress(true, true, peerName, sum, 0, total, id);
   std::vector<uint8_t> chunk;
   uint32_t seq = 0;
   uint64_t sent = 0;
@@ -270,24 +298,32 @@ bool Engine::sendClipboardStream(const std::shared_ptr<TcpConnection>& conn,
     if (!conn->sendBulkFrameBlocking(MsgType::ClipboardStreamChunk,
                                      payloadClipStreamChunk(id, seq++, chunk.data(), chunk.size()),
                                      &clipRunning_)) {
-      updateClipProgress(false, false, "", "", 0, 0);
+      updateClipProgress(false, true, "", "", 0, 0, id);
       conn->clearBulk();
       return false;
     }
     sent += chunk.size();
-    updateClipProgress(true, true, peerName, sum, sent, total);
+    updateClipProgress(true, true, peerName, sum, sent, total, id);
+  }
+
+  if (enc.failed()) {
+    OSYN_LOGW("clipboard stream aborted: " + enc.lastError());
+    conn->clearBulk();
+    conn->sendFrame(MsgType::ClipboardStreamEnd, payloadClipStreamEnd(id, 0, 2));
+    updateClipProgress(false, true, "", "", 0, 0, id);
+    return false;
   }
 
   outHash = enc.runningHash();
   if (cancelled) {
     conn->clearBulk();
     conn->sendFrame(MsgType::ClipboardStreamEnd, payloadClipStreamEnd(id, 0, 1));
-    updateClipProgress(false, false, "", "", 0, 0);
+    updateClipProgress(false, true, "", "", 0, 0, id);
     return false;
   }
   bool ok = conn->sendBulkFrameBlocking(MsgType::ClipboardStreamEnd,
                                         payloadClipStreamEnd(id, outHash, 0), &clipRunning_);
-  updateClipProgress(false, false, "", "", 0, 0);
+  updateClipProgress(false, true, "", "", 0, 0, id);
   return ok;
 }
 
@@ -301,42 +337,58 @@ bool Engine::sendDragDropFiles(const std::shared_ptr<TcpConnection>& conn,
     if (!err.empty()) OSYN_LOGW("drag-drop: " + err);
     return false;
   }
+  clipCancelFlag_.store(false, std::memory_order_release);
   uint32_t id = ++clipNextId_;
   uint64_t total = enc.totalWireBytes();
   if (!conn->sendBulkFrameBlocking(MsgType::DragDropStart,
                                    payloadDragStart(id, total, enc.fileCount()), &clipRunning_)) {
     return false;
   }
-  updateClipProgress(true, true, peerName, "drag-drop " + enc.summary(), 0, total);
+  updateClipProgress(true, true, peerName, "drag-drop " + enc.summary(), 0, total, id);
   std::vector<uint8_t> chunk;
   uint32_t seq = 0;
   uint64_t sent = 0;
+  bool cancelled = false;
   while (enc.nextChunk(chunk, kClipChunkBytes)) {
-    if (!running_.load(std::memory_order_acquire)) {
-      updateClipProgress(false, false, "", "", 0, 0);
-      return false;
+    if (clipCancelFlag_.load(std::memory_order_acquire) || !running_.load(std::memory_order_acquire)) {
+      cancelled = true;
+      break;
     }
     if (!conn->sendBulkFrameBlocking(MsgType::DragDropChunk,
                                      payloadDragChunk(id, seq++, chunk.data(), chunk.size()),
                                      &clipRunning_)) {
-      updateClipProgress(false, false, "", "", 0, 0);
+      updateClipProgress(false, true, "", "", 0, 0, id);
+      conn->clearBulk();
       return false;
     }
     sent += chunk.size();
-    updateClipProgress(true, true, peerName, "drag-drop " + enc.summary(), sent, total);
+    updateClipProgress(true, true, peerName, "drag-drop " + enc.summary(), sent, total, id);
+  }
+  if (enc.failed()) {
+    OSYN_LOGW("drag-drop aborted: " + enc.lastError());
+    conn->clearBulk();
+    conn->sendFrame(MsgType::DragDropEnd, payloadDragEnd(id, dropX, dropY, 2));
+    updateClipProgress(false, true, "", "", 0, 0, id);
+    return false;
+  }
+  if (cancelled) {
+    conn->clearBulk();
+    conn->sendFrame(MsgType::DragDropEnd, payloadDragEnd(id, dropX, dropY, 1));
+    updateClipProgress(false, true, "", "", 0, 0, id);
+    return false;
   }
   bool ok = conn->sendBulkFrameBlocking(MsgType::DragDropEnd,
                                         payloadDragEnd(id, dropX, dropY, 0), &clipRunning_);
-  updateClipProgress(false, false, "", "", 0, 0);
+  updateClipProgress(false, true, "", "", 0, 0, id);
   if (ok) OSYN_LOGI("drag-drop sent to " + peerName + ": " + enc.summary());
   return ok;
 }
 
 void Engine::clipboardLoop() {
+  namespace fs = std::filesystem;
   IClipboard* clip = clipboard_.get();
   if (!clip) return;
   const bool isServer = (cfg_.role == Role::Server);
-  const size_t maxBytes = clipMaxBytes();
   constexpr int64_t kDebounceMs = 150;
 
   uint64_t lastSeen = clip->changeCount();
@@ -355,7 +407,8 @@ void Engine::clipboardLoop() {
   // Client state.
   uint64_t lastSyncedSig = 0;
 
-  auto computeSig = [&](const ClipboardContent& c, uint64_t& outWireSize, uint8_t& outFlags, std::string& outSum) -> uint64_t {
+  auto computeSig = [&](const ClipboardContent& c, size_t maxBytes,
+                        uint64_t& outWireSize, uint8_t& outFlags, std::string& outSum) -> uint64_t {
     ClipStreamEncoder probe;
     std::string err;
     if (!probe.initFromContent(c, maxBytes, err)) {
@@ -367,33 +420,57 @@ void Engine::clipboardLoop() {
     outWireSize = probe.totalWireBytes();
     outFlags = probe.flags();
     outSum = probe.summary();
-    // Cheap fingerprint for dedup without loading large disk files: hash metadata + small content.
+    // Cheap fingerprint for dedup without loading large disk files:
+    // hash metadata + small content + file last_write_time/size.
     std::vector<uint8_t> key;
     key.insert(key.end(), c.text.begin(), c.text.end());
     size_t imgSample = std::min<size_t>(c.image.size(), 4096);
     key.insert(key.end(), c.image.begin(), c.image.begin() + std::ptrdiff_t(imgSample));
-    for (const auto& p : c.filePaths) key.insert(key.end(), p.begin(), p.end());
+    for (const auto& p : c.filePaths) {
+      key.insert(key.end(), p.begin(), p.end());
+      key.push_back(0);
+      std::error_code ec;
+      fs::path fp;
+      try { fp = fs::u8path(p); } catch (...) { fp = fs::path(p); }
+      auto mtime = fs::last_write_time(fp, ec);
+      if (!ec) {
+        int64_t ticks = int64_t(mtime.time_since_epoch().count());
+        const auto* b = reinterpret_cast<const uint8_t*>(&ticks);
+        key.insert(key.end(), b, b + sizeof(ticks));
+      }
+      auto fsz = fs::file_size(fp, ec);
+      if (!ec) {
+        uint64_t sz = uint64_t(fsz);
+        const auto* b = reinterpret_cast<const uint8_t*>(&sz);
+        key.insert(key.end(), b, b + sizeof(sz));
+      }
+    }
     for (const auto& f : c.files) {
       key.insert(key.end(), f.relPath.begin(), f.relPath.end());
-      size_t fs = std::min<size_t>(f.data.size(), 1024);
-      key.insert(key.end(), f.data.begin(), f.data.begin() + std::ptrdiff_t(fs));
+      size_t fsSample = std::min<size_t>(f.data.size(), 1024);
+      key.insert(key.end(), f.data.begin(), f.data.begin() + std::ptrdiff_t(fsSample));
     }
     uint64_t h = hashBytes(key) ^ (outWireSize * 1099511628211ULL);
     return h ? h : 1ULL;
   };
 
+  enum class ReadStatus { Ok, Empty, Failed };
+
   auto readLocal = [&](std::shared_ptr<ClipboardContent>& contentOut, uint64_t& sig,
-                       uint64_t& wireSize, uint8_t& flags, std::string& summary) -> bool {
-    if (!clipEnabledLive_.load(std::memory_order_acquire)) return false;
+                       uint64_t& wireSize, uint8_t& flags, std::string& summary) -> ReadStatus {
+    if (!clipEnabledLive_.load(std::memory_order_acquire)) return ReadStatus::Empty;
+    LiveEngineOptions opts = liveOptionsSnapshot();
+    size_t maxBytes = size_t(std::clamp(opts.clipboardMaxMB, 1, 1024)) * 1024 * 1024;
     auto c = std::make_shared<ClipboardContent>();
     std::string note;
-    bool ok = clip->readFiltered(*c, maxBytes, cfg_.clipSyncText, cfg_.clipSyncImage, cfg_.clipSyncFiles, note);
+    bool ok = clip->readFiltered(*c, maxBytes, opts.clipSyncText, opts.clipSyncImage, opts.clipSyncFiles, note);
     if (!note.empty()) OSYN_LOGW("clipboard: " + note);
-    if (!ok || c->empty()) return false;
-    sig = computeSig(*c, wireSize, flags, summary);
-    if (sig == 0) return false;
+    if (!ok) return note.empty() ? ReadStatus::Empty : ReadStatus::Failed;
+    if (c->empty()) return ReadStatus::Empty;
+    sig = computeSig(*c, maxBytes, wireSize, flags, summary);
+    if (sig == 0) return ReadStatus::Failed;
     contentOut = std::move(c);
-    return true;
+    return ReadStatus::Ok;
   };
 
   auto applyRemoteContent = [&](const ClipboardContent& c, const std::string& from) {
@@ -415,19 +492,38 @@ void Engine::clipboardLoop() {
     return it != clients_.end() ? it->second.conn : nullptr;
   };
 
+  auto pollLocalChange = [&](bool immediate) {
+    if (!clipEnabledLive_.load(std::memory_order_acquire)) return;
+    uint64_t cc = clip->changeCount();
+    if (cc != lastSeen) {
+      lastSeen = cc;
+      if (cc != ignoreSeq) {
+        if (immediate) {
+          pendingChange = false;
+          dirty = true;
+        } else {
+          pendingChange = true;
+          changedAt = nowMs();
+        }
+      }
+    }
+  };
+
   uint64_t currentWireSize = 0;
   uint8_t currentFlags = 0;
   std::string currentSummary;
 
   auto refreshHostClipboard = [&]() {
+    pollLocalChange(true);
     if (!dirty && !pendingChange) return;
-    dirty = false;
     pendingChange = false;
     std::shared_ptr<ClipboardContent> c;
     uint64_t sig = 0, wsz = 0;
     uint8_t fl = 0;
     std::string sum;
-    if (readLocal(c, sig, wsz, fl, sum)) {
+    ReadStatus st = readLocal(c, sig, wsz, fl, sum);
+    if (st == ReadStatus::Ok) {
+      dirty = false;
       if (sig != currentSig) {
         current = std::move(c);
         currentSig = sig;
@@ -437,13 +533,17 @@ void Engine::clipboardLoop() {
         currentMetaId = ++clipNextId_;
         currentOrigin.clear();
       }
-    } else {
+    } else if (st == ReadStatus::Empty) {
+      dirty = false;
       current.reset();
       currentSig = 0;
       currentWireSize = 0;
       currentFlags = 0;
       currentSummary.clear();
       currentOrigin.clear();
+    } else {
+      // Transient read failure or oversize: preserve previous current and leave dirty=true for retry on next event.
+      dirty = true;
     }
   };
 
@@ -456,9 +556,10 @@ void Engine::clipboardLoop() {
     auto conn = connFor(name);
     if (!conn) return;
 
+    LiveEngineOptions opts = liveOptionsSnapshot();
     // P2 lazy transfer: announce metadata first for large payloads when clipLazy is enabled.
-    size_t lazyThresh = size_t(std::max(16, cfg_.clipLazyThresholdKB)) * 1024;
-    if (!forceFull && cfg_.clipLazy && currentWireSize > lazyThresh) {
+    size_t lazyThresh = size_t(std::max(16, opts.clipLazyThresholdKB)) * 1024;
+    if (!forceFull && opts.clipLazy && currentWireSize > lazyThresh) {
       conn->sendFrame(MsgType::ClipboardMeta,
                       payloadClipMeta(currentMetaId, currentWireSize, currentFlags, currentSummary));
       delivered[name] = currentSig;
@@ -479,18 +580,36 @@ void Engine::clipboardLoop() {
         if (isServer) deliverTo(ev.name, false);
         break;
       case ClipEvent::ClientLeave: {
-        if (isServer || !clipEnabledLive_.load(std::memory_order_acquire) || (!dirty && !pendingChange)) break;
-        dirty = false;
+        if (isServer || !clipEnabledLive_.load(std::memory_order_acquire)) break;
+        // Re-check clipboard right on leave so fast Copy -> immediate edge exit never misses a change!
+        pollLocalChange(true);
+        if (!dirty && !pendingChange) break;
         pendingChange = false;
         std::shared_ptr<ClipboardContent> c;
         uint64_t sig = 0, wsz = 0;
         uint8_t fl = 0;
         std::string sum;
-        if (!readLocal(c, sig, wsz, fl, sum) || sig == lastSyncedSig) break;
+        ReadStatus st = readLocal(c, sig, wsz, fl, sum);
+        if (st == ReadStatus::Empty) {
+          dirty = false;
+          break;
+        }
+        if (st == ReadStatus::Failed) {
+          dirty = true;
+          break;
+        }
+        if (sig == lastSyncedSig) {
+          dirty = false;
+          break;
+        }
         uint64_t h = 0;
         if (sendClipboardStream(connFor(""), *c, "server", h)) {
+          dirty = false;
           lastSyncedSig = sig;
           OSYN_LOGI("clipboard sent to server: " + sum);
+        } else {
+          // Preserve dirty so next opportunity retries.
+          dirty = true;
         }
         break;
       }
@@ -504,7 +623,7 @@ void Engine::clipboardLoop() {
         uint64_t wsz = 0;
         uint8_t fl = 0;
         std::string sum;
-        uint64_t sig = computeSig(*c, wsz, fl, sum);
+        uint64_t sig = computeSig(*c, clipMaxBytes(), wsz, fl, sum);
         applyRemoteContent(*c, ev.name);
         dirty = false;
         if (!isServer) {
@@ -528,7 +647,7 @@ void Engine::clipboardLoop() {
         uint64_t wsz = 0;
         uint8_t fl = 0;
         std::string sum;
-        uint64_t sig = computeSig(*ev.content, wsz, fl, sum);
+        uint64_t sig = computeSig(*ev.content, clipMaxBytes(), wsz, fl, sum);
         applyRemoteContent(*ev.content, ev.name);
         dirty = false;
         if (!isServer) {
@@ -568,6 +687,15 @@ void Engine::clipboardLoop() {
         if (conn) conn->sendFrame(MsgType::ClipboardRequest, payloadClipRequest(ev.metaId));
         break;
       }
+      case ClipEvent::CheckDragFiles: {
+        if (isServer && liveOptionsSnapshot().dragDropEnabled) {
+          std::vector<std::string> paths;
+          if (clip->readDragFiles(paths) && !paths.empty()) {
+            sendDragDropFiles(connFor(ev.name), paths, ev.name, ev.dropX, ev.dropY);
+          }
+        }
+        break;
+      }
       case ClipEvent::DragFiles: {
         if (isServer && !ev.dragPaths.empty()) {
           sendDragDropFiles(connFor(ev.name), ev.dragPaths, ev.name, ev.dropX, ev.dropY);
@@ -584,6 +712,9 @@ void Engine::clipboardLoop() {
   while (running_.load(std::memory_order_acquire) && clipRunning_.load(std::memory_order_acquire)) {
     clip->pump(40);
 
+    // Poll clipboard changeCount BEFORE draining events so fast copy->switch is detected first.
+    pollLocalChange(false);
+
     std::deque<ClipEvent> evs;
     {
       std::lock_guard<std::mutex> lk(clipMu_);
@@ -596,14 +727,7 @@ void Engine::clipboardLoop() {
 
     if (!clipEnabledLive_.load(std::memory_order_acquire)) continue;
 
-    uint64_t cc = clip->changeCount();
-    if (cc != lastSeen) {
-      lastSeen = cc;
-      if (cc != ignoreSeq) {
-        pendingChange = true;
-        changedAt = nowMs();
-      }
-    }
+    pollLocalChange(false);
     if (pendingChange && nowMs() - changedAt >= kDebounceMs) {
       pendingChange = false;
       dirty = true;
@@ -613,7 +737,7 @@ void Engine::clipboardLoop() {
       }
     }
   }
-  updateClipProgress(false, false, "", "", 0, 0);
+  updateClipProgress(false, false, "", "", 0, 0, 0);
   clip->threadShutdown();
 }
 

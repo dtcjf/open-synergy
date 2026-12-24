@@ -1,13 +1,23 @@
 #include "Config.h"
+#include "Crypto.h"
 #include <algorithm>
+#include <cctype>
+#include <cerrno>
+#include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
+#include <locale>
+#include <set>
 #include <sstream>
 
 #ifdef _WIN32
 #include <windows.h>
+#else
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 #endif
 
 namespace fs = std::filesystem;
@@ -28,24 +38,92 @@ bool parseBool(const std::string& v, bool defVal = false) {
   return defVal;
 }
 
-std::string escapeSectionName(const std::string& s) {
+bool parseIntStrict(const std::string& v, int& out) {
+  if (v.empty()) return false;
+  char* end = nullptr;
+  errno = 0;
+  long val = std::strtol(v.c_str(), &end, 10);
+  if (errno != 0 || end == v.c_str() || *end != '\0') return false;
+  if (val < -2147483647L - 1L || val > 2147483647L) return false;
+  out = int(val);
+  return true;
+}
+
+bool parseDoubleLocaleIndependent(const std::string& v, double& out) {
+  if (v.empty()) return false;
+  std::istringstream iss(v);
+  iss.imbue(std::locale::classic());
+  double d = 0.0;
+  char extra = 0;
+  if (!(iss >> d) || (iss >> extra)) return false;
+  if (!std::isfinite(d)) return false;
+  out = d;
+  return true;
+}
+
+std::string escapeIniString(const std::string& s) {
   std::string out;
   out.reserve(s.size());
-  for (char c : s) {
-    if (c == '\\' || c == '"') { out.push_back('\\'); out.push_back(c); }
-    else if (c != '\r' && c != '\n') out.push_back(c);
+  for (unsigned char c : s) {
+    if (c == '\\') out += "\\\\";
+    else if (c == '"') out += "\\\"";
+    else if (c == '\r' || c == '\n' || c == '\0') continue;  // strip control/injection chars
+    else if (c < 0x20 || c == 0x7F) continue;
+    else out.push_back(char(c));
   }
   return out;
 }
 
-std::string unescapeSectionName(const std::string& s) {
+std::string unescapeIniString(const std::string& s) {
   std::string out;
   out.reserve(s.size());
   for (size_t i = 0; i < s.size(); ++i) {
-    if (s[i] == '\\' && i + 1 < s.size()) out.push_back(s[++i]);
-    else out.push_back(s[i]);
+    if (s[i] == '\\' && i + 1 < s.size()) {
+      char nx = s[++i];
+      if (nx == 'n' || nx == 'r') continue;
+      out.push_back(nx);
+    } else {
+      out.push_back(s[i]);
+    }
   }
   return out;
+}
+
+// Parse either `"escaped key"=value` or legacy `key=value`.
+bool parseKeyValueLine(const std::string& t, std::string& keyOut, std::string& valOut) {
+  if (!t.empty() && t.front() == '"') {
+    size_t i = 1;
+    std::string rawKey;
+    bool closed = false;
+    while (i < t.size()) {
+      if (t[i] == '\\' && i + 1 < t.size()) {
+        rawKey.push_back(t[i]);
+        rawKey.push_back(t[i + 1]);
+        i += 2;
+      } else if (t[i] == '"') {
+        closed = true;
+        ++i;
+        break;
+      } else {
+        rawKey.push_back(t[i++]);
+      }
+    }
+    if (!closed) return false;
+    while (i < t.size() && (t[i] == ' ' || t[i] == '\t')) ++i;
+    if (i >= t.size() || t[i] != '=') return false;
+    keyOut = unescapeIniString(rawKey);
+    valOut = unescapeIniString(trim(t.substr(i + 1)));
+    return true;
+  }
+  size_t eq = t.find('=');
+  if (eq == std::string::npos) return false;
+  keyOut = trim(t.substr(0, eq));
+  valOut = unescapeIniString(trim(t.substr(eq + 1)));
+  return true;
+}
+
+std::string formatIniValue(const std::string& v) {
+  return escapeIniString(v);
 }
 
 }  // namespace
@@ -78,22 +156,34 @@ bool loadConfig(const std::string& path, AppConfig& out, std::string& err) {
   out.screens.clear();
   std::string line;
   ScreenRect* cur = nullptr;
-  enum class Section { App, Screen, Trusted } sec = Section::App;
+  enum class Section { App, Screen, Trusted, Unknown } sec = Section::App;
+  bool firstLine = true;
 
   while (std::getline(in, line)) {
+    if (firstLine) {
+      firstLine = false;
+      // Strip UTF-8 BOM if present (common when edited in Windows Notepad).
+      if (line.size() >= 3 && static_cast<unsigned char>(line[0]) == 0xEF &&
+          static_cast<unsigned char>(line[1]) == 0xBB && static_cast<unsigned char>(line[2]) == 0xBF) {
+        line.erase(0, 3);
+      }
+    }
     std::string t = trim(line);
     if (t.empty() || t[0] == '#' || t[0] == ';') continue;
-    if (!t.empty() && t.front() == '[') {
+    if (t.front() == '[') {
       size_t close = t.rfind(']');
       std::string head = trim(t.substr(1, close == std::string::npos ? std::string::npos : close - 1));
-      if (head.rfind("screen", 0) == 0) {
+      bool isScreenSec = (head == "screen") ||
+                         (head.size() > 6 && head.rfind("screen", 0) == 0 &&
+                          std::isspace(static_cast<unsigned char>(head[6])));
+      if (isScreenSec) {
         sec = Section::Screen;
         ScreenRect s;
         size_t q1 = head.find('"');
         size_t q2 = head.rfind('"');
         if (q1 != std::string::npos && q2 > q1) {
-          s.name = unescapeSectionName(head.substr(q1 + 1, q2 - q1 - 1));
-        } else {
+          s.name = unescapeIniString(head.substr(q1 + 1, q2 - q1 - 1));
+        } else if (head.size() > 6) {
           s.name = trim(head.substr(6));
         }
         out.screens.push_back(s);
@@ -101,33 +191,39 @@ bool loadConfig(const std::string& path, AppConfig& out, std::string& err) {
       } else if (head == "trusted") {
         sec = Section::Trusted;
         cur = nullptr;
-      } else {
+      } else if (head == "app") {
         sec = Section::App;
+        cur = nullptr;
+      } else {
+        // Ignore unknown sections rather than polluting [app] or [trusted].
+        sec = Section::Unknown;
         cur = nullptr;
       }
       continue;
     }
-    size_t eq = t.find('=');
-    if (eq == std::string::npos) continue;
-    std::string k = trim(t.substr(0, eq));
-    std::string v = trim(t.substr(eq + 1));
+
+    std::string k, v;
+    if (!parseKeyValueLine(t, k, v)) continue;
+    int iv = 0;
+    double dv = 0.0;
+
     if (sec == Section::App) {
       if (k == "role") out.role = roleFromString(v);
       else if (k == "name") out.name = v;
       else if (k == "listen") out.listenHost = v;
-      else if (k == "port") out.port = std::atoi(v.c_str());
+      else if (k == "port") { if (parseIntStrict(v, iv)) out.port = iv; }
       else if (k == "serverHost") out.serverHost = v;
-      else if (k == "serverPort") out.serverPort = std::atoi(v.c_str());
+      else if (k == "serverPort") { if (parseIntStrict(v, iv)) out.serverPort = iv; }
       else if (k == "backend") out.backend = (v == "null" ? Backend::Null : Backend::Real);
       else if (k == "clipboard") out.clipboardSync = parseBool(v, true);
-      else if (k == "clipboardMaxMB") out.clipboardMaxMB = std::atoi(v.c_str());
+      else if (k == "clipboardMaxMB") { if (parseIntStrict(v, iv)) out.clipboardMaxMB = iv; }
       else if (k == "clipSyncText") out.clipSyncText = parseBool(v, true);
       else if (k == "clipSyncImage") out.clipSyncImage = parseBool(v, true);
       else if (k == "clipSyncFiles") out.clipSyncFiles = parseBool(v, true);
       else if (k == "clipLazy") out.clipLazy = parseBool(v, false);
-      else if (k == "clipLazyThresholdKB") out.clipLazyThresholdKB = std::atoi(v.c_str());
-      else if (k == "deadCornerPx") out.deadCornerPx = std::atoi(v.c_str());
-      else if (k == "switchDelayMs") out.switchDelayMs = std::atoi(v.c_str());
+      else if (k == "clipLazyThresholdKB") { if (parseIntStrict(v, iv)) out.clipLazyThresholdKB = iv; }
+      else if (k == "deadCornerPx") { if (parseIntStrict(v, iv)) out.deadCornerPx = iv; }
+      else if (k == "switchDelayMs") { if (parseIntStrict(v, iv)) out.switchDelayMs = iv; }
       else if (k == "switchRequireMod") out.switchRequireMod = parseBool(v, false);
       else if (k == "doubleTapEdge") out.doubleTapEdge = parseBool(v, false);
       else if (k == "hotkeys") out.hotkeysEnabled = parseBool(v, true);
@@ -143,25 +239,27 @@ bool loadConfig(const std::string& path, AppConfig& out, std::string& err) {
       else if (k == "pairingPin") out.pairingPin = v;
       else if (k == "identityKeyPath") out.identityKeyPath = v;
       else if (k == "discovery") out.discoveryEnabled = parseBool(v, true);
-      else if (k == "discoveryPort") out.discoveryPort = std::atoi(v.c_str());
+      else if (k == "discoveryPort") { if (parseIntStrict(v, iv)) out.discoveryPort = iv; }
     } else if (sec == Section::Screen && cur) {
-      if (k == "x") cur->x = std::atoi(v.c_str());
-      else if (k == "y") cur->y = std::atoi(v.c_str());
-      else if (k == "w") cur->w = std::atoi(v.c_str());
-      else if (k == "h") cur->h = std::atoi(v.c_str());
+      if (k == "x") { if (parseIntStrict(v, iv)) cur->x = iv; }
+      else if (k == "y") { if (parseIntStrict(v, iv)) cur->y = iv; }
+      else if (k == "w") { if (parseIntStrict(v, iv)) cur->w = iv; }
+      else if (k == "h") { if (parseIntStrict(v, iv)) cur->h = iv; }
       else if (k == "ip") cur->ip = v;
-      else if (k == "port") cur->port = std::atoi(v.c_str());
+      else if (k == "port") { if (parseIntStrict(v, iv)) cur->port = iv; }
       else if (k == "host") cur->isHost = parseBool(v, false);
       else if (k == "swapCmdCtrl") cur->swapCmdCtrl = parseBool(v, false);
       else if (k == "invertScrollV") cur->invertScrollV = parseBool(v, false);
       else if (k == "invertScrollH") cur->invertScrollH = parseBool(v, false);
-      else if (k == "mouseScale") cur->mouseScale = std::clamp(std::atof(v.c_str()), 0.25, 4.0);
+      else if (k == "mouseScale") {
+        if (parseDoubleLocaleIndependent(v, dv)) cur->mouseScale = std::clamp(dv, 0.25, 4.0);
+      }
     } else if (sec == Section::Trusted) {
-      if (!k.empty() && !v.empty()) out.trustedPeers[k] = v;
+      if (isValidScreenName(k) && !v.empty()) out.trustedPeers[k] = v;
     }
   }
 
-  if (out.name.empty()) out.name = defaultConfig().name;
+  if (!isValidScreenName(out.name)) out.name = defaultConfig().name;
   if (out.port <= 0 || out.port > 65535) out.port = 24800;
   if (out.serverPort <= 0 || out.serverPort > 65535) out.serverPort = out.port;
   if (out.discoveryPort <= 0 || out.discoveryPort > 65535) out.discoveryPort = 24801;
@@ -169,114 +267,170 @@ bool loadConfig(const std::string& path, AppConfig& out, std::string& err) {
   out.clipLazyThresholdKB = std::clamp(out.clipLazyThresholdKB, 16, 65536);
   out.deadCornerPx = std::clamp(out.deadCornerPx, 0, 300);
   out.switchDelayMs = std::clamp(out.switchDelayMs, 0, 2000);
-  if (out.language != "zh" && out.language != "en") out.language = "auto";
+  out.language = normalizeLanguage(out.language);
+
+  // Deduplicate screens, reject empty/invalid screen names, and clamp geometry bounds.
+  std::vector<ScreenRect> cleanScreens;
+  std::set<std::string> seenNames;
+  constexpr int kMaxCoord = 1000000;
+  constexpr int kMaxDim = 32768;
+  bool hasHost = false;
+  for (auto& s : out.screens) {
+    if (!isValidScreenName(s.name)) continue;
+    s.x = std::clamp(s.x, -kMaxCoord, kMaxCoord);
+    s.y = std::clamp(s.y, -kMaxCoord, kMaxCoord);
+    if (s.w <= 0 || s.w > kMaxDim) s.w = 1920;
+    if (s.h <= 0 || s.h > kMaxDim) s.h = 1080;
+    if (s.port <= 0 || s.port > 65535) s.port = out.port;
+    if (!std::isfinite(s.mouseScale) || s.mouseScale < 0.25 || s.mouseScale > 4.0) s.mouseScale = 1.0;
+    if (s.isHost) {
+      if (!hasHost) {
+        hasHost = true;
+        s.name = out.name;
+      } else {
+        s.isHost = false;
+      }
+    }
+    if (!seenNames.insert(s.name).second) continue;
+    cleanScreens.push_back(std::move(s));
+  }
+  out.screens = std::move(cleanScreens);
+
   if (out.screens.empty()) {
     ScreenRect host;
     host.name = out.name;
     host.port = out.port;
     host.isHost = true;
     out.screens.push_back(host);
+  } else if (!hasHost) {
+    out.screens[0].isHost = true;
+    out.screens[0].name = out.name;
   }
-
-  bool hasHost = false;
-  for (auto& s : out.screens) {
-    if (s.w <= 0) s.w = 1920;
-    if (s.h <= 0) s.h = 1080;
-    if (s.port <= 0 || s.port > 65535) s.port = out.port;
-    if (s.mouseScale < 0.25 || s.mouseScale > 4.0) s.mouseScale = 1.0;
-    if (s.isHost) {
-      if (!hasHost) hasHost = true;
-      else s.isHost = false;
-    }
-  }
-  if (!hasHost) out.screens[0].isHost = true;
-  for (auto& s : out.screens) if (s.isHost) s.name = out.name;
   return true;
 }
 
 bool saveConfig(const std::string& path, const AppConfig& cfg, std::string& err) {
+  std::ostringstream oss;
+  oss.imbue(std::locale::classic());
+  oss << "# OpenSynergy configuration\n[app]\n";
+  oss << "role=" << roleToString(cfg.role) << "\n";
+  oss << "name=" << formatIniValue(cfg.name) << "\n";
+  oss << "listen=" << formatIniValue(cfg.listenHost) << "\n";
+  oss << "port=" << cfg.port << "\n";
+  oss << "serverHost=" << formatIniValue(cfg.serverHost) << "\n";
+  oss << "serverPort=" << cfg.serverPort << "\n";
+  oss << "backend=" << backendToString(cfg.backend) << "\n";
+  oss << "clipboard=" << (cfg.clipboardSync ? 1 : 0) << "\n";
+  oss << "clipboardMaxMB=" << cfg.clipboardMaxMB << "\n";
+  oss << "clipSyncText=" << (cfg.clipSyncText ? 1 : 0) << "\n";
+  oss << "clipSyncImage=" << (cfg.clipSyncImage ? 1 : 0) << "\n";
+  oss << "clipSyncFiles=" << (cfg.clipSyncFiles ? 1 : 0) << "\n";
+  oss << "clipLazy=" << (cfg.clipLazy ? 1 : 0) << "\n";
+  oss << "clipLazyThresholdKB=" << cfg.clipLazyThresholdKB << "\n";
+  oss << "deadCornerPx=" << cfg.deadCornerPx << "\n";
+  oss << "switchDelayMs=" << cfg.switchDelayMs << "\n";
+  oss << "switchRequireMod=" << (cfg.switchRequireMod ? 1 : 0) << "\n";
+  oss << "doubleTapEdge=" << (cfg.doubleTapEdge ? 1 : 0) << "\n";
+  oss << "hotkeys=" << (cfg.hotkeysEnabled ? 1 : 0) << "\n";
+  oss << "autoStartSharing=" << (cfg.autoStartSharing ? 1 : 0) << "\n";
+  oss << "launchAtLogin=" << (cfg.launchAtLogin ? 1 : 0) << "\n";
+  oss << "closeToTray=" << (cfg.closeToTray ? 1 : 0) << "\n";
+  oss << "wakeOnEnter=" << (cfg.wakeOnEnter ? 1 : 0) << "\n";
+  oss << "visualSwitchCue=" << (cfg.visualSwitchCue ? 1 : 0) << "\n";
+  oss << "dragDrop=" << (cfg.dragDropEnabled ? 1 : 0) << "\n";
+  oss << "language=" << normalizeLanguage(cfg.language) << "\n";
+  oss << "encryption=" << (cfg.encryptionEnabled ? 1 : 0) << "\n";
+  oss << "requirePairing=" << (cfg.requirePairing ? 1 : 0) << "\n";
+  if (!cfg.pairingPin.empty()) oss << "pairingPin=" << formatIniValue(cfg.pairingPin) << "\n";
+  if (!cfg.identityKeyPath.empty()) oss << "identityKeyPath=" << formatIniValue(cfg.identityKeyPath) << "\n";
+  oss << "discovery=" << (cfg.discoveryEnabled ? 1 : 0) << "\n";
+  oss << "discoveryPort=" << cfg.discoveryPort << "\n";
+
+  for (auto& s : cfg.screens) {
+    if (!isValidScreenName(s.name)) continue;
+    oss << "\n[screen \"" << escapeIniString(s.name) << "\"]\n";
+    oss << "x=" << s.x << "\ny=" << s.y << "\nw=" << s.w << "\nh=" << s.h << "\n";
+    oss << "ip=" << formatIniValue(s.ip) << "\nport=" << s.port << "\nhost=" << (s.isHost ? 1 : 0) << "\n";
+    if (!s.isHost) {
+      double ms = (std::isfinite(s.mouseScale) && s.mouseScale >= 0.25 && s.mouseScale <= 4.0) ? s.mouseScale : 1.0;
+      oss << "swapCmdCtrl=" << (s.swapCmdCtrl ? 1 : 0) << "\n";
+      oss << "invertScrollV=" << (s.invertScrollV ? 1 : 0) << "\n";
+      oss << "invertScrollH=" << (s.invertScrollH ? 1 : 0) << "\n";
+      oss << "mouseScale=" << ms << "\n";
+    }
+  }
+
+  if (!cfg.trustedPeers.empty()) {
+    oss << "\n[trusted]\n";
+    for (const auto& [peer, fp] : cfg.trustedPeers) {
+      if (!isValidScreenName(peer) || fp.empty()) continue;
+      // Quote and escape trusted peer keys to prevent INI section/key injection.
+      oss << "\"" << escapeIniString(peer) << "\"=" << formatIniValue(fp) << "\n";
+    }
+  }
+
+  const std::string data = oss.str();
   fs::path dst = fs::u8path(path);
-  fs::path tmp = fs::u8path(path + ".tmp");
   std::error_code ec;
   if (dst.has_parent_path()) fs::create_directories(dst.parent_path(), ec);
 
+  uint8_t rnd[6]{};
+  crypto::randomBytes(rnd, sizeof(rnd));
+  fs::path tmp = fs::u8path(path + ".tmp." + crypto::toHex(rnd, sizeof(rnd)));
+
+#ifndef _WIN32
+  int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+  if (fd < 0) {
+    err = "cannot create temporary config: " + path;
+    return false;
+  }
+  ::fchmod(fd, 0600);
+  size_t written = 0;
+  bool writeOk = true;
+  while (written < data.size()) {
+    ssize_t w = ::write(fd, data.data() + written, data.size() - written);
+    if (w < 0 && errno == EINTR) continue;
+    if (w <= 0) { writeOk = false; break; }
+    written += size_t(w);
+  }
+  if (writeOk && ::fsync(fd) != 0) writeOk = false;
+  ::close(fd);
+  if (!writeOk) {
+    ::unlink(tmp.c_str());
+    err = "write failed: " + path;
+    return false;
+  }
+  if (::rename(tmp.c_str(), dst.c_str()) != 0) {
+    ::unlink(tmp.c_str());
+    err = "atomic config replace failed: " + path;
+    return false;
+  }
+#else
   {
     std::ofstream o(tmp, std::ios::binary | std::ios::trunc);
     if (!o) {
       err = "cannot write config: " + path;
       return false;
     }
-    o << "# OpenSynergy configuration\n[app]\n";
-    o << "role=" << roleToString(cfg.role) << "\n";
-    o << "name=" << cfg.name << "\n";
-    o << "listen=" << cfg.listenHost << "\n";
-    o << "port=" << cfg.port << "\n";
-    o << "serverHost=" << cfg.serverHost << "\n";
-    o << "serverPort=" << cfg.serverPort << "\n";
-    o << "backend=" << backendToString(cfg.backend) << "\n";
-    o << "clipboard=" << (cfg.clipboardSync ? 1 : 0) << "\n";
-    o << "clipboardMaxMB=" << cfg.clipboardMaxMB << "\n";
-    o << "clipSyncText=" << (cfg.clipSyncText ? 1 : 0) << "\n";
-    o << "clipSyncImage=" << (cfg.clipSyncImage ? 1 : 0) << "\n";
-    o << "clipSyncFiles=" << (cfg.clipSyncFiles ? 1 : 0) << "\n";
-    o << "clipLazy=" << (cfg.clipLazy ? 1 : 0) << "\n";
-    o << "clipLazyThresholdKB=" << cfg.clipLazyThresholdKB << "\n";
-    o << "deadCornerPx=" << cfg.deadCornerPx << "\n";
-    o << "switchDelayMs=" << cfg.switchDelayMs << "\n";
-    o << "switchRequireMod=" << (cfg.switchRequireMod ? 1 : 0) << "\n";
-    o << "doubleTapEdge=" << (cfg.doubleTapEdge ? 1 : 0) << "\n";
-    o << "hotkeys=" << (cfg.hotkeysEnabled ? 1 : 0) << "\n";
-    o << "autoStartSharing=" << (cfg.autoStartSharing ? 1 : 0) << "\n";
-    o << "launchAtLogin=" << (cfg.launchAtLogin ? 1 : 0) << "\n";
-    o << "closeToTray=" << (cfg.closeToTray ? 1 : 0) << "\n";
-    o << "wakeOnEnter=" << (cfg.wakeOnEnter ? 1 : 0) << "\n";
-    o << "visualSwitchCue=" << (cfg.visualSwitchCue ? 1 : 0) << "\n";
-    o << "dragDrop=" << (cfg.dragDropEnabled ? 1 : 0) << "\n";
-    o << "language=" << cfg.language << "\n";
-    o << "encryption=" << (cfg.encryptionEnabled ? 1 : 0) << "\n";
-    o << "requirePairing=" << (cfg.requirePairing ? 1 : 0) << "\n";
-    if (!cfg.pairingPin.empty()) o << "pairingPin=" << cfg.pairingPin << "\n";
-    if (!cfg.identityKeyPath.empty()) o << "identityKeyPath=" << cfg.identityKeyPath << "\n";
-    o << "discovery=" << (cfg.discoveryEnabled ? 1 : 0) << "\n";
-    o << "discoveryPort=" << cfg.discoveryPort << "\n";
-
-    for (auto& s : cfg.screens) {
-      o << "\n[screen \"" << escapeSectionName(s.name) << "\"]\n";
-      o << "x=" << s.x << "\ny=" << s.y << "\nw=" << s.w << "\nh=" << s.h << "\n";
-      o << "ip=" << s.ip << "\nport=" << s.port << "\nhost=" << (s.isHost ? 1 : 0) << "\n";
-      if (!s.isHost) {
-        o << "swapCmdCtrl=" << (s.swapCmdCtrl ? 1 : 0) << "\n";
-        o << "invertScrollV=" << (s.invertScrollV ? 1 : 0) << "\n";
-        o << "invertScrollH=" << (s.invertScrollH ? 1 : 0) << "\n";
-        o << "mouseScale=" << s.mouseScale << "\n";
-      }
-    }
-
-    if (!cfg.trustedPeers.empty()) {
-      o << "\n[trusted]\n";
-      for (const auto& [peer, fp] : cfg.trustedPeers) {
-        o << peer << "=" << fp << "\n";
-      }
-    }
+    o.write(data.data(), std::streamsize(data.size()));
     o.flush();
     if (!o) {
+      o.close();
+      fs::remove(tmp, ec);
       err = "write failed: " + path;
       return false;
     }
   }
-
-#ifdef _WIN32
-  if (!MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
-    fs::remove(dst, ec);
-    fs::rename(tmp, dst, ec);
-    if (ec) {
-      err = "atomic config replace failed: " + path;
-      return false;
+  bool moved = false;
+  for (int attempt = 0; attempt < 5; ++attempt) {
+    if (MoveFileExW(tmp.c_str(), dst.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+      moved = true;
+      break;
     }
+    Sleep(20);
   }
-#else
-  fs::rename(tmp, dst, ec);
-  if (ec) {
+  if (!moved) {
+    fs::remove(tmp, ec);
     err = "atomic config replace failed: " + path;
     return false;
   }

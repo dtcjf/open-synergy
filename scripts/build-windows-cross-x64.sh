@@ -9,23 +9,31 @@
 # must be 6.1, and no VCRUNTIME/MSVCP/libgcc/libstdc++/libwinpthread imports
 # are allowed. UCRT (api-ms-win-crt-*) is allowed — Windows 10/11 ship it inbox.
 #
-# Env: VERSION (default 0.0.2), SKIP_PACKAGE=1 to skip NSIS/zip.
+# Env: VERSION (default 0.0.3), SKIP_PACKAGE=1 to skip NSIS/zip.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
-VERSION="${VERSION:-0.0.2}"
+VERSION="${VERSION:-0.0.3}"
 BUILD_DIR="build-win-cross-x64"
 DIST="dist"
 JOBS="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"
+STAGE=""
+
+cleanup() {
+  if [ -n "$STAGE" ] && [ -d "$STAGE" ]; then
+    rm -rf "$STAGE"
+  fi
+}
+trap cleanup EXIT
 
 SUDO=""
 if [ "$(id -u)" -ne 0 ] && command -v sudo >/dev/null 2>&1; then SUDO="sudo"; fi
 
 ensure_tools() {
   local missing=()
-  if ! command -v x86_64-w64-mingw32-g++ >/dev/null 2>&1 &&
-     ! command -v x86_64-w64-mingw32-g++-posix >/dev/null 2>&1; then
-    missing+=("g++-mingw-w64-x86-64")
+  if ! command -v x86_64-w64-mingw32-g++-posix >/dev/null 2>&1 &&
+     ! command -v x86_64-w64-mingw32-g++ >/dev/null 2>&1; then
+    missing+=("g++-mingw-w64-x86-64-posix")
   fi
   command -v x86_64-w64-mingw32-objdump >/dev/null 2>&1 || missing+=("binutils-mingw-w64-x86-64")
   command -v cmake >/dev/null 2>&1 || missing+=("cmake")
@@ -45,6 +53,13 @@ ensure_tools() {
       echo "macOS:         brew install mingw-w64 cmake nsis zip" >&2
       exit 1
     fi
+  fi
+  local cxx="x86_64-w64-mingw32-g++-posix"
+  command -v "$cxx" >/dev/null 2>&1 || cxx="x86_64-w64-mingw32-g++"
+  if ! "$cxx" -v 2>&1 | grep -qi 'Thread model: posix'; then
+    echo "ERROR: $cxx does not use the POSIX thread model (required for std::thread / std::mutex)." >&2
+    echo "Install g++-mingw-w64-x86-64-posix or switch alternatives to posix." >&2
+    exit 1
   fi
 }
 
@@ -67,10 +82,10 @@ audit_pe() {
     echo "ERROR: PE imports a runtime not shipped with Windows (VCRUNTIME/MSVCP/libstdc++/libwinpthread)." >&2
     exit 1
   fi
-  # Subsystem version fields are printed by objdump on PE targets; require 6.1 when present.
+  # Subsystem version fields are printed by objdump on PE targets; require exact 6.1 when present.
   if echo "$hdr" | grep -qi 'MajorSubsystemVersion'; then
-    echo "$hdr" | grep -qiE 'MajorSubsystemVersion[[:space:]]+6' || { echo "ERROR: MajorSubsystemVersion is not 6" >&2; exit 1; }
-    echo "$hdr" | grep -qiE 'MinorSubsystemVersion[[:space:]]+1' || { echo "ERROR: MinorSubsystemVersion is not 1" >&2; exit 1; }
+    echo "$hdr" | grep -qiE 'MajorSubsystemVersion[[:space:]]+6([^0-9]|$)' || { echo "ERROR: MajorSubsystemVersion is not 6" >&2; exit 1; }
+    echo "$hdr" | grep -qiE 'MinorSubsystemVersion[[:space:]]+1([^0-9]|$)' || { echo "ERROR: MinorSubsystemVersion is not 1" >&2; exit 1; }
   fi
 }
 
@@ -104,11 +119,15 @@ makensis -DX64 -DSRCDIR="$ROOT/$BUILD_DIR" -DOUTFILE="$ROOT/$SETUP" -DVERSION="$
 
 PORTABLE="$DIST/OpenSynergy-$VERSION-win64-portable.zip"
 echo "=== Portable zip -> $PORTABLE"
+rm -f "$ROOT/$PORTABLE"
 STAGE="$(mktemp -d)"
 cp "$BUILD_DIR/OpenSynergy.exe" "$BUILD_DIR/open-synergy-cli.exe" "$STAGE/"
-cp README.md "$STAGE/OpenSynergy-README.txt" 2>/dev/null || true
-( cd "$STAGE" && zip -q -r "$ROOT/$PORTABLE" OpenSynergy.exe open-synergy-cli.exe OpenSynergy-README.txt )
-rm -rf "$STAGE"
+ZIP_FILES=(OpenSynergy.exe open-synergy-cli.exe)
+if [ -f README.md ]; then
+  cp README.md "$STAGE/OpenSynergy-README.txt"
+  ZIP_FILES+=(OpenSynergy-README.txt)
+fi
+( cd "$STAGE" && zip -q -r "$ROOT/$PORTABLE" "${ZIP_FILES[@]}" )
 
 echo "=== Checksums"
 if command -v sha256sum >/dev/null 2>&1; then

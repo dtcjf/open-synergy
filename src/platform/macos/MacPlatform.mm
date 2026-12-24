@@ -2,6 +2,9 @@
 // screen info, smooth scrolling, media keys, Mouse 4/5, wake-on-enter, visual cue.
 #import <ApplicationServices/ApplicationServices.h>
 #import <Cocoa/Cocoa.h>
+#import <IOKit/IOKitLib.h>
+#import <IOKit/hidsystem/IOHIDLib.h>
+#import <IOKit/hidsystem/IOHIDParameter.h>
 #import <IOKit/pwr_mgt/IOPMLib.h>
 #include "Engine.h"
 #include "KeyMap.h"
@@ -47,6 +50,7 @@ constexpr uint64_t kDevRCtl   = 0x00002000ULL;
 constexpr int64_t kRemoteEnterGuardMs = 100;
 constexpr double kMaxRemoteDeltaPx = 256.0;
 constexpr double kRecenterMinDriftPx = 100.0;
+constexpr int64_t kDisplayCacheFallbackTtlMs = 2000;
 
 void enableBackgroundCursorControl() {
   static std::once_flag once;
@@ -66,39 +70,81 @@ void enableBackgroundCursorControl() {
   });
 }
 
-// Compute union virtual bounds across all active macOS displays.
-MonitorRect queryMacVirtualBounds(std::vector<MonitorRect>* outMons = nullptr) {
-  CGDirectDisplayID displays[16];
-  uint32_t count = 0;
-  if (CGGetActiveDisplayList(16, displays, &count) != kCGErrorSuccess || count == 0) {
-    CGRect b = CGDisplayBounds(CGMainDisplayID());
-    MonitorRect m{int(std::lround(b.origin.x)), int(std::lround(b.origin.y)),
-                  std::max(1, int(std::lround(b.size.width))),
-                  std::max(1, int(std::lround(b.size.height))), true};
-    if (outMons) outMons->assign(1, m);
-    return m;
-  }
-  CGDirectDisplayID mainId = CGMainDisplayID();
-  double minX = 1e9, minY = 1e9, maxX = -1e9, maxY = -1e9;
+// Cached multi-monitor virtual bounds invalidated immediately on display reconfiguration
+// (plus a 2s fallback TTL for headless CLI processes without an active main runloop).
+struct MacDisplayCache {
+  std::mutex mu;
+  std::atomic<bool> dirty{true};
+  int64_t lastRefreshMs = 0;
+  MonitorRect bounds{0, 0, 1920, 1080, true};
   std::vector<MonitorRect> mons;
-  mons.reserve(count);
-  for (uint32_t i = 0; i < count; ++i) {
-    CGRect b = CGDisplayBounds(displays[i]);
-    minX = std::min(minX, double(b.origin.x));
-    minY = std::min(minY, double(b.origin.y));
-    maxX = std::max(maxX, double(b.origin.x + b.size.width));
-    maxY = std::max(maxY, double(b.origin.y + b.size.height));
-    mons.push_back(MonitorRect{
-        int(std::lround(b.origin.x)), int(std::lround(b.origin.y)),
-        std::max(1, int(std::lround(b.size.width))),
-        std::max(1, int(std::lround(b.size.height))),
-        displays[i] == mainId});
+
+  static void onReconfig(CGDirectDisplayID, CGDisplayChangeSummaryFlags, void* userInfo) {
+    auto* self = static_cast<MacDisplayCache*>(userInfo);
+    if (self) self->dirty.store(true, std::memory_order_release);
   }
-  if (outMons) *outMons = std::move(mons);
-  return MonitorRect{
-      int(std::lround(minX)), int(std::lround(minY)),
-      std::max(1, int(std::lround(maxX - minX))),
-      std::max(1, int(std::lround(maxY - minY))), true};
+
+  void ensureRegistered() {
+    static std::once_flag once;
+    std::call_once(once, [this] {
+      CGDisplayRegisterReconfigurationCallback(&MacDisplayCache::onReconfig, this);
+    });
+  }
+
+  MonitorRect query(std::vector<MonitorRect>* outMons) {
+    ensureRegistered();
+    int64_t now = nowMs();
+    std::lock_guard<std::mutex> lk(mu);
+    bool needRefresh = dirty.exchange(false, std::memory_order_acq_rel) ||
+                       mons.empty() ||
+                       (now - lastRefreshMs >= kDisplayCacheFallbackTtlMs);
+    if (needRefresh) {
+      CGDirectDisplayID displays[16];
+      uint32_t count = 0;
+      if (CGGetActiveDisplayList(16, displays, &count) != kCGErrorSuccess || count == 0) {
+        CGRect b = CGDisplayBounds(CGMainDisplayID());
+        MonitorRect m{int(std::lround(b.origin.x)), int(std::lround(b.origin.y)),
+                      std::max(1, int(std::lround(b.size.width))),
+                      std::max(1, int(std::lround(b.size.height))), true};
+        mons.assign(1, m);
+        bounds = m;
+      } else {
+        CGDirectDisplayID mainId = CGMainDisplayID();
+        double minX = 1e9, minY = 1e9, maxX = -1e9, maxY = -1e9;
+        std::vector<MonitorRect> fresh;
+        fresh.reserve(count);
+        for (uint32_t i = 0; i < count; ++i) {
+          CGRect b = CGDisplayBounds(displays[i]);
+          minX = std::min(minX, double(b.origin.x));
+          minY = std::min(minY, double(b.origin.y));
+          maxX = std::max(maxX, double(b.origin.x + b.size.width));
+          maxY = std::max(maxY, double(b.origin.y + b.size.height));
+          fresh.push_back(MonitorRect{
+              int(std::lround(b.origin.x)), int(std::lround(b.origin.y)),
+              std::max(1, int(std::lround(b.size.width))),
+              std::max(1, int(std::lround(b.size.height))),
+              displays[i] == mainId});
+        }
+        mons = std::move(fresh);
+        bounds = MonitorRect{
+            int(std::lround(minX)), int(std::lround(minY)),
+            std::max(1, int(std::lround(maxX - minX))),
+            std::max(1, int(std::lround(maxY - minY))), true};
+      }
+      lastRefreshMs = now;
+    }
+    if (outMons) *outMons = mons;
+    return bounds;
+  }
+};
+
+MacDisplayCache& displayCache() {
+  static MacDisplayCache cache;
+  return cache;
+}
+
+MonitorRect queryMacVirtualBounds(std::vector<MonitorRect>* outMons = nullptr) {
+  return displayCache().query(outMons);
 }
 
 int64_t queryDoubleClickMsThreadSafe() {
@@ -113,6 +159,21 @@ int64_t queryDoubleClickMsThreadSafe() {
     if (secs > 0.05 && secs < 5.0) return int64_t(secs * 1000.0);
   }
   return 500;
+}
+
+void toggleMacCapsLock() {
+  // Pass mach_port_t(0) (kIOMasterPortDefault / kIOMainPortDefault) for macOS 11+ without deprecation warnings.
+  io_service_t svc = IOServiceGetMatchingService(0, IOServiceMatching(kIOHIDSystemClass));
+  if (!svc) return;
+  io_connect_t conn = 0;
+  if (IOServiceOpen(svc, mach_task_self(), kIOHIDParamConnectType, &conn) == KERN_SUCCESS) {
+    bool cur = false;
+    if (IOHIDGetModifierLockState(conn, kIOHIDCapsLockState, &cur) == KERN_SUCCESS) {
+      IOHIDSetModifierLockState(conn, kIOHIDCapsLockState, !cur);
+    }
+    IOServiceClose(conn);
+  }
+  IOObjectRelease(svc);
 }
 
 struct MacScreenInfo : IScreenInfo {
@@ -157,6 +218,7 @@ CGEventFlags modifierFlagForHid(uint16_t hid) {
 struct MacInjector : IInputInjector {
   std::mutex mu;
   CGEventSourceRef source = nullptr;
+  IOPMAssertionID wakeAssertionId = 0;
   std::set<uint16_t> pressedKeys;
   std::set<int> pressedButtons;
   int curX = 0, curY = 0;  // global CG coordinates
@@ -175,10 +237,15 @@ struct MacInjector : IInputInjector {
     if (!source) source = CGEventSourceCreate(kCGEventSourceStateHIDSystemState);
     doubleClickMs = queryDoubleClickMsThreadSafe();
   }
-  ~MacInjector() {
+  ~MacInjector() override {
     std::lock_guard<std::mutex> lk(mu);
     showCursorLocked();
     CGAssociateMouseAndMouseCursorPosition(true);
+    remoteDisassociated = false;
+    if (wakeAssertionId != 0) {
+      IOPMAssertionRelease(wakeAssertionId);
+      wakeAssertionId = 0;
+    }
     if (source) {
       CFRelease(source);
       source = nullptr;
@@ -298,6 +365,20 @@ struct MacInjector : IInputInjector {
     CGAssociateMouseAndMouseCursorPosition(true);
     showCursorLocked();
     remoteDisassociated = false;
+    curX = gx;
+    curY = gy;
+    hasPos = true;
+  }
+
+  void recenterRemotePark(int parkX, int parkY) override {
+    std::lock_guard<std::mutex> lk(mu);
+    // Only warp/disassociate if remote capture is still active (prevents race with endRemoteCapture).
+    if (!remoteDisassociated) return;
+    MonitorRect vb = queryMacVirtualBounds();
+    int gx = vb.x + parkX;
+    int gy = vb.y + parkY;
+    CGAssociateMouseAndMouseCursorPosition(false);
+    CGWarpMouseCursorPosition(CGPointMake(gx, gy));
     curX = gx;
     curY = gy;
     hasPos = true;
@@ -426,6 +507,11 @@ struct MacInjector : IInputInjector {
       if (nx >= 0) injectMediaKeyLocked(nx, down);
       return;
     }
+    if (hidUsage == hid::kCapsLock) {
+      // macOS ignores plain CGEventCreateKeyboardEvent for Caps Lock; toggle HID modifier lock state.
+      if (down) toggleMacCapsLock();
+      return;
+    }
     int vk = macVkFromHid(hidUsage);
     if (vk < 0) return;
     if (down) pressedKeys.insert(hidUsage);
@@ -433,7 +519,8 @@ struct MacInjector : IInputInjector {
 
     CGEventRef e = CGEventCreateKeyboardEvent(source, CGKeyCode(vk), down);
     if (!e) return;
-    CGEventFlags f = currentModFlagsLocked();
+    CGEventFlags preserved = CGEventGetFlags(e) & (kCGEventFlagMaskNumericPad | kCGEventFlagMaskSecondaryFn);
+    CGEventFlags f = preserved | currentModFlagsLocked();
     if (isModifierHid(hidUsage)) {
       CGEventSetType(e, kCGEventFlagsChanged);
     }
@@ -472,11 +559,13 @@ struct MacInjector : IInputInjector {
   }
 
   void wakeDisplay() override {
-    IOPMAssertionID aid = 0;
-    IOPMAssertionDeclareUserActivity(CFSTR("OpenSynergy remote control"), kIOPMUserActiveLocal, &aid);
+    std::lock_guard<std::mutex> lk(mu);
+    IOPMAssertionDeclareUserActivity(CFSTR("OpenSynergy remote control"), kIOPMUserActiveLocal, &wakeAssertionId);
   }
 
   void showSwitchCue(int x, int y) override {
+    // Do not enqueue UI work on headless CLI processes without an NSApplication runloop.
+    if (!NSApp) return;
     MonitorRect vb = queryMacVirtualBounds();
     double gx = double(vb.x + x);
     double gy = double(vb.y + y);
@@ -491,6 +580,7 @@ struct MacInjector : IInputInjector {
                                                 styleMask:NSWindowStyleMaskBorderless
                                                   backing:NSBackingStoreBuffered
                                                     defer:NO];
+      [w setReleasedWhenClosed:NO];
       w.opaque = NO;
       w.backgroundColor = [NSColor clearColor];
       w.ignoresMouseEvents = YES;
@@ -524,11 +614,14 @@ struct MacCapture : IInputCapture {
   bool stopping = false;
   std::thread thread;
 
+  bool wasRemote = false;
   double fracX = 0.0, fracY = 0.0;
   int64_t enterRemoteMs = 0;
   bool pendingWarp = false;
   double warpDx = 0.0, warpDy = 0.0;
   int64_t warpMs = 0;
+
+  ~MacCapture() override { stop(); }
 
   bool start() override {
     if (!AXIsProcessTrusted()) {
@@ -541,6 +634,10 @@ struct MacCapture : IInputCapture {
       stopping = false;
       runloop = nullptr;
     }
+    wasRemote = false;
+    fracX = fracY = 0.0;
+    pendingWarp = false;
+
     auto startedPromise = std::make_shared<std::promise<bool>>();
     auto fut = startedPromise->get_future();
 
@@ -560,8 +657,16 @@ struct MacCapture : IInputCapture {
         startedPromise->set_value(false);
         return;
       }
-      CGEventTapEnable(tap, true);
       CFRunLoopSourceRef src = CFMachPortCreateRunLoopSource(kCFAllocatorDefault, tap, 0);
+      if (!src) {
+        OSYN_LOGE("CFMachPortCreateRunLoopSource failed");
+        CFMachPortInvalidate(tap);
+        CFRelease(tap);
+        tap = nullptr;
+        startedPromise->set_value(false);
+        return;
+      }
+      CGEventTapEnable(tap, true);
       CFRunLoopRef rl = CFRunLoopGetCurrent();
       CFRunLoopAddSource(rl, src, kCFRunLoopDefaultMode);
 
@@ -588,6 +693,7 @@ struct MacCapture : IInputCapture {
 
     if (fut.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
       OSYN_LOGE("capture thread did not start in time");
+      stop();
       return false;
     }
     bool ok = fut.get();
@@ -685,7 +791,17 @@ struct MacCapture : IInputCapture {
       case kCGEventOtherMouseDragged: {
         MonitorRect vb = queryMacVirtualBounds();
         CGPoint p = CGEventGetLocation(event);
-        if (engine->isRemoteActive()) {
+        bool nowRemote = engine->isRemoteActive();
+        if (nowRemote && !cap->wasRemote) {
+          // Arm enterRemoteMs on ANY transition into remote (edge, hotkey, or GUI).
+          cap->enterRemoteMs = nowMs();
+          cap->fracX = 0.0;
+          cap->fracY = 0.0;
+          cap->pendingWarp = false;
+        }
+        cap->wasRemote = nowRemote;
+
+        if (nowRemote) {
           auto [px, py] = engine->parkPoint();
           double gpx = double(vb.x + px);
           double gpy = double(vb.y + py);
@@ -741,10 +857,11 @@ struct MacCapture : IInputCapture {
               cap->warpDx = -distX;
               cap->warpDy = -distY;
               cap->warpMs = nowMs();
-              CGAssociateMouseAndMouseCursorPosition(false);
-              CGWarpMouseCursorPosition(CGPointMake(cgpx, cgpy));
+              // Synchronized through Engine/MacInjector lock to prevent racing endRemoteCapture().
+              engine->recenterRemoteParkIfActive();
             }
           } else {
+            cap->wasRemote = false;
             cap->fracX = 0.0;
             cap->fracY = 0.0;
             cap->pendingWarp = false;
@@ -758,7 +875,10 @@ struct MacCapture : IInputCapture {
         int relY = int(std::floor(p.y)) - vb.y;
         bool consumed = engine->localMouseMove(relX, relY);
         if (!consumed) return event;
-        if (engine->isRemoteActive()) cap->enterRemoteMs = nowMs();
+        if (engine->isRemoteActive()) {
+          cap->wasRemote = true;
+          cap->enterRemoteMs = nowMs();
+        }
         return nullptr;
       }
       case kCGEventLeftMouseDown:

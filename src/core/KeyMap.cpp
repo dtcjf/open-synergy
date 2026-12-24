@@ -38,7 +38,7 @@ const Row kRows[] = {
   {hid::kPageDown,121,0x22,0x51,true,0xFF56},
   {hid::kRight,124,0x27,0x4D,true,0xFF53},{hid::kLeft,123,0x25,0x4B,true,0xFF51},
   {hid::kDown,125,0x28,0x50,true,0xFF54},{hid::kUp,126,0x26,0x48,true,0xFF52},
-  {hid::kNumLock,71,0x90,0x45,false,0xFF7F},{hid::kKpDivide,75,0x6F,0x35,true,0xFFAF},
+  {hid::kNumLock,71,0x90,0x45,true,0xFF7F},{hid::kKpDivide,75,0x6F,0x35,true,0xFFAF},
   {hid::kKpMultiply,67,0x6A,0x37,false,0xFFAA},{hid::kKpMinus,78,0x6D,0x4A,false,0xFFAD},
   {hid::kKpPlus,69,0x6B,0x4E,false,0xFFAB},{hid::kKpEnter,76,-1,0x1C,true,0xFF8D},
   {hid::kKp1,83,0x61,0x4F,false,0xFFB1},{hid::kKp2,84,0x62,0x50,false,0xFFB2},
@@ -87,7 +87,11 @@ uint16_t swapCmdCtrlHid(uint16_t h) {
   }
 }
 
-uint16_t hidFromMacVk(int vk) { for (auto& r : kRows) if (r.macVk == vk) return r.hid; return hid::kNone; }
+uint16_t hidFromMacVk(int vk) {
+  if (vk < 0) return hid::kNone;
+  for (auto& r : kRows) if (r.macVk == vk) return r.hid;
+  return hid::kNone;
+}
 int macVkFromHid(uint16_t h) { for (auto& r : kRows) if (r.hid == h) return r.macVk; return -1; }
 
 // macOS NX_KEYTYPE_* constants from <IOKit/hidsystem/ev_keymap.h>:
@@ -119,22 +123,44 @@ int macMediaKeyFromHid(uint16_t h) {
 }
 
 uint16_t hidFromWinVk(int vk) {
+  if (vk <= 0) return hid::kNone;
   for (auto& r : kRows) if (r.winVk == vk) return r.hid;
   if (vk == 0x10) return hid::kLShift;
   if (vk == 0x11) return hid::kLCtrl;
   if (vk == 0x12) return hid::kLAlt;
+  if (vk == 0x0C) return hid::kKp5;  // VK_CLEAR (Numpad 5 with NumLock off)
   return hid::kNone;
 }
-int winVkFromHid(uint16_t h) { for (auto& r : kRows) if (r.hid == h) return r.winVk; return 0; }
+int winVkFromHid(uint16_t h) {
+  for (auto& r : kRows) if (r.hid == h) return r.winVk > 0 ? r.winVk : 0;
+  return 0;
+}
 int winScanFromHid(uint16_t h, bool& ext) {
   for (auto& r : kRows) if (r.hid == h) { ext = r.ext; return r.scan; }
   ext = false; return -1;
 }
 
 uint16_t hidFromX11KeySym(uint32_t sym) {
+  if (sym == 0) return hid::kNone;
   // Normalize uppercase ASCII letters A..Z to lowercase a..z
   if (sym >= 0x0041 && sym <= 0x005A) sym += 0x20;
   for (auto& r : kRows) if (r.x11Sym == sym) return r.hid;
+  // X11 shift-level 0 numpad keysyms (returned by XLookupKeysym(&ev, 0)) & AltGr
+  switch (sym) {
+    case 0xFF95: return hid::kKp7;    // XK_KP_Home
+    case 0xFF96: return hid::kKp4;    // XK_KP_Left
+    case 0xFF97: return hid::kKp8;    // XK_KP_Up
+    case 0xFF98: return hid::kKp6;    // XK_KP_Right
+    case 0xFF99: return hid::kKp2;    // XK_KP_Down
+    case 0xFF9A: return hid::kKp9;    // XK_KP_Prior / Page_Up
+    case 0xFF9B: return hid::kKp3;    // XK_KP_Next / Page_Down
+    case 0xFF9C: return hid::kKp1;    // XK_KP_End
+    case 0xFF9D: return hid::kKp5;    // XK_KP_Begin
+    case 0xFF9E: return hid::kKp0;    // XK_KP_Insert
+    case 0xFF9F: return hid::kKpDot;  // XK_KP_Delete
+    case 0xFE03: return hid::kRAlt;   // XK_ISO_Level3_Shift (AltGr)
+    default: break;
+  }
   return hid::kNone;
 }
 

@@ -38,9 +38,11 @@ struct Frame {
 
 constexpr uint8_t kProtocolVersion = 1;
 constexpr size_t kMaxPayload = 64 * 1024;
+constexpr size_t kMaxParserBuffer = 2 * (kMaxPayload + 12);
 
 // Append a complete frame (12-byte header: "OSYN", ver u8, type u8, reserved u16, len u32 BE).
-void encodeFrame(MsgType type, const std::vector<uint8_t>& payload, std::vector<uint8_t>& out);
+// Returns false if payload exceeds kMaxPayload.
+bool encodeFrame(MsgType type, const std::vector<uint8_t>& payload, std::vector<uint8_t>& out);
 
 // Incremental stream parser with read cursor (avoids O(N) front-erase per frame).
 class FrameParser {
@@ -72,7 +74,7 @@ struct Reader {
   size_t len;
   size_t off = 0;
   explicit Reader(const std::vector<uint8_t>& v) : p(v.data()), len(v.size()) {}
-  Reader(const uint8_t* ptr, size_t n) : p(ptr), len(n) {}
+  Reader(const uint8_t* ptr, size_t n) : p(ptr), len(ptr ? n : 0) {}
   bool u8(uint8_t& v);
   bool u16(uint16_t& v);
   bool i32(int32_t& v);

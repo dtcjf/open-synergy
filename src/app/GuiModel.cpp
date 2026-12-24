@@ -2,6 +2,7 @@
 #include "GuiHelpText.h"
 #include "I18n.h"
 #include <algorithm>
+#include <climits>
 #include <cmath>
 #include <filesystem>
 #include <fstream>
@@ -13,6 +14,26 @@
 namespace fs = std::filesystem;
 
 namespace osyn::ui {
+
+namespace {
+#ifdef __APPLE__
+std::string xmlEscape(const std::string& s) {
+  std::string out;
+  out.reserve(s.size() + 16);
+  for (char c : s) {
+    switch (c) {
+      case '&':  out += "&amp;"; break;
+      case '<':  out += "&lt;"; break;
+      case '>':  out += "&gt;"; break;
+      case '"':  out += "&quot;"; break;
+      case '\'': out += "&apos;"; break;
+      default:   out.push_back(c); break;
+    }
+  }
+  return out;
+}
+#endif
+}  // namespace
 
 CanvasTransform computeCanvasTransform(const std::vector<ScreenRect>& screens,
                                        double canvasWidth, double canvasHeight, double padPx) {
@@ -107,6 +128,11 @@ int addOrUpdateClientScreen(AppConfig& cfg, const std::string& name, const std::
                    "Please enter a client name matching the client's This PC name.");
     return -1;
   }
+  if (!isValidScreenName(name)) {
+    err = i18n::tr("被控机名称包含非法控制字符或超过 255 字节。",
+                   "Client name contains invalid control characters or exceeds 255 bytes.");
+    return -1;
+  }
   if (const ScreenRect* h = cfg.hostScreen(); h && name == h->name) {
     err = i18n::tr("被控机名称不能与本机（主机）名称相同。",
                    "Client name cannot be the same as the Host name.");
@@ -152,21 +178,28 @@ bool removeClientScreen(AppConfig& cfg, int index, std::string& removedName, std
 }
 
 void sanitizeAppConfig(AppConfig& cfg, const std::string& defaultName) {
-  if (cfg.name.empty()) cfg.name = defaultName;
+  if (!isValidScreenName(cfg.name)) cfg.name = defaultName;
   if (cfg.port <= 0 || cfg.port > 65535) cfg.port = 24800;
-  cfg.serverPort = cfg.port;
+  // Preserve independent serverPort when valid (only fall back to cfg.port when invalid).
+  if (cfg.serverPort <= 0 || cfg.serverPort > 65535) cfg.serverPort = cfg.port;
   if (cfg.discoveryPort <= 0 || cfg.discoveryPort > 65535) cfg.discoveryPort = 24801;
   if (cfg.serverHost.empty()) cfg.serverHost = "127.0.0.1";
   cfg.clipboardMaxMB = std::clamp(cfg.clipboardMaxMB, 1, 1024);
+  cfg.clipLazyThresholdKB = std::clamp(cfg.clipLazyThresholdKB, 16, 102400);
   cfg.deadCornerPx = std::clamp(cfg.deadCornerPx, 0, 300);
   cfg.switchDelayMs = std::clamp(cfg.switchDelayMs, 0, 2000);
+  cfg.language = osyn::normalizeLanguage(cfg.language);
   if (ScreenRect* h = cfg.hostScreen()) h->name = cfg.name;
 }
 
 std::string defaultIdentityKeyPath(const std::string& configPathUtf8) {
   if (configPathUtf8.empty()) return ".open-synergy.key";
-  fs::path p = fs::u8path(configPathUtf8);
-  return (p.parent_path() / ".open-synergy.key").u8string();
+  try {
+    fs::path p = fs::u8path(configPathUtf8);
+    return (p.parent_path() / ".open-synergy.key").u8string();
+  } catch (...) {
+    return ".open-synergy.key";
+  }
 }
 
 bool applyLaunchAtLogin(bool enabled, const std::string& executablePathUtf8, std::string& err) {
@@ -178,9 +211,12 @@ bool applyLaunchAtLogin(bool enabled, const std::string& executablePathUtf8, std
   std::error_code ec;
   if (!enabled) {
     fs::remove(plistPath, ec);
+    if (ec) { err = "cannot remove LaunchAgent plist: " + ec.message(); return false; }
     return true;
   }
+  if (executablePathUtf8.empty()) { err = "empty executable path"; return false; }
   fs::create_directories(agentsDir, ec);
+  if (ec) { err = "cannot create LaunchAgents directory: " + ec.message(); return false; }
   std::ofstream out(plistPath, std::ios::trunc);
   if (!out) { err = "cannot write LaunchAgent plist"; return false; }
   out << "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
@@ -188,10 +224,12 @@ bool applyLaunchAtLogin(bool enabled, const std::string& executablePathUtf8, std
          "\"http://www.apple.com/DTDs/PropertyList-1.0.dtd\">\n"
       << "<plist version=\"1.0\">\n<dict>\n"
       << "  <key>Label</key><string>org.open-synergy.app</string>\n"
-      << "  <key>ProgramArguments</key><array><string>" << executablePathUtf8 << "</string></array>\n"
+      << "  <key>ProgramArguments</key><array><string>" << xmlEscape(executablePathUtf8) << "</string></array>\n"
       << "  <key>RunAtLoad</key><true/>\n"
       << "</dict>\n</plist>\n";
-  return bool(out);
+  out.flush();
+  if (!out) { err = "error flushing LaunchAgent plist"; return false; }
+  return true;
 #elif defined(_WIN32)
   HKEY hk = nullptr;
   LONG rc = RegCreateKeyExW(HKEY_CURRENT_USER, L"Software\\Microsoft\\Windows\\CurrentVersion\\Run",
@@ -202,9 +240,19 @@ bool applyLaunchAtLogin(bool enabled, const std::string& executablePathUtf8, std
     RegCloseKey(hk);
     return true;
   }
+  if (executablePathUtf8.empty() || executablePathUtf8.size() > size_t(INT_MAX)) {
+    RegCloseKey(hk);
+    err = "empty or invalid executable path";
+    return false;
+  }
   int need = MultiByteToWideChar(CP_UTF8, 0, executablePathUtf8.data(), int(executablePathUtf8.size()), nullptr, 0);
-  std::wstring wpath(size_t(std::max(0, need)), L'\0');
-  if (need > 0) MultiByteToWideChar(CP_UTF8, 0, executablePathUtf8.data(), int(executablePathUtf8.size()), &wpath[0], need);
+  if (need <= 0) {
+    RegCloseKey(hk);
+    err = "UTF-8 to UTF-16 conversion failed";
+    return false;
+  }
+  std::wstring wpath(size_t(need), L'\0');
+  MultiByteToWideChar(CP_UTF8, 0, executablePathUtf8.data(), int(executablePathUtf8.size()), &wpath[0], need);
   std::wstring val = L"\"" + wpath + L"\"";
   rc = RegSetValueExW(hk, L"OpenSynergy", 0, REG_SZ,
                       reinterpret_cast<const BYTE*>(val.c_str()),
@@ -221,13 +269,13 @@ bool applyLaunchAtLogin(bool enabled, const std::string& executablePathUtf8, std
 std::string localizedFullHelpBody() {
   if (i18n::isChinese()) return std::string(kFullHelpBody);
   return
-      "OpenSynergy 0.0.2 — User Guide\n\n"
+      "OpenSynergy 0.0.3 — User Guide\n\n"
       "[1. Overview]\n"
       "OpenSynergy is a lightweight, zero-dependency LAN software KVM for macOS, Windows (7 SP1 x86 & 10/11 x64), and Linux (X11).\n"
       "- Host (Server): The machine with your physical keyboard & mouse. Manages layout, security pairing, and switches focus at shared green edges.\n"
       "- Client: Connects to the Host (manually or via LAN Auto-Discovery) and injects input.\n\n"
       "[2. Security & LAN Auto-Discovery]\n"
-      "- End-to-End Encryption: Enabled by default using Noise_XX (X25519 + ChaCha20-Poly1305) with persistent identity fingerprints.\n"
+      "- End-to-End Encryption: Enabled by default using OSE2 (Noise_XX + CPace-X25519 PAKE + ChaCha20-Poly1305) with persistent 256-bit identity pinning.\n"
       "- Pairing PIN / One-Click Approval: Enable Pairing Mode to require a 6-digit PIN or approve incoming clients in one click.\n"
       "- LAN Discovery: Clients automatically discover active Hosts on the same LAN and follow DHCP IP changes.\n\n"
       "[3. Daily KVM Ergonomics & Hotkeys]\n"
@@ -242,7 +290,8 @@ std::string localizedFullHelpBody() {
       "[4. Streaming Clipboard & Cross-Machine Drag-and-Drop]\n"
       "- Clipboard files stream directly between disk and socket (low RAM even on 32-bit Windows 7), with per-type filters, live progress/cancel, and optional Lazy (metadata-first) mode.\n"
       "- Drag files across a shared green edge while holding left click to stream them to the target machine.\n\n"
-      "[5. System Tray, Autostart & Windows Lock-Screen Service]\n"
+      "[5. Language, System Tray, Autostart & Windows Lock-Screen Service]\n"
+      "- Language Settings: Switch live between System Auto, Simplified Chinese (简体中文), and English from the Main Window, Settings window, Config -> Language menu, or Menu Bar / System Tray. All windows and menus update immediately and persist automatically.\n"
       "- Closing the main window minimizes to the macOS Menu Bar / Windows System Tray when enabled.\n"
       "- On Windows, install the LocalSystem Lock-Screen Service from the Service menu to control Lock Screen, Login, and UAC prompts.";
 }

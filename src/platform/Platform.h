@@ -32,10 +32,12 @@ struct IInputInjector {
   virtual void button(int which, bool down) = 0;         // 1=left 2=right 3=middle 4=x1 5=x2
   virtual void wheel(int dx, int dy) = 0;                // notches (+right, +up)
   virtual void wheelSmooth(int dx120, int dy120) {       // 1/120th notch high-res scroll
-    int nx = dx120 / 120;
-    int ny = dy120 / 120;
-    if (nx == 0 && dx120 != 0) nx = (dx120 > 0) ? 1 : -1;
-    if (ny == 0 && dy120 != 0) ny = (dy120 > 0) ? 1 : -1;
+    smoothRemX_ += dx120;
+    smoothRemY_ += dy120;
+    int nx = smoothRemX_ / 120;
+    int ny = smoothRemY_ / 120;
+    smoothRemX_ -= nx * 120;
+    smoothRemY_ -= ny * 120;
     if (nx != 0 || ny != 0) wheel(nx, ny);
   }
   virtual void key(uint16_t hid, bool down) = 0;
@@ -45,6 +47,8 @@ struct IInputInjector {
   // Server-side remote capture transitions (hide + park cursor while controlling client).
   virtual void beginRemoteCapture(int parkX, int parkY) { warpLocal(parkX, parkY); }
   virtual void endRemoteCapture(int returnX, int returnY) { warpLocal(returnX, returnY); }
+  // Synchronized recenter warp while remote capture is still active (no-op if already ended).
+  virtual void recenterRemotePark(int parkX, int parkY) { warpLocal(parkX, parkY); }
   // Wake display/screensaver when focus enters this client (P2).
   virtual void wakeDisplay() {}
   // Brief visual highlight at cursor entry point (P3).
@@ -55,6 +59,10 @@ struct IInputInjector {
   }
   // Verify OS permissions for injection (e.g. macOS Accessibility for client).
   virtual bool checkPermission(std::string& reason) const { (void)reason; return true; }
+
+ protected:
+  int smoothRemX_ = 0;
+  int smoothRemY_ = 0;
 };
 
 struct IInputCapture {
@@ -83,9 +91,15 @@ struct IClipboard {
   virtual bool write(const ClipboardContent& in, std::string& note) = 0;
   // Directory where streaming decoder writes received files ("" = keep in-memory, for tests).
   virtual std::string receiveRoot() const { return defaultClipboardReceiveRoot(); }
+  // Directory where cross-machine drag-and-drop writes received files ("" = keep in-memory).
+  virtual std::string dragReceiveRoot() const { return defaultDragDropReceiveRoot(); }
+  // Optional: true while user is actively dragging with the primary mouse button.
+  virtual bool isDragInProgress() const { return false; }
   // Optional: query files currently being dragged with the mouse (for cross-machine Drag & Drop).
   virtual bool readDragFiles(std::vector<std::string>& paths) { (void)paths; return false; }
   virtual void pump(int timeoutMs) { std::this_thread::sleep_for(std::chrono::milliseconds(timeoutMs)); }
+  // Wake / cancel any blocking OS call (e.g. main-queue dispatch) before joining clipThread_.
+  virtual void cancelPending() {}
   virtual void threadShutdown() {}
 };
 
@@ -113,6 +127,8 @@ class NullClipboard : public IClipboard {
     return true;
   }
   std::string receiveRoot() const override { return ""; }  // decode into memory for test inspection
+  std::string dragReceiveRoot() const override { return ""; }
+  bool isDragInProgress() const override { std::lock_guard<std::mutex> lk(mu_); return dragInProgress_; }
   bool readDragFiles(std::vector<std::string>& paths) override {
     std::lock_guard<std::mutex> lk(mu_);
     if (dragPaths_.empty()) return false;
@@ -121,7 +137,12 @@ class NullClipboard : public IClipboard {
   }
   void pump(int timeoutMs) override { std::this_thread::sleep_for(std::chrono::milliseconds(std::min(timeoutMs, 10))); }
   void setLocal(const ClipboardContent& c) { std::lock_guard<std::mutex> lk(mu_); content_ = c; ++seq_; }
-  void setDragPaths(const std::vector<std::string>& p) { std::lock_guard<std::mutex> lk(mu_); dragPaths_ = p; }
+  void setDragPaths(const std::vector<std::string>& p, bool active = true) {
+    std::lock_guard<std::mutex> lk(mu_);
+    dragPaths_ = p;
+    dragInProgress_ = active && !p.empty();
+  }
+  void setDragInProgress(bool active) { std::lock_guard<std::mutex> lk(mu_); dragInProgress_ = active; }
   ClipboardContent content() const { std::lock_guard<std::mutex> lk(mu_); return content_; }
   int remoteWrites() const { std::lock_guard<std::mutex> lk(mu_); return remoteWrites_; }
 
@@ -129,6 +150,7 @@ class NullClipboard : public IClipboard {
   mutable std::mutex mu_;
   ClipboardContent content_;
   std::vector<std::string> dragPaths_;
+  bool dragInProgress_ = false;
   uint64_t seq_ = 0;
   int remoteWrites_ = 0;
 };

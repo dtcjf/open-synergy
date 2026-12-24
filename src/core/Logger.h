@@ -1,4 +1,5 @@
 #pragma once
+#include <condition_variable>
 #include <deque>
 #include <functional>
 #include <mutex>
@@ -15,6 +16,7 @@ class Logger {
  public:
   using Sink = std::function<void(const std::string&)>;
   static Logger& instance();
+  // Replaces sink and waits for any in-flight invocations of the previous sink to complete.
   void setSink(Sink s);
   void setMinLevel(LogLevel lvl);
   LogLevel minLevel() const;
@@ -31,7 +33,10 @@ class Logger {
  private:
   Logger() = default;
   mutable std::mutex mu_;
+  std::condition_variable sinkCv_;
   Sink sink_;
+  size_t activeSinks_ = 0;
+  std::mutex stderrMu_;
   LogLevel minLevel_ = LogLevel::Info;
   bool includeTimestamp_ = true;
   std::deque<std::string> history_;

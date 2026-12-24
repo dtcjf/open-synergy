@@ -26,7 +26,8 @@ uint32_t get32(const uint8_t* p) {
 uint64_t get64(const uint8_t* p) { return (uint64_t(get32(p)) << 32) | uint64_t(get32(p + 4)); }
 }  // namespace
 
-void encodeFrame(MsgType type, const std::vector<uint8_t>& payload, std::vector<uint8_t>& out) {
+bool encodeFrame(MsgType type, const std::vector<uint8_t>& payload, std::vector<uint8_t>& out) {
+  if (payload.size() > kMaxPayload) return false;
   out.push_back('O');
   out.push_back('S');
   out.push_back('Y');
@@ -36,10 +37,16 @@ void encodeFrame(MsgType type, const std::vector<uint8_t>& payload, std::vector<
   put16(out, 0);
   put32(out, uint32_t(payload.size()));
   out.insert(out.end(), payload.begin(), payload.end());
+  return true;
 }
 
 bool FrameParser::feed(const uint8_t* data, size_t len) {
+  if (bad_) return false;
   if (len == 0) return true;
+  if (!data) {
+    bad_ = true;
+    return false;
+  }
   if (readOff_ > 0 && readOff_ == buf_.size()) {
     buf_.clear();
     readOff_ = 0;
@@ -49,11 +56,19 @@ bool FrameParser::feed(const uint8_t* data, size_t len) {
     buf_.resize(rem);
     readOff_ = 0;
   }
+  size_t curAvail = buf_.size() - readOff_;
+  if (len > kMaxParserBuffer || curAvail > kMaxParserBuffer - len) {
+    bad_ = true;
+    buf_.clear();
+    readOff_ = 0;
+    return false;
+  }
   buf_.insert(buf_.end(), data, data + len);
   return true;
 }
 
 bool FrameParser::next(Frame& out) {
+  if (bad_) return false;
   size_t avail = buf_.size() - readOff_;
   if (avail < 12) return false;
   const uint8_t* p = buf_.data() + readOff_;
@@ -88,6 +103,12 @@ void Writer::i32(int32_t v) { put32(b, uint32_t(v)); }
 void Writer::u64(uint64_t v) { put64(b, v); }
 void Writer::str(const std::string& s) {
   size_t n = std::min<size_t>(s.size(), 255);
+  // Avoid splitting a multi-byte UTF-8 codepoint at byte boundary 255.
+  if (n < s.size()) {
+    while (n > 0 && (static_cast<unsigned char>(s[n]) & 0xC0u) == 0x80u) {
+      --n;
+    }
+  }
   u8(uint8_t(n));
   b.insert(b.end(), s.begin(), s.begin() + std::ptrdiff_t(n));
 }
@@ -95,15 +116,16 @@ void Writer::bytes(const uint8_t* p, size_t n) {
   if (n && p) b.insert(b.end(), p, p + n);
 }
 
-bool Reader::u8(uint8_t& v) { if (off + 1 > len) return false; v = p[off++]; return true; }
-bool Reader::u16(uint16_t& v) { if (off + 2 > len) return false; v = get16(p + off); off += 2; return true; }
-bool Reader::i32(int32_t& v) { if (off + 4 > len) return false; v = int32_t(get32(p + off)); off += 4; return true; }
-bool Reader::u32(uint32_t& v) { if (off + 4 > len) return false; v = get32(p + off); off += 4; return true; }
-bool Reader::u64(uint64_t& v) { if (off + 8 > len) return false; v = get64(p + off); off += 8; return true; }
+bool Reader::u8(uint8_t& v) { if (!p || len - off < 1) return false; v = p[off++]; return true; }
+bool Reader::u16(uint16_t& v) { if (!p || len - off < 2) return false; v = get16(p + off); off += 2; return true; }
+bool Reader::i32(int32_t& v) { if (!p || len - off < 4) return false; v = int32_t(get32(p + off)); off += 4; return true; }
+bool Reader::u32(uint32_t& v) { if (!p || len - off < 4) return false; v = get32(p + off); off += 4; return true; }
+bool Reader::u64(uint64_t& v) { if (!p || len - off < 8) return false; v = get64(p + off); off += 8; return true; }
 bool Reader::str(std::string& s) {
-  uint8_t n;
-  if (!u8(n)) return false;
-  if (off + n > len) return false;
+  if (!p || len - off < 1) return false;
+  uint8_t n = p[off];
+  if (len - off - 1 < size_t(n)) return false;
+  ++off;
   s.assign(reinterpret_cast<const char*>(p + off), n);
   off += n;
   return true;

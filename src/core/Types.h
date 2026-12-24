@@ -100,4 +100,64 @@ inline std::string roleToString(Role r) { return r == Role::Server ? "server" : 
 inline Role roleFromString(const std::string& s) { return s == "client" ? Role::Client : Role::Server; }
 inline std::string backendToString(Backend b) { return b == Backend::Null ? "null" : "real"; }
 
+// Live-mutable runtime options safe to push into a running Engine without touching AppConfig directly.
+struct LiveEngineOptions {
+  bool clipboardSync = true;
+  int clipboardMaxMB = 100;
+  bool clipSyncText = true;
+  bool clipSyncImage = true;
+  bool clipSyncFiles = true;
+  bool clipLazy = false;
+  int clipLazyThresholdKB = 512;
+  int deadCornerPx = 32;
+  int switchDelayMs = 0;
+  bool switchRequireMod = false;
+  bool doubleTapEdge = false;
+  bool hotkeysEnabled = true;
+  bool wakeOnEnter = true;
+  bool visualSwitchCue = true;
+  bool dragDropEnabled = true;
+};
+
+inline LiveEngineOptions liveOptionsFromConfig(const AppConfig& cfg) {
+  LiveEngineOptions o;
+  o.clipboardSync = cfg.clipboardSync;
+  o.clipboardMaxMB = cfg.clipboardMaxMB;
+  o.clipSyncText = cfg.clipSyncText;
+  o.clipSyncImage = cfg.clipSyncImage;
+  o.clipSyncFiles = cfg.clipSyncFiles;
+  o.clipLazy = cfg.clipLazy;
+  o.clipLazyThresholdKB = cfg.clipLazyThresholdKB;
+  o.deadCornerPx = cfg.deadCornerPx;
+  o.switchDelayMs = cfg.switchDelayMs;
+  o.switchRequireMod = cfg.switchRequireMod;
+  o.doubleTapEdge = cfg.doubleTapEdge;
+  o.hotkeysEnabled = cfg.hotkeysEnabled;
+  o.wakeOnEnter = cfg.wakeOnEnter;
+  o.visualSwitchCue = cfg.visualSwitchCue;
+  o.dragDropEnabled = cfg.dragDropEnabled;
+  return o;
+}
+
+inline bool isValidScreenName(const std::string& name) {
+  if (name.empty() || name.size() > 255) return false;
+  for (unsigned char c : name) {
+    if (c < 0x20 || c == 0x7F) return false;
+  }
+  return true;
+}
+
+inline std::string normalizeLanguage(const std::string& raw) {
+  size_t a = raw.find_first_not_of(" \t\r\n");
+  if (a == std::string::npos) return "auto";
+  size_t b = raw.find_last_not_of(" \t\r\n");
+  std::string s = raw.substr(a, b - a + 1);
+  for (char& c : s) {
+    if (c >= 'A' && c <= 'Z') c = char(c - 'A' + 'a');
+  }
+  if (s.rfind("zh", 0) == 0) return "zh";
+  if (s.rfind("en", 0) == 0) return "en";
+  return "auto";
+}
+
 }  // namespace osyn

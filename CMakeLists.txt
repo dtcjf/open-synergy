@@ -1,25 +1,31 @@
 cmake_minimum_required(VERSION 3.20)
-project(open-synergy VERSION 0.0.2 LANGUAGES CXX)
-
-set(CMAKE_CXX_STANDARD 17)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
 
 option(OPEN_SYNC_BUILD_GUI "Build native GUI application" ON)
 option(OPEN_SYNC_BUILD_TESTS "Build unit/integration tests" ON)
 option(OPEN_SYNC_MACOS_UNIVERSAL "Build macOS Universal Binary (arm64 + x86_64)" OFF)
 
+# macOS deployment target and architectures MUST be set before project() so CMake
+# passes -mmacosx-version-min=11.0 to all compiler checks and build targets.
 if(APPLE)
   if(OPEN_SYNC_MACOS_UNIVERSAL)
     set(CMAKE_OSX_ARCHITECTURES "arm64;x86_64" CACHE STRING "" FORCE)
     set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "" FORCE)
-    message(STATUS "macOS target: Universal (arm64 + x86_64)")
   else()
-    if(NOT CMAKE_OSX_ARCHITECTURES)
-      set(CMAKE_OSX_ARCHITECTURES "${CMAKE_HOST_SYSTEM_PROCESSOR}" CACHE STRING "")
-    endif()
     set(CMAKE_OSX_DEPLOYMENT_TARGET "11.0" CACHE STRING "")
-    message(STATUS "macOS target: ${CMAKE_OSX_ARCHITECTURES}")
+  endif()
+endif()
+
+project(open-synergy VERSION 0.0.3 LANGUAGES CXX)
+
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+set(CMAKE_CXX_EXTENSIONS OFF)
+
+if(APPLE)
+  if(OPEN_SYNC_MACOS_UNIVERSAL)
+    message(STATUS "macOS target: Universal (arm64 + x86_64), min OS ${CMAKE_OSX_DEPLOYMENT_TARGET}")
+  else()
+    message(STATUS "macOS target: ${CMAKE_SYSTEM_PROCESSOR}, min OS ${CMAKE_OSX_DEPLOYMENT_TARGET}")
   endif()
 elseif(WIN32)
   if(CMAKE_SIZEOF_VOID_P EQUAL 4)
@@ -60,7 +66,7 @@ target_compile_options(synergy_core PRIVATE
   $<$<NOT:$<CXX_COMPILER_ID:MSVC>>:-Wall -Wextra>
 )
 if(WIN32)
-  target_link_libraries(synergy_core PUBLIC ws2_32 iphlpapi advapi32)
+  target_link_libraries(synergy_core PUBLIC ws2_32 iphlpapi advapi32 bcrypt)
 endif()
 
 # ---- Platform layer ----
@@ -79,7 +85,7 @@ elseif(WIN32)
     src/platform/windows/WinClipboard.cpp
     src/platform/windows/WinService.cpp
   )
-  target_link_libraries(synergy_platform PUBLIC synergy_core user32 gdi32 shell32 ole32 advapi32)
+  target_link_libraries(synergy_platform PUBLIC synergy_core user32 gdi32 shell32 ole32 advapi32 wtsapi32 userenv)
 else()
   add_library(synergy_platform STATIC
     src/platform/linux/LinuxPlatform.cpp
@@ -104,6 +110,9 @@ add_library(synergy_ui STATIC
   src/app/GuiModel.cpp
 )
 target_link_libraries(synergy_ui PUBLIC synergy_core)
+if(APPLE)
+  target_link_libraries(synergy_ui PUBLIC "-framework CoreFoundation")
+endif()
 
 # ---- CLI executable ----
 add_executable(open-synergy-cli src/app/cli_main.cpp)
@@ -135,6 +144,10 @@ elseif(OPEN_SYNC_BUILD_GUI AND WIN32)
     packaging/OpenSynergy.rc
   )
   set_target_properties(OpenSynergy PROPERTIES OUTPUT_NAME "OpenSynergy")
+  if(MSVC)
+    # OpenSynergy.rc embeds RT_MANIFEST (resource ID 1); disable MSVC linker auto-manifest to prevent CVT1100.
+    target_link_options(OpenSynergy PRIVATE /MANIFEST:NO)
+  endif()
   target_link_libraries(OpenSynergy PRIVATE synergy_core synergy_platform synergy_ui comctl32 gdi32 user32 shell32 comdlg32)
 endif()
 

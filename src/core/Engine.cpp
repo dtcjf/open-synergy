@@ -3,6 +3,7 @@
 #include "Layout.h"
 #include "Logger.h"
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <climits>
 #include <cmath>
@@ -16,9 +17,34 @@ constexpr int64_t kReturnBounceGuardMs = 120;
 constexpr int64_t kEnterBounceGuardMs = 100;
 constexpr int kMaxRemoteDeltaPx = 128;
 constexpr int64_t kDoubleTapWindowMs = 450;
+constexpr size_t kMaxClientWorkers = 32;
+constexpr size_t kMaxPendingClients = 64;
+constexpr int64_t kPendingClientTtlMs = 60000;
+constexpr int64_t kAuthFailWindowMs = 60000;
+constexpr size_t kMaxAuthFailsPerWindow = 5;
+constexpr size_t kMaxTrackedAuthIps = 256;
 
 bool isModHeld(const std::set<uint16_t>& keys, uint16_t left, uint16_t right) {
   return keys.count(left) != 0 || keys.count(right) != 0;
+}
+
+std::string shortFpFromKeyHash(const std::string& hex64) {
+  if (hex64.size() != 64) return "";
+  std::string out;
+  out.reserve(19);
+  for (int i = 0; i < 16; ++i) {
+    if (i > 0 && (i % 4) == 0) out.push_back(':');
+    out.push_back(char(std::toupper(static_cast<unsigned char>(hex64[size_t(i)]))));
+  }
+  return out;
+}
+
+bool matchesBeaconShortFp(const std::string& stored, const std::string& beaconShortFp) {
+  if (stored.empty() || beaconShortFp.empty()) return false;
+  if (stored.size() == 64) {
+    return shortFpFromKeyHash(stored) == beaconShortFp;
+  }
+  return crypto::matchesPinnedPeer(stored, "", beaconShortFp);
 }
 }  // namespace
 
@@ -29,22 +55,38 @@ int64_t nowMs() {
 }
 
 Engine::Engine(AppConfig cfg) : cfg_(std::move(cfg)) {
+  liveOpts_ = liveOptionsFromConfig(cfg_);
   clipEnabledLive_.store(cfg_.clipboardSync, std::memory_order_release);
+  boundPort_.store(cfg_.port, std::memory_order_release);
 }
 
 Engine::~Engine() { stop(); }
 
 bool Engine::start() {
+  std::lock_guard<std::mutex> lifeLk(lifecycleMu_);
   if (running_.load(std::memory_order_acquire)) return true;
   if (!netInit()) { OSYN_LOGE("network init failed"); return false; }
 
-  // Load or generate persistent X25519 identity keypair for Noise_XX encryption.
+  // Enforce encryption whenever pairing PIN is required.
+  if (cfg_.requirePairing && !cfg_.encryptionEnabled) {
+    OSYN_LOGW("requirePairing enabled while encryption was disabled; forcing E2E encryption on");
+    cfg_.encryptionEnabled = true;
+  }
+
+  // Load or generate persistent X25519 identity keypair for OSE2/Noise_XX encryption.
   {
     std::string idErr;
-    crypto::loadOrCreateIdentity(cfg_.identityKeyPath, identity_, idErr);
+    if (!crypto::loadOrCreateIdentity(cfg_.identityKeyPath, identity_, idErr)) {
+      OSYN_LOGE("identity key load/create failed: " + idErr);
+      return false;
+    }
     if (!idErr.empty()) OSYN_LOGW(idErr);
     if (cfg_.requirePairing) {
       runtimePin_ = cfg_.pairingPin.empty() ? crypto::generatePairingPin() : cfg_.pairingPin;
+      if (runtimePin_.empty()) {
+        OSYN_LOGE("failed to generate secure pairing PIN (CSPRNG error)");
+        return false;
+      }
     } else {
       runtimePin_ = cfg_.pairingPin;
     }
@@ -53,11 +95,15 @@ bool Engine::start() {
   int hw = 1920, hh = 1080;
   {
     std::lock_guard<std::mutex> lk(stateMu_);
+    liveOpts_ = liveOptionsFromConfig(cfg_);
     if (const ScreenRect* host = cfg_.hostScreen()) { hw = host->w; hh = host->h; }
   }
   screen_ = createScreenInfo(cfg_.backend, hw, hh);
   injector_ = createInjector(cfg_.backend);
   if (!screen_ || !injector_) { OSYN_LOGE("platform create failed"); return false; }
+
+  // Create clipboard BEFORE starting any capture/network threads so clipboard_ is race-free.
+  clipboard_ = createClipboard(cfg_.backend);
 
   if (cfg_.backend == Backend::Real) {
     MonitorRect vb = screen_->virtualBounds();
@@ -65,6 +111,8 @@ bool Engine::start() {
     int realW = vb.w > 0 ? vb.w : screen_->width();
     int realH = vb.h > 0 ? vb.h : screen_->height();
     std::lock_guard<std::mutex> lk(stateMu_);
+    lastReportedBounds_ = vb;
+    lastReportedMonCount_ = mons.size();
     if (ScreenRect* h = cfg_.hostScreen()) {
       std::string hostName = h->name;
       h->monitors = mons;
@@ -83,16 +131,27 @@ bool Engine::start() {
   remoteActive_.store(false, std::memory_order_release);
   screenLocked_.store(false, std::memory_order_release);
   clipEnabledLive_.store(cfg_.clipboardSync, std::memory_order_release);
-  running_.store(true, std::memory_order_release);
+  clipCancelFlag_.store(false, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> lk(stateMu_);
+    transitionSeq_ = 0;
+  }
+  latestTransitionSeq_.store(0, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> tlk(transitionMu_);
+    appliedTransitionSeq_ = 0;
+  }
 
   if (cfg_.role == Role::Server) {
     std::string err;
     listener_ = TcpConnection::listenOn(cfg_.listenHost, cfg_.port, err);
     if (!listener_) {
       OSYN_LOGE("listen failed: " + err);
-      running_.store(false, std::memory_order_release);
+      clipboard_.reset();
       return false;
     }
+    int bp = listener_->boundPort();
+    boundPort_.store(bp, std::memory_order_release);
     std::string lanNote;
     auto ips = localIPv4Addresses();
     if (!ips.empty()) {
@@ -104,17 +163,35 @@ bool Engine::start() {
       lanNote += ")";
     }
     std::string secNote = cfg_.encryptionEnabled
-                              ? (" [E2E Noise_XX, FP: " + identity_.fingerprint() +
+                              ? (" [E2E OSE2/Noise_XX, FP: " + identity_.fingerprint() +
                                  (cfg_.requirePairing ? (", PIN: " + runtimePin_) : "") + "]")
                               : " [plaintext]";
-    OSYN_LOGI("listening on " + cfg_.listenHost + ":" + std::to_string(listener_->boundPort()) + lanNote + secNote);
+    OSYN_LOGI("listening on " + cfg_.listenHost + ":" + std::to_string(bp) + lanNote + secNote);
+  } else {
+    boundPort_.store(cfg_.port, std::memory_order_release);
+  }
 
+  running_.store(true, std::memory_order_release);
+
+  // Start clipboard worker BEFORE network/capture threads so early events are never dropped.
+  if (clipboard_) {
+    {
+      std::lock_guard<std::mutex> lk(clipMu_);
+      clipEvents_.clear();
+    }
+    clipRunning_.store(true, std::memory_order_release);
+    clipThread_ = std::thread(&Engine::clipboardLoop, this);
+    if (cfg_.clipboardSync) {
+      OSYN_LOGI("clipboard sync enabled (streaming, limit " + std::to_string(cfg_.clipboardMaxMB) + "MB)");
+    }
+  }
+
+  if (cfg_.role == Role::Server) {
     if (cfg_.discoveryEnabled && cfg_.backend == Backend::Real) {
-      int sw = screen_->virtualBounds().w;
-      int sh = screen_->virtualBounds().h;
-      discovery_.startServerBeacon(cfg_.discoveryPort, cfg_.name, listener_->boundPort(),
+      MonitorRect vb = screen_->virtualBounds();
+      discovery_.startServerBeacon(cfg_.discoveryPort, cfg_.name, boundPort(),
                                    cfg_.encryptionEnabled, cfg_.requirePairing,
-                                   identity_.fingerprint(), sw, sh);
+                                   identity_.fingerprint(), vb.w, vb.h);
     }
 
     capture_ = createCapture(cfg_.backend, *this);
@@ -135,44 +212,43 @@ bool Engine::start() {
     netThread_ = std::thread(&Engine::connectLoop, this);
   }
   heartbeatThread_ = std::thread(&Engine::heartbeatLoop, this);
-
-  // Always start clipboard worker so user can hot-toggle clipboardSync live in GUI.
-  clipboard_ = createClipboard(cfg_.backend);
-  if (clipboard_) {
-    {
-      std::lock_guard<std::mutex> lk(clipMu_);
-      clipEvents_.clear();
-    }
-    clipCancelFlag_.store(false, std::memory_order_release);
-    clipRunning_.store(true, std::memory_order_release);
-    clipThread_ = std::thread(&Engine::clipboardLoop, this);
-    if (cfg_.clipboardSync) {
-      OSYN_LOGI("clipboard sync enabled (streaming, limit " + std::to_string(cfg_.clipboardMaxMB) + "MB)");
-    }
-  }
   return true;
 }
 
 void Engine::stop() {
+  std::lock_guard<std::mutex> lifeLk(lifecycleMu_);
   if (!running_.exchange(false, std::memory_order_acq_rel)) {
-    if (capture_) capture_->stop();
+    if (capture_) {
+      capture_->stop();
+      capture_.reset();
+    }
     return;
   }
 
   discovery_.stop();
   clipCancelFlag_.store(true, std::memory_order_release);
 
-  if (remoteActive_.exchange(false, std::memory_order_acq_rel) && injector_) {
-    auto [px, py] = parkPoint();
-    injector_->endRemoteCapture(px, py);
-  }
-
+  // 1. Stop capture FIRST so no tapCallback / hook thread can enter localMouse* or recenter.
   if (capture_) {
     capture_->stop();
     capture_.reset();
   }
   captureOk_.store(false, std::memory_order_release);
 
+  // 2. Restore local cursor synchronously via serialized transition before draining sockets.
+  TransitionAction endAct;
+  {
+    std::lock_guard<std::mutex> lk(stateMu_);
+    bool wasRemote = remoteActive_.exchange(false, std::memory_order_acq_rel) || !active_.empty();
+    active_.clear();
+    if (wasRemote) {
+      auto [px, py] = parkPointLocked();
+      endAct = makeTransitionLocked(TransitionKind::EndRemote, px, py);
+    }
+  }
+  executeTransition(endAct);
+
+  // 3. Close client->server socket (client role).
   std::shared_ptr<TcpConnection> sconn;
   {
     std::lock_guard<std::mutex> lk(serverConnMu_);
@@ -182,8 +258,11 @@ void Engine::stop() {
   }
   if (sconn) sconn->sendByeAndClose();
 
+  // 4. Close listener and join acceptThread_ BEFORE closing clientWorkers_ (no new workers after this).
   if (listener_) listener_->close();
+  if (acceptThread_.joinable()) acceptThread_.join();
 
+  // 5. Disconnect all active and handshaking client connections.
   std::vector<std::shared_ptr<TcpConnection>> clientConns;
   {
     std::lock_guard<std::mutex> lk(clientsMu_);
@@ -202,10 +281,11 @@ void Engine::stop() {
   }
   for (auto& c : pending) c->close();
 
-  if (acceptThread_.joinable()) acceptThread_.join();
+  // 6. Join remaining threads.
   if (netThread_.joinable()) netThread_.join();
   if (heartbeatThread_.joinable()) heartbeatThread_.join();
   clipRunning_.store(false, std::memory_order_release);
+  if (clipboard_) clipboard_->cancelPending();
   if (clipThread_.joinable()) clipThread_.join();
   {
     std::lock_guard<std::mutex> lk(threadsMu_);
@@ -216,20 +296,39 @@ void Engine::stop() {
   }
   listener_.reset();
 
+  // 7. Reset runtime state cleanly.
   if (injector_) injector_->releaseAll();
   {
     std::lock_guard<std::mutex> lk(stateMu_);
     active_.clear();
     hostHeldKeys_.clear();
+    hostOriginKeys_.clear();
+    hostLeftBtnDown_ = false;
     pressedKeys_.clear();
     pressedButtons_.clear();
     scaleFracX_ = scaleFracY_ = 0.0;
     edgeDwellDir_ = Direction::None;
     doubleTapDir_ = Direction::None;
+    transitionSeq_ = 0;
+  }
+  latestTransitionSeq_.store(0, std::memory_order_release);
+  {
+    std::lock_guard<std::mutex> tlk(transitionMu_);
+    appliedTransitionSeq_ = 0;
   }
   {
     std::lock_guard<std::mutex> lk(pendingMu_);
     pendingClients_.clear();
+  }
+  {
+    std::lock_guard<std::mutex> lk(authFailMu_);
+    authFailures_.clear();
+  }
+  {
+    std::lock_guard<std::mutex> lk(clipProgressMu_);
+    clipProgress_ = ClipTransferProgress{};
+    activeClipProgressKey_ = 0;
+    pendingOffer_ = PendingClipOffer{};
   }
 }
 
@@ -259,7 +358,15 @@ bool Engine::connectionEncrypted() const {
   return serverConn_ && serverConn_->isOpen() && serverEncrypted_;
 }
 
-std::string Engine::activePairingPin() const { return runtimePin_; }
+std::string Engine::localFingerprint() const {
+  std::lock_guard<std::mutex> lk(stateMu_);
+  return identity_.fingerprint();
+}
+
+std::string Engine::activePairingPin() const {
+  std::lock_guard<std::mutex> lk(stateMu_);
+  return runtimePin_;
+}
 
 std::string Engine::peerFingerprint(const std::string& clientName) const {
   if (cfg_.role == Role::Client) {
@@ -287,6 +394,21 @@ std::string Engine::activeScreen() const {
 std::pair<int, int> Engine::parkPointLocked() const {
   const ScreenRect* h = cfg_.hostScreen();
   if (!h) return {0, 0};
+  if (!h->monitors.empty()) {
+    int minX = h->monitors[0].x;
+    int minY = h->monitors[0].y;
+    const MonitorRect* pri = &h->monitors[0];
+    for (const auto& m : h->monitors) {
+      minX = std::min(minX, m.x);
+      minY = std::min(minY, m.y);
+      if (m.primary) pri = &m;
+    }
+    int px = (pri->x - minX) + pri->w / 2;
+    int py = (pri->y - minY) + pri->h / 2;
+    px = std::clamp(px, 0, std::max(0, h->w - 1));
+    py = std::clamp(py, 0, std::max(0, h->h - 1));
+    return {px, py};
+  }
   return {h->w / 2, h->h / 2};
 }
 
@@ -306,6 +428,66 @@ std::pair<int, int> Engine::localCursorTarget() const {
 std::vector<ScreenRect> Engine::screensSnapshot() const {
   std::lock_guard<std::mutex> lk(stateMu_);
   return cfg_.screens;
+}
+
+std::map<std::string, std::string> Engine::trustedPeersSnapshot() const {
+  std::lock_guard<std::mutex> lk(stateMu_);
+  return cfg_.trustedPeers;
+}
+
+LiveEngineOptions Engine::liveOptionsSnapshot() const {
+  std::lock_guard<std::mutex> lk(stateMu_);
+  return liveOpts_;
+}
+
+void Engine::updateLiveOptions(const LiveEngineOptions& opts) {
+  {
+    std::lock_guard<std::mutex> lk(stateMu_);
+    liveOpts_ = opts;
+    liveOpts_.clipboardMaxMB = std::clamp(liveOpts_.clipboardMaxMB, 1, 1024);
+    liveOpts_.clipLazyThresholdKB = std::clamp(liveOpts_.clipLazyThresholdKB, 16, 102400);
+    liveOpts_.deadCornerPx = std::clamp(liveOpts_.deadCornerPx, 0, 300);
+    liveOpts_.switchDelayMs = std::clamp(liveOpts_.switchDelayMs, 0, 2000);
+    // Keep cfg_ synchronized under stateMu_ for persistence after stop().
+    cfg_.clipboardSync = liveOpts_.clipboardSync;
+    cfg_.clipboardMaxMB = liveOpts_.clipboardMaxMB;
+    cfg_.clipSyncText = liveOpts_.clipSyncText;
+    cfg_.clipSyncImage = liveOpts_.clipSyncImage;
+    cfg_.clipSyncFiles = liveOpts_.clipSyncFiles;
+    cfg_.clipLazy = liveOpts_.clipLazy;
+    cfg_.clipLazyThresholdKB = liveOpts_.clipLazyThresholdKB;
+    cfg_.deadCornerPx = liveOpts_.deadCornerPx;
+    cfg_.switchDelayMs = liveOpts_.switchDelayMs;
+    cfg_.switchRequireMod = liveOpts_.switchRequireMod;
+    cfg_.doubleTapEdge = liveOpts_.doubleTapEdge;
+    cfg_.hotkeysEnabled = liveOpts_.hotkeysEnabled;
+    cfg_.wakeOnEnter = liveOpts_.wakeOnEnter;
+    cfg_.visualSwitchCue = liveOpts_.visualSwitchCue;
+    cfg_.dragDropEnabled = liveOpts_.dragDropEnabled;
+  }
+  clipEnabledLive_.store(opts.clipboardSync, std::memory_order_release);
+}
+
+std::pair<std::string, int> Engine::connectedServerEndpoint() const {
+  std::lock_guard<std::mutex> lk(stateMu_);
+  return {cfg_.serverHost, cfg_.serverPort};
+}
+
+void Engine::resetHostHeldKeys() {
+  std::lock_guard<std::mutex> lk(stateMu_);
+  hostHeldKeys_.clear();
+  hostOriginKeys_.clear();
+  hostLeftBtnDown_ = false;
+}
+
+void Engine::recenterRemoteParkIfActive() {
+  if (!running_.load(std::memory_order_acquire) || !remoteActive_.load(std::memory_order_acquire)) return;
+  auto [px, py] = parkPoint();
+  std::lock_guard<std::mutex> tlk(transitionMu_);
+  if (injector_ && running_.load(std::memory_order_acquire) &&
+      remoteActive_.load(std::memory_order_acquire)) {
+    injector_->recenterRemotePark(px, py);
+  }
 }
 
 void Engine::updateScreens(const std::vector<ScreenRect>& screens) {
@@ -357,7 +539,11 @@ void Engine::switchToScreen(const std::string& name) {
 void Engine::returnToHost() { switchToScreen(""); }
 
 void Engine::setClipboardSyncLive(bool enabled) {
-  cfg_.clipboardSync = enabled;
+  {
+    std::lock_guard<std::mutex> lk(stateMu_);
+    liveOpts_.clipboardSync = enabled;
+    cfg_.clipboardSync = enabled;
+  }
   clipEnabledLive_.store(enabled, std::memory_order_release);
   OSYN_LOGI(enabled ? "clipboard sync enabled" : "clipboard sync paused");
 }
@@ -375,32 +561,42 @@ std::vector<PendingClientRequest> Engine::pendingClientRequests() const {
   std::lock_guard<std::mutex> lk(pendingMu_);
   std::vector<PendingClientRequest> out;
   for (const auto& [_, req] : pendingClients_) {
-    if (now - req.requestedAtMs < 60000) out.push_back(req);
+    if (now - req.requestedAtMs < kPendingClientTtlMs) out.push_back(req);
   }
   return out;
 }
 
-bool Engine::approvePendingClient(const std::string& name, bool trustKey) {
+bool Engine::approvePendingClient(const std::string& name, bool trustKey,
+                                  const std::string& expectedFingerprint) {
   PendingClientRequest req;
   {
     std::lock_guard<std::mutex> lk(pendingMu_);
     auto it = pendingClients_.find(name);
     if (it == pendingClients_.end()) return false;
+    if (nowMs() - it->second.requestedAtMs >= kPendingClientTtlMs) {
+      pendingClients_.erase(it);
+      return false;
+    }
+    if (!expectedFingerprint.empty() && it->second.fingerprint != expectedFingerprint) {
+      OSYN_LOGW("approval rejected for '" + name + "': fingerprint changed before confirmation");
+      return false;
+    }
     req = it->second;
     pendingClients_.erase(it);
   }
   {
     std::lock_guard<std::mutex> lk(stateMu_);
-    if (trustKey && !req.fingerprint.empty()) {
-      cfg_.trustedPeers[req.name] = req.fingerprint;
+    if (trustKey) {
+      std::string pin = !req.keyHash.empty() ? req.keyHash : req.fingerprint;
+      if (!pin.empty()) cfg_.trustedPeers[req.name] = pin;
     }
     if (!cfg_.findScreen(req.name)) {
       const ScreenRect* h = cfg_.hostScreen();
       ScreenRect s;
       s.name = req.name;
       s.ip = req.ip;
-      s.w = req.screenW > 0 ? req.screenW : 1920;
-      s.h = req.screenH > 0 ? req.screenH : 1080;
+      s.w = (req.screenW > 0 && req.screenW <= 65535) ? req.screenW : 1920;
+      s.h = (req.screenH > 0 && req.screenH <= 65535) ? req.screenH : 1080;
       s.x = h ? (h->x + h->w) : 1920;
       s.y = h ? h->y : 0;
       s.port = cfg_.port;
@@ -418,20 +614,36 @@ void Engine::rejectPendingClient(const std::string& name) {
   pendingClients_.erase(name);
 }
 
+Engine::TransitionAction Engine::makeTransitionLocked(TransitionKind kind, int x, int y) {
+  if (kind == TransitionKind::BeginRemote || kind == TransitionKind::EndRemote) {
+    uint64_t seq = ++transitionSeq_;
+    latestTransitionSeq_.store(seq, std::memory_order_release);
+    return TransitionAction{kind, x, y, seq};
+  }
+  if (kind == TransitionKind::WarpPark) {
+    return TransitionAction{kind, x, y, transitionSeq_};
+  }
+  return TransitionAction{};
+}
+
 void Engine::executeTransition(const TransitionAction& act) {
-  if (!injector_) return;
-  switch (act.kind) {
-    case TransitionKind::BeginRemote:
-      injector_->beginRemoteCapture(act.x, act.y);
-      break;
-    case TransitionKind::EndRemote:
-      injector_->endRemoteCapture(act.x, act.y);
-      break;
-    case TransitionKind::WarpPark:
+  if (act.kind == TransitionKind::None || !injector_) return;
+  std::lock_guard<std::mutex> tlk(transitionMu_);
+  if (act.kind == TransitionKind::WarpPark) {
+    if (act.seq == latestTransitionSeq_.load(std::memory_order_acquire) &&
+        appliedTransitionSeq_ == act.seq &&
+        remoteActive_.load(std::memory_order_acquire)) {
       injector_->warpLocal(act.x, act.y);
-      break;
-    case TransitionKind::None:
-      break;
+    }
+    return;
+  }
+  // Ignore stale state transitions that arrived out of order behind a newer Begin/End.
+  if (act.seq <= appliedTransitionSeq_) return;
+  appliedTransitionSeq_ = act.seq;
+  if (act.kind == TransitionKind::BeginRemote) {
+    injector_->beginRemoteCapture(act.x, act.y);
+  } else if (act.kind == TransitionKind::EndRemote) {
+    injector_->endRemoteCapture(act.x, act.y);
   }
 }
 
@@ -458,10 +670,16 @@ void Engine::switchToClientLocked(const std::string& name, int vx, int vy, Trans
   const ScreenRect* target = cfg_.findScreen(name);
   if (!target) return;
   bool wasHost = active_.empty();
-  bool dragActive = wasHost && cfg_.dragDropEnabled && clipboard_ != nullptr;
+  bool dragCandidate = wasHost && liveOpts_.dragDropEnabled && clipboard_ != nullptr &&
+                       (hostLeftBtnDown_ || clipboard_->isDragInProgress());
 
   releaseAllLocked();
-  if (!wasHost) sendTo(active_, MsgType::Leave, payloadLeave(1));
+  if (!wasHost) {
+    sendTo(active_, MsgType::Leave, payloadLeave(1));
+  } else {
+    // Remember physical keys already held on Host so OS auto-repeat does not hijack their release.
+    hostOriginKeys_ = hostHeldKeys_;
+  }
   active_ = name;
   remoteActive_.store(true, std::memory_order_release);
   lastEnterClientMs_ = nowMs();
@@ -473,25 +691,23 @@ void Engine::switchToClientLocked(const std::string& name, int vx, int vy, Trans
 
   int cx = std::min(std::max(vx - target->x, 0), std::max(0, target->w - 1));
   int cy = std::min(std::max(vy - target->y, 0), std::max(0, target->h - 1));
-  if (cfg_.wakeOnEnter) sendTo(name, MsgType::WakeUp, {});
+  if (liveOpts_.wakeOnEnter) sendTo(name, MsgType::WakeUp, {});
   sendTo(name, MsgType::Enter, payloadEnter(name, cx, cy));
   postClipEvent(ClipEvent{ClipEvent::Deliver, name, nullptr, nullptr, 0, 0, 0, "", {}, 0, 0});
 
-  if (dragActive) {
-    std::vector<std::string> dragPaths;
-    if (clipboard_->readDragFiles(dragPaths) && !dragPaths.empty()) {
-      ClipEvent dev;
-      dev.kind = ClipEvent::DragFiles;
-      dev.name = name;
-      dev.dragPaths = std::move(dragPaths);
-      dev.dropX = cx;
-      dev.dropY = cy;
-      postClipEvent(std::move(dev));
-    }
+  // Never query OS pasteboards synchronously inside CGEventTap / WH_MOUSE_LL hooks:
+  // offload drag-file inspection to the clipboard worker thread.
+  if (dragCandidate) {
+    ClipEvent dev;
+    dev.kind = ClipEvent::CheckDragFiles;
+    dev.name = name;
+    dev.dropX = cx;
+    dev.dropY = cy;
+    postClipEvent(std::move(dev));
   }
 
   auto [px, py] = parkPointLocked();
-  act = {wasHost ? TransitionKind::BeginRemote : TransitionKind::WarpPark, px, py};
+  act = makeTransitionLocked(wasHost ? TransitionKind::BeginRemote : TransitionKind::WarpPark, px, py);
   OSYN_LOGI("switch to " + name);
 }
 
@@ -501,6 +717,7 @@ void Engine::switchToHostLocked(Direction exitDir, int vx, int vy, TransitionAct
   releaseAllLocked();
   if (!active_.empty()) sendTo(active_, MsgType::Leave, payloadLeave(0));
   active_.clear();
+  hostOriginKeys_.clear();
   remoteActive_.store(false, std::memory_order_release);
   lastReturnToHostMs_ = nowMs();
   scaleFracX_ = scaleFracY_ = 0.0;
@@ -520,7 +737,7 @@ void Engine::switchToHostLocked(Direction exitDir, int vx, int vy, TransitionAct
   }
   virtualX_ = h->x + wx;
   virtualY_ = h->y + wy;
-  act = {TransitionKind::EndRemote, wx, wy};
+  act = makeTransitionLocked(TransitionKind::EndRemote, wx, wy);
   OSYN_LOGI("switch back to host");
 }
 
@@ -532,26 +749,35 @@ void Engine::releaseAllLocked() {
 
 bool Engine::checkEdgeGuardsLocked(const ScreenRect& host, int x, int y, Direction dir) {
   // 1. Dead corners guard: ignore crossings near corners (protect close button, menu bar, dock).
-  int dc = std::clamp(cfg_.deadCornerPx, 0, std::min(host.w, host.h) / 3);
+  int dc = std::clamp(liveOpts_.deadCornerPx, 0, std::min(host.w, host.h) / 3);
   if (dc > 0) {
     if (dir == Direction::Left || dir == Direction::Right) {
-      if (y < dc || y >= host.h - dc) return false;
+      if (y < dc || y >= host.h - dc) {
+        edgeDwellDir_ = Direction::None;
+        return false;
+      }
     } else if (dir == Direction::Up || dir == Direction::Down) {
-      if (x < dc || x >= host.w - dc) return false;
+      if (x < dc || x >= host.w - dc) {
+        edgeDwellDir_ = Direction::None;
+        return false;
+      }
     }
   }
 
   // 2. Require modifier guard (Alt or Ctrl held on host).
-  if (cfg_.switchRequireMod) {
+  if (liveOpts_.switchRequireMod) {
     bool modDown = isModHeld(hostHeldKeys_, hid::kLAlt, hid::kRAlt) ||
                    isModHeld(hostHeldKeys_, hid::kLCtrl, hid::kRCtrl);
-    if (!modDown) return false;
+    if (!modDown) {
+      edgeDwellDir_ = Direction::None;
+      return false;
+    }
   }
 
   int64_t now = nowMs();
 
   // 3. Double-tap edge guard.
-  if (cfg_.doubleTapEdge) {
+  if (liveOpts_.doubleTapEdge) {
     if (doubleTapDir_ == dir && doubleTapLeftEdge_ && (now - doubleTapFirstMs_) <= kDoubleTapWindowMs) {
       doubleTapDir_ = Direction::None;
       doubleTapLeftEdge_ = false;
@@ -566,13 +792,13 @@ bool Engine::checkEdgeGuardsLocked(const ScreenRect& host, int x, int y, Directi
   }
 
   // 4. Switch delay dwell guard.
-  if (cfg_.switchDelayMs > 0) {
+  if (liveOpts_.switchDelayMs > 0) {
     if (edgeDwellDir_ != dir) {
       edgeDwellDir_ = dir;
       edgeDwellStartMs_ = now;
       return false;
     }
-    if (now - edgeDwellStartMs_ < cfg_.switchDelayMs) {
+    if (now - edgeDwellStartMs_ < liveOpts_.switchDelayMs) {
       return false;
     }
   }
@@ -594,7 +820,13 @@ bool Engine::applyRemoteDeltaLocked(int dx, int dy, bool warpEachMove, Transitio
     dy = int(std::trunc(scaleFracY_));
     scaleFracX_ -= dx;
     scaleFracY_ -= dy;
-    if (dx == 0 && dy == 0) return true;
+    if (dx == 0 && dy == 0) {
+      if (warpEachMove) {
+        auto [px, py] = parkPointLocked();
+        act = makeTransitionLocked(TransitionKind::WarpPark, px, py);
+      }
+      return true;
+    }
   }
 
   int nvx = virtualX_ + dx;
@@ -628,7 +860,7 @@ bool Engine::applyRemoteDeltaLocked(int dx, int dy, bool warpEachMove, Transitio
     }
     if (warpEachMove) {
       auto [px, py] = parkPointLocked();
-      act = {TransitionKind::WarpPark, px, py};
+      act = makeTransitionLocked(TransitionKind::WarpPark, px, py);
     }
     return true;
   }
@@ -645,7 +877,7 @@ bool Engine::applyRemoteDeltaLocked(int dx, int dy, bool warpEachMove, Transitio
   }
   if (warpEachMove) {
     auto [px, py] = parkPointLocked();
-    act = {TransitionKind::WarpPark, px, py};
+    act = makeTransitionLocked(TransitionKind::WarpPark, px, py);
   }
   return true;
 }
@@ -722,6 +954,7 @@ bool Engine::localMouseMove(int x, int y) {
 bool Engine::localMouseButton(int button, bool down) {
   if (cfg_.role != Role::Server || !running_.load(std::memory_order_acquire)) return false;
   std::lock_guard<std::mutex> lk(stateMu_);
+  if (button == 1) hostLeftBtnDown_ = down;
   if (active_.empty()) return false;
   if (!down && pressedButtons_.count(button) == 0) return false;
   if (down) pressedButtons_.insert(button);
@@ -759,7 +992,7 @@ bool Engine::localMouseWheelSmooth(int dx120, int dy120) {
 }
 
 bool Engine::handleServerHotkeyLocked(uint16_t hid, bool down, TransitionAction& act) {
-  if (!cfg_.hotkeysEnabled || !down) return false;
+  if (!liveOpts_.hotkeysEnabled || !down) return false;
 
   // ScrollLock toggles locking cursor to current screen (host or active client).
   if (hid == hid::kScrollLock) {
@@ -845,26 +1078,37 @@ bool Engine::localKey(uint16_t hid, bool down) {
     if (handleServerHotkeyLocked(hid, down, act)) {
       consumed = true;
     } else if (!active_.empty()) {
-      if (!down && pressedKeys_.count(hid) == 0) {
-        // Key was pressed on Host before switching; let Host receive its release.
-        return false;
-      }
-      uint16_t wireHid = hid;
       if (down) {
+        // Ignore OS key auto-repeat for keys pressed on Host before switching.
+        if (hostOriginKeys_.count(hid) != 0) {
+          return false;
+        }
+        uint16_t wireHid = hid;
         if (const ScreenRect* cur = cfg_.findScreen(active_); cur && cur->swapCmdCtrl) {
           wireHid = swapCmdCtrlHid(hid);
         }
         pressedKeys_[hid] = wireHid;
+        uint16_t mods = 0;
+        for (const auto& [_, mapped] : pressedKeys_) mods |= modifierBit(mapped);
+        mods |= modifierBit(wireHid);
+        sendTo(active_, MsgType::Key, payloadKey(wireHid, mods, true));
+        consumed = true;
       } else {
+        if (hostOriginKeys_.erase(hid) > 0) {
+          // Key was originally pressed on Host; let Host receive its release.
+          return false;
+        }
         auto it = pressedKeys_.find(hid);
-        wireHid = (it != pressedKeys_.end()) ? it->second : hid;
-        pressedKeys_.erase(hid);
+        if (it == pressedKeys_.end()) {
+          return false;
+        }
+        uint16_t wireHid = it->second;
+        pressedKeys_.erase(it);
+        uint16_t mods = 0;
+        for (const auto& [_, mapped] : pressedKeys_) mods |= modifierBit(mapped);
+        sendTo(active_, MsgType::Key, payloadKey(wireHid, mods, false));
+        consumed = true;
       }
-      uint16_t mods = 0;
-      for (const auto& [_, mapped] : pressedKeys_) mods |= modifierBit(mapped);
-      if (down) mods |= modifierBit(wireHid);
-      sendTo(active_, MsgType::Key, payloadKey(wireHid, mods, down));
-      consumed = true;
     }
   }
   executeTransition(act);
@@ -891,6 +1135,39 @@ void Engine::reapFinishedClientThreads() {
   }
 }
 
+bool Engine::isIpRateLimited(const std::string& ip) {
+  if (ip.empty()) return false;
+  int64_t now = nowMs();
+  std::lock_guard<std::mutex> lk(authFailMu_);
+  auto it = authFailures_.find(ip);
+  if (it == authFailures_.end()) return false;
+  auto& q = it->second;
+  while (!q.empty() && now - q.front() > kAuthFailWindowMs) q.pop_front();
+  if (q.empty()) {
+    authFailures_.erase(it);
+    return false;
+  }
+  return q.size() >= kMaxAuthFailsPerWindow;
+}
+
+void Engine::recordIpAuthFailure(const std::string& ip) {
+  if (ip.empty()) return;
+  int64_t now = nowMs();
+  std::lock_guard<std::mutex> lk(authFailMu_);
+  if (authFailures_.size() >= kMaxTrackedAuthIps && authFailures_.find(ip) == authFailures_.end()) {
+    for (auto it = authFailures_.begin(); it != authFailures_.end();) {
+      auto& q = it->second;
+      while (!q.empty() && now - q.front() > kAuthFailWindowMs) q.pop_front();
+      if (q.empty()) it = authFailures_.erase(it);
+      else ++it;
+    }
+    if (authFailures_.size() >= kMaxTrackedAuthIps) return;
+  }
+  auto& q = authFailures_[ip];
+  while (!q.empty() && now - q.front() > kAuthFailWindowMs) q.pop_front();
+  q.push_back(now);
+}
+
 void Engine::acceptLoop() {
   while (running_.load(std::memory_order_acquire)) {
     reapFinishedClientThreads();
@@ -902,6 +1179,12 @@ void Engine::acceptLoop() {
     }
     auto done = std::make_shared<std::atomic<bool>>(false);
     std::lock_guard<std::mutex> lk(threadsMu_);
+    if (clientWorkers_.size() >= kMaxClientWorkers) {
+      OSYN_LOGW("too many concurrent client connections (" + std::to_string(kMaxClientWorkers) +
+                "), rejecting " + conn->peerAddress());
+      conn->close();
+      continue;
+    }
     clientWorkers_.push_back(ClientWorker{
         std::thread(&Engine::clientRecvLoop, this, conn, done),
         done,
@@ -916,15 +1199,18 @@ void Engine::handleScreenGeometryFrame(const Frame& f, const std::string& client
   uint32_t vw = 0, vh = 0;
   uint8_t count = 0;
   if (!r.i32(vx) || !r.i32(vy) || !r.u32(vw) || !r.u32(vh) || !r.u8(count)) return;
+  if (vw == 0 || vh == 0 || vw > 65535 || vh > 65535) return;
+  uint8_t clampedCount = std::min<uint8_t>(count, 16);
   std::vector<MonitorRect> mons;
-  for (uint8_t i = 0; i < count; ++i) {
+  mons.reserve(clampedCount);
+  for (uint8_t i = 0; i < clampedCount; ++i) {
     int32_t mx = 0, my = 0;
     uint32_t mw = 0, mh = 0;
     uint8_t pri = 0;
     if (!r.i32(mx) || !r.i32(my) || !r.u32(mw) || !r.u32(mh) || !r.u8(pri)) break;
+    if (mw == 0 || mh == 0 || mw > 65535 || mh > 65535) continue;
     mons.push_back(MonitorRect{int(mx), int(my), int(mw), int(mh), pri != 0});
   }
-  if (vw == 0 || vh == 0) return;
   std::lock_guard<std::mutex> lk(stateMu_);
   if (ScreenRect* sc = cfg_.findScreen(clientName)) {
     sc->monitors = std::move(mons);
@@ -942,33 +1228,44 @@ void Engine::clientRecvLoop(std::shared_ptr<TcpConnection> conn, std::shared_ptr
   ClipAssembler clipAsm;
   ClipStreamDecoder clipDec;
   int64_t connectStartMs = nowMs();
+  std::string peerIp = conn->peerAddress();
 
-  // Perform Noise_XX transport handshake (or plaintext fallback if encryption disabled).
+  if (cfg_.requirePairing && isIpRateLimited(peerIp)) {
+    OSYN_LOGW("rate-limiting repeated failed auth attempts from " + peerIp);
+    conn->close();
+    if (done) done->store(true, std::memory_order_release);
+    return;
+  }
+
+  // Perform OSE2 (CPace-X25519 + Noise_XX) handshake, or plaintext if encryption disabled.
   std::vector<uint8_t> initialPlain;
   HandshakeResult hs = performServerHandshake(*conn, identity_, runtimePin_,
                                               !cfg_.encryptionEnabled, initialPlain, &running_);
   if (!hs.ok) {
     if (running_.load(std::memory_order_acquire)) {
-      OSYN_LOGW("handshake failed from " + conn->peerAddress() + ": " + hs.error);
+      if (cfg_.requirePairing) recordIpAuthFailure(peerIp);
+      OSYN_LOGW("handshake failed from " + peerIp + ": " + hs.error);
     }
     conn->close();
     if (done) done->store(true, std::memory_order_release);
     return;
   }
-  if (!initialPlain.empty()) {
-    parser.feed(initialPlain.data(), initialPlain.size());
+  if (!initialPlain.empty() && !parser.feed(initialPlain.data(), initialPlain.size())) {
+    conn->close();
+    if (done) done->store(true, std::memory_order_release);
+    return;
   }
 
   while (running_.load(std::memory_order_acquire) && conn->isOpen()) {
+    // Check pre-Hello 5s deadline on EVERY loop iteration (prevents slow-loris trickle bypass).
+    if (!greeted && nowMs() - connectStartMs > 5000) {
+      OSYN_LOGW("client handshake timed out, closing");
+      break;
+    }
+
     bool timedOut = false;
     int n = conn->recvSome(buf, sizeof(buf), timedOut, 250);
-    if (timedOut) {
-      if (!greeted && nowMs() - connectStartMs > 5000) {
-        OSYN_LOGW("client handshake timed out, closing");
-        break;
-      }
-      continue;
-    }
+    if (timedOut) continue;
     if (n <= 0) break;
     if (!parser.feed(buf, size_t(n))) break;
     Frame f;
@@ -988,29 +1285,17 @@ void Engine::clientRecvLoop(std::shared_ptr<TcpConnection> conn, std::shared_ptr
           conn->close();
           break;
         }
+        if (role != 1 || !isValidScreenName(name)) {
+          OSYN_LOGW("rejecting invalid HELLO from " + peerIp);
+          conn->sendByeAndClose("invalid client HELLO");
+          break;
+        }
         int hostW = 1920, hostH = 1080;
         std::string hostName;
         bool validClient = false;
         bool trustedOk = true;
         {
           std::lock_guard<std::mutex> lk(stateMu_);
-          const ScreenRect* sc = cfg_.findScreen(name);
-          if (sc && !sc->isHost) validClient = true;
-          if (cfg_.requirePairing && hs.encrypted) {
-            auto tit = cfg_.trustedPeers.find(name);
-            if (tit != cfg_.trustedPeers.end()) {
-              trustedOk = (tit->second == hs.peerFingerprint);
-            } else if (hs.pinMatched) {
-              cfg_.trustedPeers[name] = hs.peerFingerprint;
-              trustedOk = true;
-              OSYN_LOGI("paired new trusted client '" + name + "' via PIN (FP: " + hs.peerFingerprint + ")");
-            } else {
-              trustedOk = false;
-            }
-          }
-          if (validClient && trustedOk && w > 0 && h > 0) {
-            updateScreenSizePreserveAdjacency(cfg_.screens, name, int(w), int(h));
-          }
           if (const ScreenRect* hsSc = cfg_.hostScreen()) {
             hostW = hsSc->w;
             hostH = hsSc->h;
@@ -1018,13 +1303,59 @@ void Engine::clientRecvLoop(std::shared_ptr<TcpConnection> conn, std::shared_ptr
           } else {
             hostName = cfg_.name;
           }
+          const ScreenRect* sc = cfg_.findScreen(name);
+          if (sc && !sc->isHost && name != hostName) validClient = true;
+          if (cfg_.requirePairing) {
+            if (!hs.encrypted) {
+              trustedOk = false;
+            } else {
+              auto tit = cfg_.trustedPeers.find(name);
+              if (tit != cfg_.trustedPeers.end()) {
+                trustedOk = crypto::matchesPinnedPeer(tit->second, hs.peerKeyHash, hs.peerFingerprint);
+                // Opportunistically upgrade legacy short fingerprint to full 256-bit SHA-256 hash.
+                if (trustedOk && validClient && hs.peerKeyHash.size() == 64 && tit->second.size() != 64) {
+                  tit->second = hs.peerKeyHash;
+                }
+              } else if (hs.pinMatched) {
+                trustedOk = true;
+                // Only persist trustedPeers entry when the client name is actually valid/configured.
+                if (validClient) {
+                  std::string pinVal = !hs.peerKeyHash.empty() ? hs.peerKeyHash : hs.peerFingerprint;
+                  cfg_.trustedPeers[name] = pinVal;
+                  OSYN_LOGI("paired new trusted client '" + name + "' via PIN (FP: " + hs.peerFingerprint + ")");
+                }
+              } else {
+                trustedOk = false;
+              }
+            }
+          }
+          if (validClient && trustedOk && w > 0 && h > 0) {
+            updateScreenSizePreserveAdjacency(cfg_.screens, name, int(w), int(h));
+          }
         }
         if (!validClient || !trustedOk) {
-          {
+          if (!trustedOk && cfg_.requirePairing) recordIpAuthFailure(peerIp);
+          if (name != hostName) {
+            int64_t now = nowMs();
             std::lock_guard<std::mutex> pk(pendingMu_);
-            pendingClients_[name] = PendingClientRequest{
-                name, conn->peerAddress(), hs.peerFingerprint, int(w), int(h),
-                !validClient, !trustedOk, nowMs()};
+            // Prune expired pending requests.
+            for (auto it = pendingClients_.begin(); it != pendingClients_.end();) {
+              if (now - it->second.requestedAtMs >= kPendingClientTtlMs) it = pendingClients_.erase(it);
+              else ++it;
+            }
+            auto existing = pendingClients_.find(name);
+            bool canInsert = false;
+            if (existing != pendingClients_.end()) {
+              // Do not allow an attacker to overwrite an unexpired pending request with a different key.
+              if (existing->second.fingerprint == hs.peerFingerprint) canInsert = true;
+            } else if (pendingClients_.size() < kMaxPendingClients) {
+              canInsert = true;
+            }
+            if (canInsert) {
+              pendingClients_[name] = PendingClientRequest{
+                  name, peerIp, hs.peerFingerprint, hs.peerKeyHash, int(w), int(h),
+                  !validClient, !trustedOk, now};
+            }
           }
           std::string reason = !validClient
                                    ? ("unknown client '" + name + "' (approve on Server or add '" + name + "')")
@@ -1033,6 +1364,10 @@ void Engine::clientRecvLoop(std::shared_ptr<TcpConnection> conn, std::shared_ptr
           conn->sendByeAndClose(reason);
           break;
         }
+
+        // Queue server HELLO BEFORE publishing into clients_ so no Heartbeat/Enter overtakes HELLO.
+        conn->sendFrame(MsgType::Hello, payloadHello(0, hostName, hostW, hostH));
+
         remoteName = name;
         std::shared_ptr<TcpConnection> replacedConn;
         {
@@ -1041,11 +1376,25 @@ void Engine::clientRecvLoop(std::shared_ptr<TcpConnection> conn, std::shared_ptr
           if (it != clients_.end() && it->second.conn != conn) {
             replacedConn = it->second.conn;
           }
-          clients_[name] = ClientInfo{conn, name, conn->peerAddress(), hs.peerFingerprint, hs.encrypted, nowMs()};
+          clients_[name] = ClientInfo{conn, name, peerIp, hs.peerFingerprint, hs.peerKeyHash, hs.encrypted, nowMs()};
         }
         if (replacedConn) replacedConn->close();
 
-        conn->sendFrame(MsgType::Hello, payloadHello(0, hostName, hostW, hostH));
+        // If this new connection replaced the currently active client, re-sync focus cleanly.
+        if (replacedConn) {
+          std::lock_guard<std::mutex> lk(stateMu_);
+          if (active_ == name) {
+            pressedKeys_.clear();
+            pressedButtons_.clear();
+            const ScreenRect* target = cfg_.findScreen(name);
+            int cx = target ? std::clamp(virtualX_ - target->x, 0, std::max(0, target->w - 1)) : 0;
+            int cy = target ? std::clamp(virtualY_ - target->y, 0, std::max(0, target->h - 1)) : 0;
+            if (liveOpts_.wakeOnEnter) conn->sendFrame(MsgType::WakeUp, {});
+            conn->sendFrame(MsgType::Enter, payloadEnter(name, cx, cy));
+            postClipEvent(ClipEvent{ClipEvent::Deliver, name, nullptr, nullptr, 0, 0, 0, "", {}, 0, 0});
+          }
+        }
+
         greeted = true;
         postClipEvent(ClipEvent{ClipEvent::ClientConnected, name, nullptr, nullptr, 0, 0, 0, "", {}, 0, 0});
         OSYN_LOGI("client connected: " + name + " (" + std::to_string(w) + "x" + std::to_string(h) +
@@ -1053,7 +1402,7 @@ void Engine::clientRecvLoop(std::shared_ptr<TcpConnection> conn, std::shared_ptr
         continue;
       }
 
-      // P0 fix: refresh lastSeenMs on ANY valid frame so large clipboard streams never trigger false timeout!
+      // Refresh lastSeenMs on ANY valid frame so large clipboard streams never trigger false timeout.
       {
         std::lock_guard<std::mutex> lk(clientsMu_);
         auto it = clients_.find(remoteName);
@@ -1101,14 +1450,16 @@ void Engine::onClientDisconnected(const std::string& name, const std::shared_ptr
     std::lock_guard<std::mutex> lk(stateMu_);
     if (active_ == name) {
       active_.clear();
+      hostOriginKeys_.clear();
       remoteActive_.store(false, std::memory_order_release);
       pressedKeys_.clear();
       pressedButtons_.clear();
       const ScreenRect* h = cfg_.hostScreen();
       if (h) {
-        virtualX_ = h->x + h->w / 2;
-        virtualY_ = h->y + h->h / 2;
-        act = {TransitionKind::EndRemote, h->w / 2, h->h / 2};
+        auto [px, py] = parkPointLocked();
+        virtualX_ = h->x + px;
+        virtualY_ = h->y + py;
+        act = makeTransitionLocked(TransitionKind::EndRemote, px, py);
       }
     }
   }
@@ -1123,43 +1474,65 @@ void Engine::sendLocalGeometry(const std::shared_ptr<TcpConnection>& conn) {
   Writer wr;
   wr.i32(vb.x);
   wr.i32(vb.y);
-  wr.u32(uint32_t(std::max(1, vb.w)));
-  wr.u32(uint32_t(std::max(1, vb.h)));
+  wr.u32(uint32_t(std::clamp(vb.w, 1, 65535)));
+  wr.u32(uint32_t(std::clamp(vb.h, 1, 65535)));
   uint8_t cnt = uint8_t(std::min<size_t>(mons.size(), 16));
   wr.u8(cnt);
   for (uint8_t i = 0; i < cnt; ++i) {
     wr.i32(mons[i].x);
     wr.i32(mons[i].y);
-    wr.u32(uint32_t(std::max(1, mons[i].w)));
-    wr.u32(uint32_t(std::max(1, mons[i].h)));
+    wr.u32(uint32_t(std::clamp(mons[i].w, 1, 65535)));
+    wr.u32(uint32_t(std::clamp(mons[i].h, 1, 65535)));
     wr.u8(mons[i].primary ? 1 : 0);
   }
   conn->sendFrame(MsgType::ScreenGeometry, wr.b);
+  std::lock_guard<std::mutex> lk(stateMu_);
   lastReportedBounds_ = vb;
   lastReportedMonCount_ = mons.size();
 }
 
 void Engine::connectLoop() {
   int backoffMs = 500;
+  std::string followedServerKey;
   while (running_.load(std::memory_order_acquire)) {
-    std::string targetHost = cfg_.serverHost;
-    int targetPort = cfg_.serverPort;
+    std::string targetHost;
+    int targetPort = 24800;
+    std::string expectedServerKey;
+    std::map<std::string, std::string> trustedSnap;
+    {
+      std::lock_guard<std::mutex> lk(stateMu_);
+      targetHost = cfg_.serverHost;
+      targetPort = cfg_.serverPort;
+      trustedSnap = cfg_.trustedPeers;
+      std::string pinKey = "server@" + targetHost;
+      auto pit = cfg_.trustedPeers.find(pinKey);
+      if (pit != cfg_.trustedPeers.end()) {
+        expectedServerKey = pit->second;
+      } else if (!followedServerKey.empty()) {
+        expectedServerKey = followedServerKey;
+      }
+    }
 
     std::string err;
     auto conn = TcpConnection::connectTo(targetHost, targetPort, err, 2000, &running_);
     if (!conn) {
       if (!running_.load(std::memory_order_acquire)) break;
       // If LAN discovery found a server matching our trusted peer fingerprint after DHCP IP change, follow it.
-      if (cfg_.discoveryEnabled && !cfg_.trustedPeers.empty()) {
+      if (cfg_.discoveryEnabled && !trustedSnap.empty()) {
         for (const auto& ds : discovery_.servers()) {
-          for (const auto& [_, fp] : cfg_.trustedPeers) {
-            if (!fp.empty() && fp == ds.fingerprint && ds.ip != cfg_.serverHost) {
+          bool matched = false;
+          for (const auto& [_, fp] : trustedSnap) {
+            if (!fp.empty() && matchesBeaconShortFp(fp, ds.fingerprint) && ds.ip != targetHost) {
               OSYN_LOGI("discovered trusted server '" + ds.name + "' at new IP " + ds.ip);
+              std::lock_guard<std::mutex> lk(stateMu_);
               cfg_.serverHost = ds.ip;
               cfg_.serverPort = ds.tcpPort;
+              followedServerKey = fp;
+              matched = true;
               break;
             }
           }
+          if (matched) break;
         }
       }
       OSYN_LOGW("connect failed (" + err + "), retry in " + std::to_string(backoffMs) + "ms");
@@ -1170,18 +1543,27 @@ void Engine::connectLoop() {
       continue;
     }
 
-    // Perform Noise_XX client handshake when encryption is enabled.
+    // Perform OSE2 (CPace-X25519 + Noise_XX) client handshake when encryption is enabled.
     bool encOk = true;
     std::string peerFp;
+    std::string peerHash;
     bool isEnc = false;
     if (cfg_.encryptionEnabled) {
-      HandshakeResult hs = performClientHandshake(*conn, identity_, runtimePin_, &running_);
+      HandshakeResult hs = performClientHandshake(*conn, identity_, runtimePin_, expectedServerKey, &running_);
       if (!hs.ok) {
-        OSYN_LOGW("encrypted handshake failed (" + hs.error + "), retrying...");
+        if (hs.serverKeyMismatch) {
+          OSYN_LOGE("SECURITY: server public key mismatch for " + targetHost +
+                    " (got FP: " + hs.peerFingerprint +
+                    "); refusing connection (possible MITM or server identity key changed)");
+          backoffMs = 5000;
+        } else {
+          OSYN_LOGW("encrypted handshake failed (" + hs.error + "), retrying...");
+        }
         conn->close();
         encOk = false;
       } else {
         peerFp = hs.peerFingerprint;
+        peerHash = hs.peerKeyHash;
         isEnc = true;
       }
     }
@@ -1193,21 +1575,33 @@ void Engine::connectLoop() {
       continue;
     }
 
+    // TOFU pin (or upgrade legacy short fingerprint) for this server host.
+    if (isEnc && !peerHash.empty()) {
+      std::lock_guard<std::mutex> lk(stateMu_);
+      std::string pinKey = "server@" + targetHost;
+      auto pit = cfg_.trustedPeers.find(pinKey);
+      if (pit == cfg_.trustedPeers.end() || pit->second.size() != 64) {
+        cfg_.trustedPeers[pinKey] = peerHash;
+      }
+      followedServerKey.clear();
+    }
+
+    // Queue Client HELLO + initial geometry BEFORE publishing serverConn_ so no Heartbeat overtakes HELLO.
+    MonitorRect vb = screen_ ? screen_->virtualBounds() : MonitorRect{0, 0, 1920, 1080, true};
+    conn->sendFrame(MsgType::Hello, payloadHello(1, cfg_.name, vb.w, vb.h));
+    sendLocalGeometry(conn);
+    {
+      std::lock_guard<std::mutex> lk(stateMu_);
+      lastFrameMs_ = nowMs();
+    }
     {
       std::lock_guard<std::mutex> lk(serverConnMu_);
       serverConn_ = conn;
       serverFingerprint_ = peerFp;
       serverEncrypted_ = isEnc;
     }
-    MonitorRect vb = screen_ ? screen_->virtualBounds() : MonitorRect{0, 0, 1920, 1080, true};
-    conn->sendFrame(MsgType::Hello, payloadHello(1, cfg_.name, vb.w, vb.h));
-    sendLocalGeometry(conn);
     OSYN_LOGI("connected to server " + targetHost + ":" + std::to_string(targetPort) +
               (isEnc ? (" [E2E FP: " + peerFp + "]") : " [plaintext]"));
-    {
-      std::lock_guard<std::mutex> lk(stateMu_);
-      lastFrameMs_ = nowMs();
-    }
     int64_t sessionStart = nowMs();
     serverRecvLoop(conn);
     int64_t sessionDur = nowMs() - sessionStart;
@@ -1220,9 +1614,13 @@ void Engine::connectLoop() {
         serverFingerprint_.clear();
       }
     }
+    {
+      std::lock_guard<std::mutex> lk(clipProgressMu_);
+      pendingOffer_ = PendingClipOffer{};
+    }
     conn->close();
     if (running_.load(std::memory_order_acquire)) {
-      // P0 fix: only reset backoff if connection lasted > 2s (prevents 500ms reconnect storm on rejection).
+      // Only reset backoff if connection lasted > 2s (prevents 500ms reconnect storm on rejection).
       if (sessionDur >= 2000) backoffMs = 500;
       else backoffMs = std::min(backoffMs * 2, 5000);
       OSYN_LOGW("server connection lost, reconnecting in " + std::to_string(backoffMs) + "ms...");
@@ -1311,7 +1709,7 @@ bool Engine::dispatchClientFrame(const Frame& f, ClipStreamDecoder&, ClipStreamD
         int cx = std::min(std::max(int(x), 0), std::max(0, vb.w - 1));
         int cy = std::min(std::max(int(y), 0), std::max(0, vb.h - 1));
         injector_->moveTo(cx, cy);
-        if (cfg_.visualSwitchCue) injector_->showSwitchCue(cx, cy);
+        if (liveOptionsSnapshot().visualSwitchCue) injector_->showSwitchCue(cx, cy);
       }
       break;
     }
@@ -1357,7 +1755,7 @@ bool Engine::dispatchClientFrame(const Frame& f, ClipStreamDecoder&, ClipStreamD
       break;
     }
     case MsgType::WakeUp:
-      if (cfg_.wakeOnEnter) injector_->wakeDisplay();
+      if (liveOptionsSnapshot().wakeOnEnter) injector_->wakeDisplay();
       break;
     case MsgType::ReleaseAll:
       injector_->releaseAll();
@@ -1407,15 +1805,16 @@ void Engine::heartbeatLoop() {
       for (auto& conn : deadConns) {
         if (conn) conn->close();
       }
-      // Server hot-monitors its own display geometry changes too!
+      // Server hot-monitors its own display geometry changes too.
       if (cfg_.backend == Backend::Real && screen_) {
         MonitorRect vb = screen_->virtualBounds();
         auto mons = screen_->monitors();
+        std::lock_guard<std::mutex> lk(stateMu_);
         if (vb.w != lastReportedBounds_.w || vb.h != lastReportedBounds_.h ||
+            vb.x != lastReportedBounds_.x || vb.y != lastReportedBounds_.y ||
             mons.size() != lastReportedMonCount_) {
           lastReportedBounds_ = vb;
           lastReportedMonCount_ = mons.size();
-          std::lock_guard<std::mutex> lk(stateMu_);
           if (ScreenRect* h = cfg_.hostScreen()) {
             h->monitors = mons;
             updateScreenSizePreserveAdjacency(cfg_.screens, h->name, vb.w, vb.h);
@@ -1434,11 +1833,14 @@ void Engine::heartbeatLoop() {
         if (cfg_.backend == Backend::Real && screen_) {
           MonitorRect vb = screen_->virtualBounds();
           auto mons = screen_->monitors();
-          if (vb.w != lastReportedBounds_.w || vb.h != lastReportedBounds_.h ||
-              vb.x != lastReportedBounds_.x || vb.y != lastReportedBounds_.y ||
-              mons.size() != lastReportedMonCount_) {
-            sendLocalGeometry(conn);
+          bool changed = false;
+          {
+            std::lock_guard<std::mutex> lk(stateMu_);
+            changed = (vb.w != lastReportedBounds_.w || vb.h != lastReportedBounds_.h ||
+                       vb.x != lastReportedBounds_.x || vb.y != lastReportedBounds_.y ||
+                       mons.size() != lastReportedMonCount_);
           }
+          if (changed) sendLocalGeometry(conn);
         }
       }
     }

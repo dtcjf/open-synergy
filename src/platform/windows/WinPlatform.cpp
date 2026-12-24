@@ -16,6 +16,10 @@
 #include <thread>
 #include <vector>
 
+#ifndef LOAD_LIBRARY_SEARCH_SYSTEM32
+#define LOAD_LIBRARY_SEARCH_SYSTEM32 0x00000800
+#endif
+
 namespace osyn {
 namespace {
 
@@ -36,13 +40,55 @@ std::string narrowAscii(const std::wstring& w) {
   return s;
 }
 
+HMODULE loadSystemDll(const wchar_t* name) {
+  HMODULE mod = LoadLibraryExW(name, nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
+  if (mod) return mod;
+  wchar_t sysDir[MAX_PATH] = {};
+  UINT n = GetSystemDirectoryW(sysDir, MAX_PATH);
+  if (n > 0 && n < MAX_PATH - 32) {
+    std::wstring full = std::wstring(sysDir, n) + L"\\" + name;
+    mod = LoadLibraryExW(full.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+  }
+  return mod;
+}
+
+void enableBestDpiAwareness() {
+  static std::once_flag once;
+  std::call_once(once, [] {
+    // 1. Windows 10 1703+: Per-Monitor V2 DPI Awareness (-4)
+    if (HMODULE user32 = GetModuleHandleW(L"user32.dll")) {
+      using FnSetDpiCtx = BOOL(WINAPI*)(HANDLE);
+      auto fn = reinterpret_cast<FnSetDpiCtx>(
+          reinterpret_cast<void*>(GetProcAddress(user32, "SetProcessDpiAwarenessContext")));
+      if (fn && fn(reinterpret_cast<HANDLE>(static_cast<intptr_t>(-4)))) return;
+    }
+    // 2. Windows 8.1+: Per-Monitor DPI Awareness (2)
+    if (HMODULE shcore = loadSystemDll(L"shcore.dll")) {
+      using FnSetDpi = HRESULT(WINAPI*)(int);
+      auto fn = reinterpret_cast<FnSetDpi>(
+          reinterpret_cast<void*>(GetProcAddress(shcore, "SetProcessDpiAwareness")));
+      if (fn) {
+        HRESULT hr = fn(2);
+        if (SUCCEEDED(hr) || hr == E_ACCESSDENIED) return;
+      }
+    }
+    // 3. Windows Vista / 7 SP1 fallback
+    SetProcessDPIAware();
+  });
+}
+
 struct ThreadDeskState {
+  HDESK origDesk = nullptr;
   HDESK desk = nullptr;
   std::wstring name;
   std::wstring lastDenied;
   int64_t lastCheckMs = 0;
   ~ThreadDeskState() {
-    if (desk) CloseDesktop(desk);
+    if (desk) {
+      if (origDesk) SetThreadDesktop(origDesk);
+      CloseDesktop(desk);
+      desk = nullptr;
+    }
   }
 };
 
@@ -69,6 +115,7 @@ bool syncThreadToInputDesktop(bool force) {
 
   std::wstring target = desktopName(input);
   HDESK cur = GetThreadDesktop(GetCurrentThreadId());
+  if (!st.origDesk) st.origDesk = cur;
   std::wstring current = desktopName(cur);
   if (!target.empty() && _wcsicmp(target.c_str(), current.c_str()) == 0) {
     CloseDesktop(input);
@@ -133,13 +180,145 @@ BOOL CALLBACK enumMonProc(HMONITOR hMon, HDC, LPRECT, LPARAM lParam) {
 // Lightweight UI helper thread for:
 //  1) Crash-safe invisible cursor shield window while Windows Server controls a remote client.
 //  2) Brief pulsing green ring overlay (visual switch cue) when focus enters a Windows Client.
+// Pre-started in WinInjector constructor so WH_MOUSE_LL never blocks on thread creation,
+// and dynamically re-attaches windows when the active input desktop switches (Default <-> Winlogon).
 class WinOverlayHelper {
  public:
   WinOverlayHelper() = default;
   ~WinOverlayHelper() { stop(); }
 
+  void ensureStarted() {
+    std::lock_guard<std::mutex> lk(mu_);
+    if (thread_.joinable() || stopRequested_.load(std::memory_order_acquire)) return;
+    auto ready = std::make_shared<std::promise<void>>();
+    auto fut = ready->get_future();
+    thread_ = std::thread([this, ready]() {
+      MSG msg{};
+      PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
+      tid_.store(GetCurrentThreadId(), std::memory_order_release);
+      if (stopRequested_.load(std::memory_order_acquire)) {
+        ready->set_value();
+        tid_.store(0, std::memory_order_release);
+        return;
+      }
+
+      HINSTANCE inst = GetModuleHandleW(nullptr);
+      WNDCLASSW sc{};
+      sc.lpfnWndProc = shieldProc;
+      sc.hInstance = inst;
+      sc.lpszClassName = L"OpenSynergyCursorShield";
+      RegisterClassW(&sc);
+
+      WNDCLASSW cc{};
+      cc.lpfnWndProc = cueProc;
+      cc.hInstance = inst;
+      cc.lpszClassName = L"OpenSynergySwitchCue";
+      RegisterClassW(&cc);
+
+      HWND shield = nullptr;
+      HWND cue = nullptr;
+      auto createOverlays = [&]() {
+        shield = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
+            L"OpenSynergyCursorShield", L"", WS_POPUP,
+            0, 0, 7, 7, nullptr, nullptr, inst, nullptr);
+        if (shield) SetLayeredWindowAttributes(shield, 0, 1, LWA_ALPHA);
+
+        cue = CreateWindowExW(
+            WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
+            L"OpenSynergySwitchCue", L"", WS_POPUP,
+            0, 0, 56, 56, nullptr, nullptr, inst, nullptr);
+        if (cue) SetLayeredWindowAttributes(cue, RGB(255, 0, 255), 230, LWA_COLORKEY | LWA_ALPHA);
+      };
+      auto destroyOverlays = [&]() {
+        if (shield) { DestroyWindow(shield); shield = nullptr; }
+        if (cue) { DestroyWindow(cue); cue = nullptr; }
+      };
+
+      HDESK origDesk = GetThreadDesktop(GetCurrentThreadId());
+      HDESK ownedDesk = nullptr;
+      std::wstring currentDesk = desktopName(origDesk);
+      std::wstring deniedDesk;
+      int64_t lastDeskCheck = nowMs();
+
+      createOverlays();
+      ready->set_value();
+
+      bool shieldVisible = false;
+      int lastShieldX = 0, lastShieldY = 0;
+      bool quit = false;
+      while (!quit && !stopRequested_.load(std::memory_order_acquire)) {
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, 250, QS_ALLINPUT);
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+          if (msg.message == WM_QUIT) { quit = true; break; }
+          if (msg.message == kMsgShieldShow) {
+            lastShieldX = int(msg.wParam);
+            lastShieldY = int(msg.lParam);
+            shieldVisible = true;
+            if (shield) {
+              SetWindowPos(shield, HWND_TOPMOST, lastShieldX - 3, lastShieldY - 3, 7, 7,
+                           SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            }
+          } else if (msg.message == kMsgShieldHide) {
+            shieldVisible = false;
+            if (shield) ShowWindow(shield, SW_HIDE);
+          } else if (msg.message == kMsgCueFlash && cue) {
+            int gx = int(msg.wParam);
+            int gy = int(msg.lParam);
+            SetWindowPos(cue, HWND_TOPMOST, gx - 28, gy - 28, 56, 56, SWP_NOACTIVATE | SWP_SHOWWINDOW);
+            InvalidateRect(cue, nullptr, TRUE);
+            SetTimer(cue, kTimerCue, 320, nullptr);
+          } else {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+          }
+        }
+        if (quit || stopRequested_.load(std::memory_order_acquire)) break;
+
+        int64_t now = nowMs();
+        if (now - lastDeskCheck >= 250) {
+          lastDeskCheck = now;
+          std::wstring activeDesk = queryActiveInputDesktopName();
+          if (!activeDesk.empty() && _wcsicmp(activeDesk.c_str(), currentDesk.c_str()) != 0 &&
+              activeDesk != deniedDesk) {
+            HDESK nextDesk = OpenInputDesktop(0, FALSE,
+                                              DESKTOP_READOBJECTS | DESKTOP_WRITEOBJECTS |
+                                                  DESKTOP_CREATEWINDOW | DESKTOP_ENUMERATE);
+            if (!nextDesk) nextDesk = OpenInputDesktop(0, FALSE, MAXIMUM_ALLOWED);
+            if (nextDesk) {
+              destroyOverlays();
+              if (SetThreadDesktop(nextDesk)) {
+                if (ownedDesk) CloseDesktop(ownedDesk);
+                ownedDesk = nextDesk;
+                currentDesk = activeDesk;
+                deniedDesk.clear();
+              } else {
+                deniedDesk = activeDesk;
+                CloseDesktop(nextDesk);
+              }
+              createOverlays();
+              if (shieldVisible && shield) {
+                SetWindowPos(shield, HWND_TOPMOST, lastShieldX - 3, lastShieldY - 3, 7, 7,
+                             SWP_NOACTIVATE | SWP_SHOWWINDOW);
+              }
+            } else {
+              deniedDesk = activeDesk;
+            }
+          }
+        }
+      }
+      destroyOverlays();
+      if (ownedDesk) {
+        if (origDesk) SetThreadDesktop(origDesk);
+        CloseDesktop(ownedDesk);
+        ownedDesk = nullptr;
+      }
+      tid_.store(0, std::memory_order_release);
+    });
+    fut.wait_for(std::chrono::seconds(2));
+  }
+
   void showCursorShield(int gx, int gy) {
-    ensureStarted();
     DWORD t = tid_.load(std::memory_order_acquire);
     if (t) PostThreadMessageW(t, kMsgShieldShow, WPARAM(gx), LPARAM(gy));
   }
@@ -148,15 +327,20 @@ class WinOverlayHelper {
     if (t) PostThreadMessageW(t, kMsgShieldHide, 0, 0);
   }
   void flashSwitchCue(int gx, int gy) {
-    ensureStarted();
     DWORD t = tid_.load(std::memory_order_acquire);
     if (t) PostThreadMessageW(t, kMsgCueFlash, WPARAM(gx), LPARAM(gy));
   }
 
   void stop() {
-    DWORD t = tid_.exchange(0, std::memory_order_acq_rel);
-    if (t) PostThreadMessageW(t, WM_QUIT, 0, 0);
-    if (thread_.joinable()) thread_.join();
+    std::thread toJoin;
+    {
+      std::lock_guard<std::mutex> lk(mu_);
+      stopRequested_.store(true, std::memory_order_release);
+      DWORD t = tid_.load(std::memory_order_acquire);
+      if (t) PostThreadMessageW(t, WM_QUIT, 0, 0);
+      toJoin = std::move(thread_);
+    }
+    if (toJoin.joinable()) toJoin.join();
   }
 
  private:
@@ -202,77 +386,14 @@ class WinOverlayHelper {
     return DefWindowProcW(hwnd, msg, wParam, lParam);
   }
 
-  void ensureStarted() {
-    std::lock_guard<std::mutex> lk(mu_);
-    if (tid_.load(std::memory_order_acquire) != 0) return;
-    auto ready = std::make_shared<std::promise<void>>();
-    auto fut = ready->get_future();
-    thread_ = std::thread([this, ready]() {
-      MSG msg{};
-      PeekMessageW(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
-      HINSTANCE inst = GetModuleHandleW(nullptr);
-
-      WNDCLASSW sc{};
-      sc.lpfnWndProc = shieldProc;
-      sc.hInstance = inst;
-      sc.lpszClassName = L"OpenSynergyCursorShield";
-      RegisterClassW(&sc);
-
-      WNDCLASSW cc{};
-      cc.lpfnWndProc = cueProc;
-      cc.hInstance = inst;
-      cc.lpszClassName = L"OpenSynergySwitchCue";
-      RegisterClassW(&cc);
-
-      HWND shield = CreateWindowExW(
-          WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED,
-          L"OpenSynergyCursorShield", L"", WS_POPUP,
-          0, 0, 7, 7, nullptr, nullptr, inst, nullptr);
-      if (shield) SetLayeredWindowAttributes(shield, 0, 1, LWA_ALPHA);
-
-      HWND cue = CreateWindowExW(
-          WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_LAYERED | WS_EX_TRANSPARENT,
-          L"OpenSynergySwitchCue", L"", WS_POPUP,
-          0, 0, 56, 56, nullptr, nullptr, inst, nullptr);
-      if (cue) SetLayeredWindowAttributes(cue, RGB(255, 0, 255), 230, LWA_COLORKEY | LWA_ALPHA);
-
-      tid_.store(GetCurrentThreadId(), std::memory_order_release);
-      ready->set_value();
-
-      while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-        if (msg.message == kMsgShieldShow && shield) {
-          int gx = int(msg.wParam);
-          int gy = int(msg.lParam);
-          SetWindowPos(shield, HWND_TOPMOST, gx - 3, gy - 3, 7, 7, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-        } else if (msg.message == kMsgShieldHide && shield) {
-          ShowWindow(shield, SW_HIDE);
-        } else if (msg.message == kMsgCueFlash && cue) {
-          int gx = int(msg.wParam);
-          int gy = int(msg.lParam);
-          SetWindowPos(cue, HWND_TOPMOST, gx - 28, gy - 28, 56, 56, SWP_NOACTIVATE | SWP_SHOWWINDOW);
-          InvalidateRect(cue, nullptr, TRUE);
-          SetTimer(cue, kTimerCue, 320, nullptr);
-        } else {
-          TranslateMessage(&msg);
-          DispatchMessageW(&msg);
-        }
-      }
-      if (shield) DestroyWindow(shield);
-      if (cue) DestroyWindow(cue);
-    });
-    fut.wait_for(std::chrono::seconds(2));
-  }
-
   std::mutex mu_;
+  std::atomic<bool> stopRequested_{false};
   std::atomic<DWORD> tid_{0};
   std::thread thread_;
 };
 
 struct WinScreenInfo : IScreenInfo {
-  WinScreenInfo() {
-    static bool aware = false;
-    if (!aware) { SetProcessDPIAware(); aware = true; }
-  }
+  WinScreenInfo() { enableBestDpiAwareness(); }
   int width() const override { return queryWinVirtualBounds().w; }
   int height() const override { return queryWinVirtualBounds().h; }
   MonitorRect virtualBounds() const override { return queryWinVirtualBounds(); }
@@ -298,7 +419,11 @@ struct WinInjector : IInputInjector {
   std::set<int> pressedButtons;
   WinOverlayHelper overlay;
 
-  ~WinInjector() { overlay.stop(); }
+  WinInjector() {
+    // Pre-start overlay helper off the WH_MOUSE_LL hook callback path.
+    overlay.ensureStarted();
+  }
+  ~WinInjector() override { overlay.stop(); }
 
   static void send(const INPUT& in) {
     syncThreadToInputDesktop(false);
@@ -468,8 +593,12 @@ struct WinCapture : IInputCapture {
   Engine* enginePtr = nullptr;
   std::thread thread;
   std::atomic<DWORD> threadId{0};
+  std::atomic<bool> stopRequested{false};
   HHOOK hKeyboard = nullptr, hMouse = nullptr;
+  bool wasRemote = false;
   int64_t enterRemoteMs = 0;
+
+  ~WinCapture() override { stop(); }
 
   static LRESULT CALLBACK keyboardHook(int code, WPARAM wParam, LPARAM lParam) {
     WinCapture* cap = g_capture.load(std::memory_order_acquire);
@@ -482,8 +611,8 @@ struct WinCapture : IInputCapture {
     }
     KBDLLHOOKSTRUCT* kbd = reinterpret_cast<KBDLLHOOKSTRUCT*>(lParam);
     Engine* engine = cap->enginePtr;
-    // P0 fix: only ignore our OWN synthetic keys (or third-party injected keys while on host),
-    // so AutoHotkey / PowerToys / macro keyboard tools work while controlling remote clients!
+    // Only ignore our OWN synthetic keys (or third-party injected keys while on host),
+    // so AutoHotkey / PowerToys / macro keyboard tools work while controlling remote clients.
     if ((kbd->flags & LLKHF_INJECTED) &&
         (kbd->dwExtraInfo == kOsynInjectedTag || !engine->isRemoteActive())) {
       return CallNextHookEx(nullptr, code, wParam, lParam);
@@ -511,7 +640,14 @@ struct WinCapture : IInputCapture {
     switch (wParam) {
       case WM_MOUSEMOVE: {
         MonitorRect vb = queryWinVirtualBounds();
-        if (engine->isRemoteActive()) {
+        bool nowRemote = engine->isRemoteActive();
+        if (nowRemote && !cap->wasRemote) {
+          // Arm enterRemoteMs on ANY transition into remote (edge, hotkey, or GUI).
+          cap->enterRemoteMs = nowMs();
+        }
+        cap->wasRemote = nowRemote;
+
+        if (nowRemote) {
           POINT cur{};
           if (GetCursorPos(&cur)) {
             int dx = int(m->pt.x - cur.x);
@@ -526,13 +662,17 @@ struct WinCapture : IInputCapture {
               int gpx = vb.x + px;
               int gpy = vb.y + py;
               if (int(cur.x) != gpx || int(cur.y) != gpy) SetCursorPos(gpx, gpy);
+            } else if (!engine->isRemoteActive()) {
+              cap->wasRemote = false;
             }
           } else {
             consumed = engine->localMouseMove(int(m->pt.x) - vb.x, int(m->pt.y) - vb.y);
+            cap->wasRemote = engine->isRemoteActive();
           }
         } else {
           consumed = engine->localMouseMove(int(m->pt.x) - vb.x, int(m->pt.y) - vb.y);
           if (consumed && engine->isRemoteActive()) {
+            cap->wasRemote = true;
             cap->enterRemoteMs = nowMs();
           }
         }
@@ -559,7 +699,7 @@ struct WinCapture : IInputCapture {
       case WM_MOUSEWHEEL: {
         short raw = static_cast<short>(HIWORD(m->mouseData));
         if (raw != 0) {
-          if (std::abs(int(raw)) < WHEEL_DELTA) consumed = engine->localMouseWheelSmooth(0, int(raw));
+          if ((int(raw) % int(WHEEL_DELTA)) != 0) consumed = engine->localMouseWheelSmooth(0, int(raw));
           else consumed = engine->localMouseWheel(0, int(raw) / int(WHEEL_DELTA));
         }
         break;
@@ -567,7 +707,7 @@ struct WinCapture : IInputCapture {
       case WM_MOUSEHWHEEL: {
         short raw = static_cast<short>(HIWORD(m->mouseData));
         if (raw != 0) {
-          if (std::abs(int(raw)) < WHEEL_DELTA) consumed = engine->localMouseWheelSmooth(int(raw), 0);
+          if ((int(raw) % int(WHEEL_DELTA)) != 0) consumed = engine->localMouseWheelSmooth(int(raw), 0);
           else consumed = engine->localMouseWheel(int(raw) / int(WHEEL_DELTA), 0);
         }
         break;
@@ -578,6 +718,8 @@ struct WinCapture : IInputCapture {
   }
 
   bool start() override {
+    stopRequested.store(false, std::memory_order_release);
+    wasRemote = false;
     g_capture.store(this, std::memory_order_release);
     auto startedPromise = std::make_shared<std::promise<bool>>();
     auto fut = startedPromise->get_future();
@@ -586,6 +728,12 @@ struct WinCapture : IInputCapture {
       MSG msg{};
       PeekMessageA(&msg, nullptr, WM_USER, WM_USER, PM_NOREMOVE);
       threadId.store(GetCurrentThreadId(), std::memory_order_release);
+
+      if (stopRequested.load(std::memory_order_acquire)) {
+        threadId.store(0, std::memory_order_release);
+        startedPromise->set_value(false);
+        return;
+      }
 
       hKeyboard = SetWindowsHookExA(WH_KEYBOARD_LL, keyboardHook, GetModuleHandleA(nullptr), 0);
       hMouse = SetWindowsHookExA(WH_MOUSE_LL, mouseHook, GetModuleHandleA(nullptr), 0);
@@ -598,21 +746,22 @@ struct WinCapture : IInputCapture {
         startedPromise->set_value(false);
         return;
       }
+      HDESK origDesk = GetThreadDesktop(GetCurrentThreadId());
       HDESK ownedDesk = nullptr;
-      std::wstring currentDesk = desktopName(GetThreadDesktop(GetCurrentThreadId()));
+      std::wstring currentDesk = desktopName(origDesk);
       std::wstring deniedDesk;
       int64_t lastDeskCheck = nowMs();
       startedPromise->set_value(true);
 
       bool quit = false;
-      while (!quit) {
+      while (!quit && !stopRequested.load(std::memory_order_acquire)) {
         MsgWaitForMultipleObjects(0, nullptr, FALSE, 150, QS_ALLINPUT);
         while (PeekMessageA(&msg, nullptr, 0, 0, PM_REMOVE)) {
           if (msg.message == WM_QUIT) { quit = true; break; }
           TranslateMessage(&msg);
           DispatchMessageA(&msg);
         }
-        if (quit) break;
+        if (quit || stopRequested.load(std::memory_order_acquire)) break;
 
         int64_t now = nowMs();
         if (now - lastDeskCheck >= 150) {
@@ -634,6 +783,7 @@ struct WinCapture : IInputCapture {
                 ownedDesk = nextDesk;
                 currentDesk = activeDesk;
                 deniedDesk.clear();
+                if (enginePtr) enginePtr->resetHostHeldKeys();
                 OSYN_LOGI("capture hook attached to desktop: " + narrowAscii(activeDesk));
               } else {
                 deniedDesk = activeDesk;
@@ -644,17 +794,26 @@ struct WinCapture : IInputCapture {
             } else {
               deniedDesk = activeDesk;
             }
+          } else if (!hKeyboard || !hMouse) {
+            // Retry hook installation if a previous desktop transition transiently failed.
+            if (!hKeyboard) hKeyboard = SetWindowsHookExA(WH_KEYBOARD_LL, keyboardHook, GetModuleHandleA(nullptr), 0);
+            if (!hMouse) hMouse = SetWindowsHookExA(WH_MOUSE_LL, mouseHook, GetModuleHandleA(nullptr), 0);
           }
         }
       }
       if (hKeyboard) { UnhookWindowsHookEx(hKeyboard); hKeyboard = nullptr; }
       if (hMouse) { UnhookWindowsHookEx(hMouse); hMouse = nullptr; }
-      if (ownedDesk) CloseDesktop(ownedDesk);
+      if (ownedDesk) {
+        if (origDesk) SetThreadDesktop(origDesk);
+        CloseDesktop(ownedDesk);
+        ownedDesk = nullptr;
+      }
       threadId.store(0, std::memory_order_release);
     });
 
     if (fut.wait_for(std::chrono::seconds(5)) != std::future_status::ready) {
       OSYN_LOGE("Windows hook thread did not start in time");
+      stop();
       return false;
     }
     bool ok = fut.get();
@@ -666,6 +825,7 @@ struct WinCapture : IInputCapture {
   }
 
   void stop() override {
+    stopRequested.store(true, std::memory_order_release);
     DWORD tid = threadId.load(std::memory_order_acquire);
     if (tid != 0) PostThreadMessageA(tid, WM_QUIT, 0, 0);
     if (thread.joinable()) thread.join();

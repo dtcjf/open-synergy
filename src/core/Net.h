@@ -17,6 +17,7 @@ class TransportCipher;
 
 bool netInit();  // Winsock init on Windows; ignores SIGPIPE on POSIX
 std::vector<std::string> localIPv4Addresses();
+std::vector<std::string> localBroadcastAddresses();
 
 class TcpConnection {
  public:
@@ -33,8 +34,8 @@ class TcpConnection {
   std::shared_ptr<TcpConnection> acceptNext(int timeoutMs, bool& failed);  // nullptr on timeout/closed
 
   // Install an authenticated AEAD cipher after handshake (before regular frames start).
-  // Must be called when no frames are queued yet (i.e. right after connect/accept).
-  void installCipher(std::unique_ptr<TransportCipher> cipher);
+  // Can only be called once; returns false if cipher is null or already installed.
+  bool installCipher(std::unique_ptr<TransportCipher> cipher);
   bool isEncrypted() const { return encrypted_.load(std::memory_order_acquire); }
 
   // Raw synchronous helpers used exclusively during pre-frame crypto handshake.

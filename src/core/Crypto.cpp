@@ -1,23 +1,54 @@
 #include "Crypto.h"
 #include "Net.h"
+#include "Protocol.h"
 #include <algorithm>
+#include <cctype>
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <system_error>
 
 #ifdef _WIN32
 #include <windows.h>
-#include <wincrypt.h>
+#include <bcrypt.h>
 #elif defined(__APPLE__)
-#include <stdlib.h>
-#else
+#include <errno.h>
 #include <fcntl.h>
+#include <stdlib.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#else
+#include <errno.h>
+#include <fcntl.h>
+#include <sys/random.h>
+#include <sys/stat.h>
 #include <unistd.h>
 #endif
 
 namespace osyn {
 namespace crypto {
+
+void secureZero(void* p, size_t n) {
+  if (!p || n == 0) return;
+#ifdef _WIN32
+  SecureZeroMemory(p, n);
+#else
+  volatile uint8_t* vp = static_cast<volatile uint8_t*>(p);
+  while (n--) *vp++ = 0;
+#endif
+}
+
+bool constantTimeEqual(const uint8_t* a, const uint8_t* b, size_t n) {
+  const volatile uint8_t* va = a;
+  const volatile uint8_t* vb = b;
+  volatile uint8_t diff = 0;
+  for (size_t i = 0; i < n; ++i) {
+    diff = uint8_t(diff | uint8_t(va[i] ^ vb[i]));
+  }
+  return diff == 0;
+}
+
 namespace {
 
 // ---- SHA-256 (FIPS 180-4) ----
@@ -58,6 +89,11 @@ struct Sha256Ctx {
   size_t bufLen = 0;
   uint64_t totalBits = 0;
 
+  ~Sha256Ctx() {
+    secureZero(h, sizeof(h));
+    secureZero(buf, sizeof(buf));
+  }
+
   void compress(const uint8_t block[64]) {
     uint32_t w[64];
     for (int i = 0; i < 16; ++i) w[i] = loadBE32(block + i * 4);
@@ -80,6 +116,7 @@ struct Sha256Ctx {
     }
     h[0] += a; h[1] += b; h[2] += c; h[3] += d;
     h[4] += e; h[5] += f; h[6] += g; h[7] += hh;
+    secureZero(w, sizeof(w));
   }
 
   void update(const uint8_t* data, size_t len) {
@@ -91,7 +128,10 @@ struct Sha256Ctx {
       std::memcpy(buf + bufLen, data, take);
       bufLen += take;
       i += take;
-      if (bufLen == 64) { compress(buf); bufLen = 0; }
+      if (bufLen == 64) {
+        compress(buf);
+        bufLen = 0;
+      }
     }
     while (i + 64 <= len) {
       compress(data + i);
@@ -119,7 +159,7 @@ struct Sha256Ctx {
   }
 };
 
-// ---- X25519 (RFC 7748, TweetNaCl 16x16-bit limbs, 32-bit/64-bit portable) ----
+// ---- X25519 (RFC 7748, TweetNaCl 16x16-bit limbs, 32-bit/64-bit portable, UB-free C++17) ----
 using gf = int64_t[16];
 
 void set25519(gf r, const gf a) {
@@ -128,10 +168,11 @@ void set25519(gf r, const gf a) {
 
 void car25519(gf o) {
   for (int i = 0; i < 16; ++i) {
-    o[i] += (1LL << 16);
+    o[i] += 65536LL;
     int64_t c = o[i] >> 16;
     o[(i + 1) * (i < 15)] += c - 1 + 37 * (c - 1) * (i == 15);
-    o[i] -= c << 16;
+    // Multiply instead of left-shifting negative int64_t (C++17 UB-free).
+    o[i] -= c * 65536LL;
   }
 }
 
@@ -196,6 +237,23 @@ void inv25519(gf o, const gf i) {
   set25519(o, c);
 }
 
+// Compute x^((p - 1) / 2) mod p = x^(2^254 - 10) mod p (Legendre symbol).
+void powPMinus1Over2(gf o, const gf i) {
+  gf c;
+  set25519(c, i);
+  for (int a = 252; a >= 0; --a) {
+    S(c, c);
+    if (a != 3 && a != 0) M(c, c, i);
+  }
+  set25519(o, c);
+}
+
+bool isAllZeroBytes(const uint8_t* p, size_t n) {
+  volatile uint8_t acc = 0;
+  for (size_t i = 0; i < n; ++i) acc = uint8_t(acc | p[i]);
+  return acc == 0;
+}
+
 // ---- ChaCha20 (RFC 8439) ----
 inline void quarterRound(uint32_t& a, uint32_t& b, uint32_t& c, uint32_t& d) {
   a += b; d ^= a; d = rotl32(d, 16);
@@ -226,6 +284,8 @@ void chacha20Block(const Bytes32& key, uint32_t counter, const Bytes12& nonce, u
     quarterRound(x[3], x[4], x[9],  x[14]);
   }
   for (int i = 0; i < 16; ++i) storeLE32(out + i * 4, x[i] + st[i]);
+  secureZero(st, sizeof(st));
+  secureZero(x, sizeof(x));
 }
 
 void chacha20Xor(const Bytes32& key, uint32_t counter, const Bytes12& nonce,
@@ -238,6 +298,7 @@ void chacha20Xor(const Bytes32& key, uint32_t counter, const Bytes12& nonce,
     for (size_t i = 0; i < n; ++i) out[off + i] = in[off + i] ^ ks[i];
     off += n;
   }
+  secureZero(ks, sizeof(ks));
 }
 
 // ---- Poly1305 (RFC 8439, 26-bit limbs, portable to 32-bit x86) ----
@@ -258,6 +319,13 @@ struct Poly1305 {
     pad[1] = loadLE32(key + 20);
     pad[2] = loadLE32(key + 24);
     pad[3] = loadLE32(key + 28);
+  }
+
+  ~Poly1305() {
+    secureZero(r, sizeof(r));
+    secureZero(h, sizeof(h));
+    secureZero(pad, sizeof(pad));
+    secureZero(buf, sizeof(buf));
   }
 
   void block(const uint8_t m[16], bool isFinal) {
@@ -368,6 +436,7 @@ Bytes16 computeAeadTag(const Bytes32& key, const Bytes12& nonce,
   uint8_t otk[64];
   chacha20Block(key, 0, nonce, otk);
   Poly1305 poly(otk);
+  secureZero(otk, sizeof(otk));
   if (aadLen) {
     poly.update(aad, aadLen);
     poly.pad16(aadLen);
@@ -383,34 +452,52 @@ Bytes16 computeAeadTag(const Bytes32& key, const Bytes12& nonce,
   return poly.finish();
 }
 
-bool ctEqual(const uint8_t* a, const uint8_t* b, size_t n) {
-  uint8_t diff = 0;
-  for (size_t i = 0; i < n; ++i) diff |= (a[i] ^ b[i]);
-  return diff == 0;
+std::string toLowerAsciiStr(const std::string& s) {
+  std::string out = s;
+  for (char& c : out) c = char(std::tolower(static_cast<unsigned char>(c)));
+  return out;
 }
 
 }  // namespace
 
 bool randomBytes(uint8_t* out, size_t n) {
-  if (!out || n == 0) return true;
+  if (n == 0) return true;
+  if (!out) return false;
 #ifdef _WIN32
-  HCRYPTPROV prov = 0;
-  if (!CryptAcquireContextW(&prov, nullptr, nullptr, PROV_RSA_FULL, CRYPT_VERIFYCONTEXT)) {
-    return false;
+  size_t off = 0;
+  while (off < n) {
+    ULONG chunk = ULONG(std::min<size_t>(n - off, 16u * 1024u * 1024u));
+    if (BCryptGenRandom(nullptr, out + off, chunk, BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+      return false;
+    }
+    off += chunk;
   }
-  BOOL ok = CryptGenRandom(prov, DWORD(n), out);
-  CryptReleaseContext(prov, 0);
-  return ok != FALSE;
+  return true;
 #elif defined(__APPLE__)
   arc4random_buf(out, n);
   return true;
 #else
-  int fd = ::open("/dev/urandom", O_RDONLY);
-  if (fd < 0) return false;
   size_t got = 0;
   while (got < n) {
+    ssize_t r = ::getrandom(out + got, n - got, 0);
+    if (r > 0) {
+      got += size_t(r);
+      continue;
+    }
+    if (r < 0 && errno == EINTR) continue;
+    break;
+  }
+  if (got == n) return true;
+
+  int fd = ::open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+  if (fd < 0) return false;
+  while (got < n) {
     ssize_t r = ::read(fd, out + got, n - got);
-    if (r <= 0) { ::close(fd); return false; }
+    if (r < 0 && errno == EINTR) continue;
+    if (r <= 0) {
+      ::close(fd);
+      return false;
+    }
     got += size_t(r);
   }
   ::close(fd);
@@ -429,6 +516,7 @@ Bytes32 hmacSha256(const uint8_t* key, size_t keyLen, const uint8_t* data, size_
   if (keyLen > 64) {
     Bytes32 hk = sha256(key, keyLen);
     std::memcpy(kBlock, hk.data(), 32);
+    secureZero(hk.data(), hk.size());
   } else if (keyLen > 0) {
     std::memcpy(kBlock, key, keyLen);
   }
@@ -445,28 +533,42 @@ Bytes32 hmacSha256(const uint8_t* key, size_t keyLen, const uint8_t* data, size_
   Sha256Ctx outer;
   outer.update(opad, 64);
   outer.update(ih.data(), 32);
-  return outer.finish();
+  Bytes32 res = outer.finish();
+
+  secureZero(kBlock, sizeof(kBlock));
+  secureZero(ipad, sizeof(ipad));
+  secureZero(opad, sizeof(opad));
+  secureZero(ih.data(), ih.size());
+  return res;
 }
 
-void hkdfSha256(const uint8_t* salt, size_t saltLen,
+bool hkdfSha256(const uint8_t* salt, size_t saltLen,
                 const uint8_t* ikm, size_t ikmLen,
                 const uint8_t* info, size_t infoLen,
                 uint8_t* okm, size_t okmLen) {
+  if (okmLen > 255u * 32u) return false;
+  if (okmLen == 0) return true;
+  if (!okm) return false;
   uint8_t zeroSalt[32]{};
   Bytes32 prk = hmacSha256(saltLen ? salt : zeroSalt, saltLen ? saltLen : 32, ikm, ikmLen);
   Bytes32 prev{};
   size_t pos = 0;
   uint8_t counter = 1;
+  std::vector<uint8_t> msg;
   while (pos < okmLen) {
-    std::vector<uint8_t> msg;
+    msg.clear();
     if (counter > 1) msg.insert(msg.end(), prev.begin(), prev.end());
-    if (infoLen) msg.insert(msg.end(), info, info + infoLen);
+    if (infoLen && info) msg.insert(msg.end(), info, info + infoLen);
     msg.push_back(counter++);
     prev = hmacSha256(prk.data(), 32, msg.data(), msg.size());
     size_t take = std::min<size_t>(32, okmLen - pos);
     std::memcpy(okm + pos, prev.data(), take);
     pos += take;
   }
+  if (!msg.empty()) secureZero(msg.data(), msg.size());
+  secureZero(prev.data(), prev.size());
+  secureZero(prk.data(), prk.size());
+  return true;
 }
 
 Bytes32 x25519(const Bytes32& scalar, const Bytes32& point) {
@@ -512,6 +614,10 @@ Bytes32 x25519(const Bytes32& scalar, const Bytes32& point) {
   M(a, a, c);
   Bytes32 out{};
   pack25519(out.data(), a);
+  secureZero(z, sizeof(z));
+  secureZero(a, sizeof(a)); secureZero(b, sizeof(b));
+  secureZero(c, sizeof(c)); secureZero(d, sizeof(d));
+  secureZero(e, sizeof(e)); secureZero(f, sizeof(f));
   return out;
 }
 
@@ -521,12 +627,65 @@ Bytes32 x25519PublicKey(const Bytes32& secretKey) {
   return x25519(secretKey, base);
 }
 
-void generateKeyPair(Bytes32& secretOut, Bytes32& publicOut) {
-  randomBytes(secretOut.data(), 32);
+// Constant-time Curve25519 Elligator2 map: maps 32-byte field element to valid Montgomery u-coordinate.
+// Curve: v^2 = u^3 + A*u^2 + u (A = 486662 = 7*65536 + 0x6d06), non-square Z = 2.
+Bytes32 elligator2MapToCurve(const Bytes32& rBytes) {
+  static const gf kZero = {0};
+  static const gf kA = {0x6d06, 7};
+  gf r{}, r2{}, twoR2{}, d{}, dInv{}, t{}, u1{}, u2{}, u1Sq{}, au1{}, poly{}, gx1{}, chi{};
+  unpack25519(r, rBytes.data());
+  S(r2, r);
+  A(twoR2, r2, r2);
+  set25519(d, twoR2);
+  d[0] += 1;  // 1 + 2*r^2 (never 0 mod p because -1/2 is non-square mod 2^255 - 19)
+  inv25519(dInv, d);
+  M(t, kA, dInv);
+  Z(u1, kZero, t);  // u1 = -A / (1 + 2*r^2)
+
+  // gx1 = u1 * (u1^2 + A*u1 + 1)
+  S(u1Sq, u1);
+  M(au1, kA, u1);
+  A(poly, u1Sq, au1);
+  poly[0] += 1;
+  M(gx1, u1, poly);
+
+  // chi = gx1^((p-1)/2) mod p: 1 (bit0=1) if QR, p-1 (0xec.., bit0=0) if NQR.
+  powPMinus1Over2(chi, gx1);
+  uint8_t chiPacked[32]{};
+  pack25519(chiPacked, chi);
+  int isQr = int(chiPacked[0] & 1);
+
+  // u2 = -u1 - A
+  A(t, u1, kA);
+  Z(u2, kZero, t);
+
+  // Choose u1 if gx1 is QR, else u2.
+  sel25519(u1, u2, 1 - isQr);
+
+  Bytes32 out{};
+  pack25519(out.data(), u1);
+  if (isAllZeroBytes(out.data(), out.size())) {
+    out[0] = 9;
+  }
+  return out;
+}
+
+bool generateKeyPair(Bytes32& secretOut, Bytes32& publicOut) {
+  if (!randomBytes(secretOut.data(), 32)) {
+    secureZero(secretOut.data(), 32);
+    secureZero(publicOut.data(), 32);
+    return false;
+  }
   secretOut[0] &= 248;
   secretOut[31] &= 127;
   secretOut[31] |= 64;
   publicOut = x25519PublicKey(secretOut);
+  if (isAllZeroBytes(publicOut.data(), 32)) {
+    secureZero(secretOut.data(), 32);
+    secureZero(publicOut.data(), 32);
+    return false;
+  }
+  return true;
 }
 
 void chacha20Poly1305Encrypt(const Bytes32& key, const Bytes12& nonce,
@@ -543,7 +702,7 @@ bool chacha20Poly1305Decrypt(const Bytes32& key, const Bytes12& nonce,
                              const Bytes16& tag,
                              uint8_t* ptOut) {
   Bytes16 expected = computeAeadTag(key, nonce, aad, aadLen, ct, ctLen);
-  if (!ctEqual(expected.data(), tag.data(), 16)) return false;
+  if (!constantTimeEqual(expected.data(), tag.data(), 16)) return false;
   if (ctLen) chacha20Xor(key, 1, nonce, ct, ptOut, ctLen);
   return true;
 }
@@ -577,6 +736,11 @@ bool fromHex(const std::string& hex, std::vector<uint8_t>& out) {
   return true;
 }
 
+std::string publicKeyHashHex(const Bytes32& pubKey) {
+  Bytes32 h = sha256(pubKey.data(), 32);
+  return toHex(h.data(), 32);
+}
+
 std::string publicKeyFingerprint(const Bytes32& pubKey) {
   Bytes32 h = sha256(pubKey.data(), 32);
   char buf[32];
@@ -585,10 +749,29 @@ std::string publicKeyFingerprint(const Bytes32& pubKey) {
   return buf;
 }
 
+bool matchesPinnedPeer(const std::string& stored, const std::string& peerKeyHash,
+                       const std::string& peerShortFp) {
+  if (stored.empty()) return false;
+  std::string normStored = toLowerAsciiStr(stored);
+  std::string normHash = toLowerAsciiStr(peerKeyHash);
+  if (normStored.size() == 64 && normHash.size() == 64) {
+    return constantTimeEqual(reinterpret_cast<const uint8_t*>(normStored.data()),
+                             reinterpret_cast<const uint8_t*>(normHash.data()), 64);
+  }
+  // Backward compatibility with legacy 64-bit formatted fingerprints ("AAAA:BBBB:CCCC:DDDD").
+  std::string normFp = toLowerAsciiStr(peerShortFp);
+  if (!normFp.empty() && normStored.size() == normFp.size()) {
+    return constantTimeEqual(reinterpret_cast<const uint8_t*>(normStored.data()),
+                             reinterpret_cast<const uint8_t*>(normFp.data()), normFp.size());
+  }
+  return false;
+}
+
 std::string generatePairingPin() {
   uint8_t r[4]{};
-  randomBytes(r, 4);
+  if (!randomBytes(r, 4)) return "";
   uint32_t v = (uint32_t(r[0]) << 24) | (uint32_t(r[1]) << 16) | (uint32_t(r[2]) << 8) | r[3];
+  secureZero(r, sizeof(r));
   char buf[16];
   std::snprintf(buf, sizeof(buf), "%06u", unsigned(v % 1000000u));
   return buf;
@@ -596,33 +779,116 @@ std::string generatePairingPin() {
 
 bool loadOrCreateIdentity(const std::string& pathUtf8, KeyPair& out, std::string& err) {
   namespace fs = std::filesystem;
+  out.valid = false;
+  secureZero(out.secret.data(), 32);
+  secureZero(out.pub.data(), 32);
+
   if (!pathUtf8.empty()) {
-    std::ifstream in(fs::u8path(pathUtf8));
-    if (in) {
+    std::error_code ec;
+    fs::path p = fs::u8path(pathUtf8);
+    if (fs::exists(p, ec)) {
+      if (fs::is_symlink(fs::symlink_status(p, ec))) {
+        err = "refusing to read identity key through symlink: " + pathUtf8;
+        return false;
+      }
+      std::ifstream in(p);
+      if (!in) {
+        err = "cannot open existing identity key: " + pathUtf8;
+        return false;
+      }
       std::string hex;
       std::getline(in, hex);
       while (!hex.empty() && (hex.back() == '\r' || hex.back() == '\n' || hex.back() == ' ')) hex.pop_back();
       std::vector<uint8_t> raw;
-      if (fromHex(hex, raw) && raw.size() == 32) {
-        std::memcpy(out.secret.data(), raw.data(), 32);
-        out.pub = x25519PublicKey(out.secret);
-        out.valid = true;
-        return true;
+      bool ok = fromHex(hex, raw) && raw.size() == 32;
+      secureZero(&hex[0], hex.size());
+      if (!ok) {
+        if (!raw.empty()) secureZero(raw.data(), raw.size());
+        err = "corrupt existing identity key (refusing to overwrite): " + pathUtf8;
+        return false;
       }
+      std::memcpy(out.secret.data(), raw.data(), 32);
+      secureZero(raw.data(), raw.size());
+      out.pub = x25519PublicKey(out.secret);
+      if (isAllZeroBytes(out.pub.data(), 32)) {
+        secureZero(out.secret.data(), 32);
+        err = "invalid identity key (zero public key): " + pathUtf8;
+        return false;
+      }
+      out.valid = true;
+      return true;
     }
   }
-  generateKeyPair(out.secret, out.pub);
+
+  if (!generateKeyPair(out.secret, out.pub)) {
+    err = "OS cryptographic RNG failed while generating identity key";
+    return false;
+  }
   out.valid = true;
+
   if (!pathUtf8.empty()) {
     std::error_code ec;
     fs::path p = fs::u8path(pathUtf8);
     if (p.has_parent_path()) fs::create_directories(p.parent_path(), ec);
-    std::ofstream o(p, std::ios::trunc);
-    if (o) {
-      o << toHex(out.secret.data(), 32) << "\n";
-    } else {
-      err = "cannot persist identity key: " + pathUtf8;
+    std::string hexLine = toHex(out.secret.data(), 32) + "\n";
+
+#ifndef _WIN32
+    uint8_t rnd[6]{};
+    randomBytes(rnd, sizeof(rnd));
+    fs::path tmp = fs::u8path(pathUtf8 + ".tmp." + toHex(rnd, sizeof(rnd)));
+    int fd = ::open(tmp.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    if (fd < 0) {
+      secureZero(&hexLine[0], hexLine.size());
+      err = "cannot create temporary identity key file: " + pathUtf8;
+      return false;
     }
+    ::fchmod(fd, 0600);
+    size_t written = 0;
+    bool writeOk = true;
+    while (written < hexLine.size()) {
+      ssize_t w = ::write(fd, hexLine.data() + written, hexLine.size() - written);
+      if (w < 0 && errno == EINTR) continue;
+      if (w <= 0) { writeOk = false; break; }
+      written += size_t(w);
+    }
+    if (writeOk && ::fsync(fd) != 0) writeOk = false;
+    ::close(fd);
+    secureZero(&hexLine[0], hexLine.size());
+    if (!writeOk) {
+      ::unlink(tmp.c_str());
+      err = "cannot persist identity key: " + pathUtf8;
+      return false;
+    }
+    if (::rename(tmp.c_str(), p.c_str()) != 0) {
+      ::unlink(tmp.c_str());
+      err = "cannot atomically install identity key: " + pathUtf8;
+      return false;
+    }
+#else
+    uint8_t rnd[6]{};
+    randomBytes(rnd, sizeof(rnd));
+    fs::path tmp = fs::u8path(pathUtf8 + ".tmp." + toHex(rnd, sizeof(rnd)));
+    bool writeOk = false;
+    {
+      std::ofstream o(tmp, std::ios::binary | std::ios::trunc);
+      if (o) {
+        o.write(hexLine.data(), std::streamsize(hexLine.size()));
+        o.flush();
+        writeOk = bool(o);
+      }
+    }
+    secureZero(&hexLine[0], hexLine.size());
+    if (!writeOk) {
+      fs::remove(tmp, ec);
+      err = "cannot persist identity key: " + pathUtf8;
+      return false;
+    }
+    if (!MoveFileExW(tmp.c_str(), p.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH)) {
+      fs::remove(tmp, ec);
+      err = "cannot atomically install identity key: " + pathUtf8;
+      return false;
+    }
+#endif
   }
   return true;
 }
@@ -633,11 +899,17 @@ bool loadOrCreateIdentity(const std::string& pathUtf8, KeyPair& out, std::string
 TransportCipher::TransportCipher(const crypto::Bytes32& sendKey, const crypto::Bytes32& recvKey)
     : sendKey_(sendKey), recvKey_(recvKey) {}
 
+TransportCipher::~TransportCipher() {
+  crypto::secureZero(sendKey_.data(), sendKey_.size());
+  crypto::secureZero(recvKey_.data(), recvKey_.size());
+}
+
 bool TransportCipher::encryptPacket(const uint8_t* pt, size_t ptLen, std::vector<uint8_t>& outPacket) {
   if (sendNonce_ == UINT64_MAX) return false;
+  if (ptLen > kMaxPayload + 112) return false;
   uint64_t seq = sendNonce_++;
   uint32_t recLen = uint32_t(ptLen + 16);
-  outPacket.resize(4 + recLen);
+  outPacket.resize(4 + size_t(recLen));
   outPacket[0] = uint8_t(recLen >> 24);
   outPacket[1] = uint8_t(recLen >> 16);
   outPacket[2] = uint8_t(recLen >> 8);
@@ -660,7 +932,7 @@ bool TransportCipher::encryptPacket(const uint8_t* pt, size_t ptLen, std::vector
 }
 
 bool TransportCipher::decryptPacket(const uint8_t* ctWithTag, size_t len, std::vector<uint8_t>& outPlaintext) {
-  if (len < 16 || recvNonce_ == UINT64_MAX) return false;
+  if (len < 16 || len > kMaxPayload + 128 || recvNonce_ == UINT64_MAX) return false;
   uint64_t seq = recvNonce_++;
   size_t ptLen = len - 16;
   uint8_t aad[4] = {
@@ -679,27 +951,41 @@ bool TransportCipher::decryptPacket(const uint8_t* ctWithTag, size_t len, std::v
   crypto::Bytes16 tag{};
   std::memcpy(tag.data(), ctWithTag + ptLen, 16);
   outPlaintext.resize(ptLen);
-  return crypto::chacha20Poly1305Decrypt(recvKey_, nonce, aad, 4, ctWithTag, ptLen, tag, outPlaintext.data());
+  bool ok = crypto::chacha20Poly1305Decrypt(recvKey_, nonce, aad, 4, ctWithTag, ptLen, tag, outPlaintext.data());
+  if (!ok) {
+    if (!outPlaintext.empty()) crypto::secureZero(outPlaintext.data(), outPlaintext.size());
+    outPlaintext.clear();
+  }
+  return ok;
 }
 
-// ---- Handshake ("OSE1" = OpenSynergy Encrypted v1, Noise_XX-inspired X25519+ChaCha20Poly1305) ----
+// ---- Handshake ("OSE2" = OpenSynergy Encrypted v2: Noise_XX + CPace-X25519 PAKE) ----
 namespace {
 
-constexpr uint8_t kEncMagic[4] = {'O', 'S', 'E', '1'};
+constexpr uint8_t kEncMagicV2[4] = {'O', 'S', 'E', '2'};
 constexpr uint8_t kPlainMagic[4] = {'O', 'S', 'Y', 'N'};
+constexpr uint8_t kFlagPake = 0x01;
+
+struct SecretWiper {
+  void* ptr;
+  size_t len;
+  ~SecretWiper() { crypto::secureZero(ptr, len); }
+};
 
 bool isAllZero32(const crypto::Bytes32& b) {
-  uint8_t acc = 0;
-  for (uint8_t x : b) acc |= x;
+  volatile uint8_t acc = 0;
+  for (uint8_t x : b) acc = uint8_t(acc | x);
   return acc == 0;
 }
 
 void mixKey(crypto::Bytes32& ck, const crypto::Bytes32& dh, crypto::Bytes32& outKey) {
   uint8_t okm[64];
-  const char info[] = "osyn-noise-mix";
-  crypto::hkdfSha256(ck.data(), 32, dh.data(), 32, reinterpret_cast<const uint8_t*>(info), sizeof(info) - 1, okm, 64);
+  const char info[] = "osyn-noise-mix-v2";
+  crypto::hkdfSha256(ck.data(), 32, dh.data(), 32,
+                     reinterpret_cast<const uint8_t*>(info), sizeof(info) - 1, okm, 64);
   std::memcpy(ck.data(), okm, 32);
   std::memcpy(outKey.data(), okm + 32, 32);
+  crypto::secureZero(okm, sizeof(okm));
 }
 
 void mixHash(crypto::Bytes32& h, const uint8_t* data, size_t len) {
@@ -713,9 +999,30 @@ void deriveTrafficKeys(const crypto::Bytes32& ck, const crypto::Bytes32& h,
                        crypto::Bytes32& c2s, crypto::Bytes32& s2c) {
   uint8_t okm[64];
   crypto::hkdfSha256(h.data(), 32, ck.data(), 32,
-                     reinterpret_cast<const uint8_t*>("osyn-traffic-v1"), 15, okm, 64);
+                     reinterpret_cast<const uint8_t*>("osyn-traffic-v2"), 15, okm, 64);
   std::memcpy(c2s.data(), okm, 32);
   std::memcpy(s2c.data(), okm + 32, 32);
+  crypto::secureZero(okm, sizeof(okm));
+}
+
+// Derive CPace-X25519 generator g = Elligator2(SHA-256("OpenSynergy-CPace255-Gen-v2" || sid || len || pin)).
+crypto::Bytes32 cpaceGenerator(const uint8_t sid[16], const std::string& pin) {
+  const char dst[] = "OpenSynergy-CPace255-Gen-v2";
+  std::vector<uint8_t> in;
+  in.reserve((sizeof(dst) - 1) + 16 + 4 + pin.size());
+  in.insert(in.end(), dst, dst + (sizeof(dst) - 1));
+  in.insert(in.end(), sid, sid + 16);
+  uint32_t plen = uint32_t(pin.size());
+  in.push_back(uint8_t(plen >> 24));
+  in.push_back(uint8_t(plen >> 16));
+  in.push_back(uint8_t(plen >> 8));
+  in.push_back(uint8_t(plen));
+  in.insert(in.end(), pin.begin(), pin.end());
+  crypto::Bytes32 r = crypto::sha256(in.data(), in.size());
+  crypto::secureZero(in.data(), in.size());
+  crypto::Bytes32 g = crypto::elligator2MapToCurve(r);
+  crypto::secureZero(r.data(), r.size());
+  return g;
 }
 
 }  // namespace
@@ -723,88 +1030,163 @@ void deriveTrafficKeys(const crypto::Bytes32& ck, const crypto::Bytes32& h,
 HandshakeResult performClientHandshake(TcpConnection& conn,
                                        const crypto::KeyPair& localIdentity,
                                        const std::string& pairingPin,
+                                       const std::string& expectedServerKey,
                                        const std::atomic<bool>* keepGoing) {
   HandshakeResult res;
-  crypto::Bytes32 ck = crypto::sha256(reinterpret_cast<const uint8_t*>("OpenSynergy_Noise_XX_25519_ChaChaPoly_SHA256"), 44);
+  if (!localIdentity.valid) {
+    res.error = "crypto handshake: local identity key not initialized";
+    return res;
+  }
+
+  const char proto[] = "OpenSynergy_Noise_XX_CPace_25519_ChaChaPoly_SHA256_v2";
+  crypto::Bytes32 ck = crypto::sha256(reinterpret_cast<const uint8_t*>(proto), sizeof(proto) - 1);
   crypto::Bytes32 h = ck;
+  crypto::Bytes32 ePriv{}, ePub{}, yPriv{}, k{}, ee{}, es{}, se{}, ss{}, kPake{}, c2s{}, s2c{};
+  SecretWiper w1{ck.data(), 32}, w2{ePriv.data(), 32}, w3{yPriv.data(), 32}, w4{k.data(), 32};
+  SecretWiper w5{ee.data(), 32}, w6{es.data(), 32}, w7{se.data(), 32}, w8{ss.data(), 32};
+  SecretWiper w9{kPake.data(), 32}, w10{c2s.data(), 32}, w11{s2c.data(), 32};
 
-  crypto::Bytes32 ePriv{}, ePub{};
-  crypto::generateKeyPair(ePriv, ePub);
+  if (!crypto::generateKeyPair(ePriv, ePub)) {
+    res.error = "crypto handshake: ephemeral key generation failed";
+    return res;
+  }
 
-  // Msg 1: "OSE1" + ePub (36 bytes)
-  uint8_t m1[36];
-  std::memcpy(m1, kEncMagic, 4);
-  std::memcpy(m1 + 4, ePub.data(), 32);
-  mixHash(h, m1, sizeof(m1));
-  if (!conn.sendRawBytes(m1, sizeof(m1))) {
+  const bool usePake = !pairingPin.empty();
+  const uint8_t cFlags = usePake ? kFlagPake : 0;
+
+  // Msg 1: "OSE2"(4) || cFlags(1) || ePub(32) [|| sid_c(16) || p_c(32)]
+  std::vector<uint8_t> m1;
+  m1.reserve(usePake ? 85 : 37);
+  m1.insert(m1.end(), kEncMagicV2, kEncMagicV2 + 4);
+  m1.push_back(cFlags);
+  m1.insert(m1.end(), ePub.begin(), ePub.end());
+
+  if (usePake) {
+    uint8_t sid[16]{};
+    if (!crypto::randomBytes(sid, sizeof(sid)) || !crypto::randomBytes(yPriv.data(), 32)) {
+      res.error = "crypto handshake: PAKE RNG failed";
+      return res;
+    }
+    yPriv[0] &= 248;
+    yPriv[31] &= 127;
+    yPriv[31] |= 64;
+    crypto::Bytes32 g = cpaceGenerator(sid, pairingPin);
+    crypto::Bytes32 p_c = crypto::x25519(yPriv, g);
+    crypto::secureZero(g.data(), g.size());
+    if (isAllZero32(p_c)) {
+      res.error = "crypto handshake: invalid PAKE ephemeral point";
+      return res;
+    }
+    m1.insert(m1.end(), sid, sid + 16);
+    m1.insert(m1.end(), p_c.begin(), p_c.end());
+  }
+
+  mixHash(h, m1.data(), m1.size());
+  if (!conn.sendRawBytes(m1.data(), m1.size())) {
     res.error = "crypto handshake: send msg1 failed";
     return res;
   }
 
-  // Msg 2: sEphemeral(32) + enc(serverStaticPub(32)) + tag(16) = 80 bytes
-  uint8_t m2[80];
-  if (!conn.recvRawExact(m2, sizeof(m2), 4000, keepGoing)) {
-    res.error = "crypto handshake: recv msg2 failed (server may be plaintext-only)";
+  // Msg 2: sFlags(1) || rePub(32) [|| p_s(32)] || enc(serverStaticPub(32)) + tag(16)
+  uint8_t m2Head[33];
+  if (!conn.recvRawExact(m2Head, sizeof(m2Head), 4000, keepGoing)) {
+    res.error = "crypto handshake: recv msg2 failed (server may be plaintext-only or old version)";
+    return res;
+  }
+  uint8_t sFlags = m2Head[0];
+  if ((sFlags & kFlagPake) != (cFlags & kFlagPake)) {
+    res.error = "crypto handshake: PIN PAKE mode mismatch (downgrade rejected)";
     return res;
   }
   crypto::Bytes32 rePub{};
-  std::memcpy(rePub.data(), m2, 32);
-  mixHash(h, rePub.data(), 32);
+  std::memcpy(rePub.data(), m2Head + 1, 32);
+  mixHash(h, m2Head, sizeof(m2Head));
 
-  crypto::Bytes32 ee = crypto::x25519(ePriv, rePub);
+  ee = crypto::x25519(ePriv, rePub);
   if (isAllZero32(ee)) { res.error = "invalid server ephemeral key"; return res; }
-  crypto::Bytes32 k{};
   mixKey(ck, ee, k);
 
-  crypto::Bytes12 zeroNonce{};
-  crypto::Bytes16 tag2{};
-  std::memcpy(tag2.data(), m2 + 64, 16);
-  crypto::Bytes32 rsPub{};
-  if (!crypto::chacha20Poly1305Decrypt(k, zeroNonce, h.data(), 32, m2 + 32, 32, tag2, rsPub.data())) {
-    res.error = "crypto handshake: msg2 authentication failed";
+  if (usePake) {
+    crypto::Bytes32 p_s{};
+    if (!conn.recvRawExact(p_s.data(), 32, 4000, keepGoing)) {
+      res.error = "crypto handshake: truncated PAKE msg2";
+      return res;
+    }
+    mixHash(h, p_s.data(), 32);
+    kPake = crypto::x25519(yPriv, p_s);
+    if (isAllZero32(kPake)) { res.error = "invalid server PAKE key"; return res; }
+    mixKey(ck, kPake, k);
+  }
+
+  uint8_t m2Enc[48];
+  if (!conn.recvRawExact(m2Enc, sizeof(m2Enc), 4000, keepGoing)) {
+    res.error = "crypto handshake: truncated msg2 payload";
     return res;
   }
-  mixHash(h, m2 + 32, 48);
+  crypto::Bytes12 zeroNonce{};
+  crypto::Bytes16 tag2{};
+  std::memcpy(tag2.data(), m2Enc + 32, 16);
+  crypto::Bytes32 rsPub{};
+  if (!crypto::chacha20Poly1305Decrypt(k, zeroNonce, h.data(), 32, m2Enc, 32, tag2, rsPub.data())) {
+    res.error = usePake ? "crypto handshake: PIN mismatch or server authentication failed"
+                        : "crypto handshake: msg2 authentication failed";
+    return res;
+  }
+  mixHash(h, m2Enc, sizeof(m2Enc));
+
+  std::string srvKeyHash = crypto::publicKeyHashHex(rsPub);
+  std::string srvShortFp = crypto::publicKeyFingerprint(rsPub);
+  // Verify pinned server identity BEFORE sending client static key in Msg 3!
+  if (!expectedServerKey.empty() && !crypto::matchesPinnedPeer(expectedServerKey, srvKeyHash, srvShortFp)) {
+    res.serverKeyMismatch = true;
+    res.peerPublicKey = rsPub;
+    res.peerKeyHash = srvKeyHash;
+    res.peerFingerprint = srvShortFp;
+    res.error = "server identity key mismatch (expected pinned server key, got FP " + srvShortFp + ")";
+    return res;
+  }
 
   // es = DH(e_c, s_s)
-  crypto::Bytes32 es = crypto::x25519(ePriv, rsPub);
+  es = crypto::x25519(ePriv, rsPub);
   if (isAllZero32(es)) { res.error = "invalid server static key"; return res; }
   mixKey(ck, es, k);
 
-  // Msg 3: enc(clientStaticPub(32) + pinTag(32)) + tag(16) = 80 bytes
-  uint8_t pt3[64];
-  std::memcpy(pt3, localIdentity.pub.data(), 32);
-  crypto::Bytes32 pinTag = crypto::hmacSha256(
-      reinterpret_cast<const uint8_t*>(pairingPin.data()), pairingPin.size(), h.data(), 32);
-  std::memcpy(pt3 + 32, pinTag.data(), 32);
+  // Msg 3: enc_es(clientStaticPub(32)) + tag3s(16) || confirmTag_se_ss(16) = 64 bytes
+  uint8_t m3[64];
+  crypto::Bytes16 tag3s{};
+  crypto::chacha20Poly1305Encrypt(k, zeroNonce, h.data(), 32, localIdentity.pub.data(), 32, m3, tag3s);
+  std::memcpy(m3 + 32, tag3s.data(), 16);
+  mixHash(h, m3, 48);
 
-  uint8_t m3[80];
-  crypto::Bytes16 tag3{};
-  crypto::chacha20Poly1305Encrypt(k, zeroNonce, h.data(), 32, pt3, 64, m3, tag3);
-  std::memcpy(m3 + 64, tag3.data(), 16);
-  mixHash(h, m3, sizeof(m3));
-
-  // se = DH(s_c, e_s), ss = DH(s_c, s_s)
-  crypto::Bytes32 se = crypto::x25519(localIdentity.secret, rePub);
-  crypto::Bytes32 ss = crypto::x25519(localIdentity.secret, rsPub);
+  // se = DH(s_c, e_s), ss = DH(s_c, s_s) — mixed BEFORE Msg 3 confirmation tag!
+  se = crypto::x25519(localIdentity.secret, rePub);
+  ss = crypto::x25519(localIdentity.secret, rsPub);
   if (isAllZero32(se) || isAllZero32(ss)) { res.error = "DH key agreement failed"; return res; }
-  crypto::Bytes32 tmp{};
-  mixKey(ck, se, tmp);
-  mixKey(ck, ss, tmp);
+  mixKey(ck, se, k);
+  mixKey(ck, ss, k);
+
+  crypto::Bytes16 confirmTag{};
+  crypto::chacha20Poly1305Encrypt(k, zeroNonce, h.data(), 32, nullptr, 0, nullptr, confirmTag);
+  std::memcpy(m3 + 48, confirmTag.data(), 16);
+  mixHash(h, confirmTag.data(), 16);
 
   if (!conn.sendRawBytes(m3, sizeof(m3))) {
     res.error = "crypto handshake: send msg3 failed";
     return res;
   }
 
-  crypto::Bytes32 c2s{}, s2c{};
   deriveTrafficKeys(ck, h, c2s, s2c);
-  conn.installCipher(std::make_unique<TransportCipher>(c2s, s2c));
+  if (!conn.installCipher(std::make_unique<TransportCipher>(c2s, s2c))) {
+    res.error = "crypto handshake: cipher installation failed";
+    return res;
+  }
 
   res.ok = true;
   res.encrypted = true;
+  res.pinMatched = usePake;
   res.peerPublicKey = rsPub;
-  res.peerFingerprint = crypto::publicKeyFingerprint(rsPub);
+  res.peerKeyHash = srvKeyHash;
+  res.peerFingerprint = srvShortFp;
   return res;
 }
 
@@ -832,91 +1214,157 @@ HandshakeResult performServerHandshake(TcpConnection& conn,
     res.encrypted = false;
     return res;
   }
-  if (std::memcmp(magic, kEncMagic, 4) != 0) {
-    res.error = "unknown protocol magic";
+  if (std::memcmp(magic, kEncMagicV2, 4) != 0) {
+    res.error = "unknown or outdated protocol magic (upgrade both peers to OSE2)";
+    return res;
+  }
+  if (!localIdentity.valid) {
+    res.error = "crypto handshake: server identity key not initialized";
     return res;
   }
 
-  uint8_t m1[36];
-  std::memcpy(m1, magic, 4);
-  if (!conn.recvRawExact(m1 + 4, 32, 4000, keepGoing)) {
+  uint8_t m1Rest[33];  // cFlags(1) || rePub(32)
+  if (!conn.recvRawExact(m1Rest, sizeof(m1Rest), 4000, keepGoing)) {
     res.error = "crypto handshake: truncated msg1";
     return res;
   }
+  uint8_t cFlags = m1Rest[0];
+  if ((cFlags & ~kFlagPake) != 0) {
+    res.error = "crypto handshake: unsupported msg1 flags";
+    return res;
+  }
+  const bool clientWantsPake = (cFlags & kFlagPake) != 0;
 
-  crypto::Bytes32 ck = crypto::sha256(reinterpret_cast<const uint8_t*>("OpenSynergy_Noise_XX_25519_ChaChaPoly_SHA256"), 44);
+  std::vector<uint8_t> m1;
+  m1.reserve(clientWantsPake ? 85 : 37);
+  m1.insert(m1.end(), magic, magic + 4);
+  m1.insert(m1.end(), m1Rest, m1Rest + sizeof(m1Rest));
+
+  uint8_t sid[16]{};
+  crypto::Bytes32 p_c{};
+  if (clientWantsPake) {
+    uint8_t pakePart[48];
+    if (!conn.recvRawExact(pakePart, sizeof(pakePart), 4000, keepGoing)) {
+      res.error = "crypto handshake: truncated PAKE msg1";
+      return res;
+    }
+    std::memcpy(sid, pakePart, 16);
+    std::memcpy(p_c.data(), pakePart + 16, 32);
+    m1.insert(m1.end(), pakePart, pakePart + sizeof(pakePart));
+  }
+
+  const char proto[] = "OpenSynergy_Noise_XX_CPace_25519_ChaChaPoly_SHA256_v2";
+  crypto::Bytes32 ck = crypto::sha256(reinterpret_cast<const uint8_t*>(proto), sizeof(proto) - 1);
   crypto::Bytes32 h = ck;
-  mixHash(h, m1, sizeof(m1));
+  crypto::Bytes32 ePriv{}, ePub{}, yPriv{}, k{}, ee{}, es{}, se{}, ss{}, kPake{}, c2s{}, s2c{};
+  SecretWiper w1{ck.data(), 32}, w2{ePriv.data(), 32}, w3{yPriv.data(), 32}, w4{k.data(), 32};
+  SecretWiper w5{ee.data(), 32}, w6{es.data(), 32}, w7{se.data(), 32}, w8{ss.data(), 32};
+  SecretWiper w9{kPake.data(), 32}, w10{c2s.data(), 32}, w11{s2c.data(), 32};
+
+  mixHash(h, m1.data(), m1.size());
 
   crypto::Bytes32 rePub{};
-  std::memcpy(rePub.data(), m1 + 4, 32);
+  std::memcpy(rePub.data(), m1Rest + 1, 32);
 
-  crypto::Bytes32 ePriv{}, ePub{};
-  crypto::generateKeyPair(ePriv, ePub);
-  mixHash(h, ePub.data(), 32);
+  if (!crypto::generateKeyPair(ePriv, ePub)) {
+    res.error = "crypto handshake: ephemeral key generation failed";
+    return res;
+  }
 
-  crypto::Bytes32 ee = crypto::x25519(ePriv, rePub);
+  const bool usePake = clientWantsPake && !expectedPin.empty();
+  const uint8_t sFlags = usePake ? kFlagPake : 0;
+
+  std::vector<uint8_t> m2;
+  m2.reserve(usePake ? 113 : 81);
+  m2.push_back(sFlags);
+  m2.insert(m2.end(), ePub.begin(), ePub.end());
+  mixHash(h, m2.data(), 33);
+
+  ee = crypto::x25519(ePriv, rePub);
   if (isAllZero32(ee)) { res.error = "invalid client ephemeral key"; return res; }
-  crypto::Bytes32 k{};
   mixKey(ck, ee, k);
 
-  // Msg 2: ePub(32) + enc(localStaticPub(32)) + tag(16)
-  uint8_t m2[80];
-  std::memcpy(m2, ePub.data(), 32);
+  if (usePake) {
+    if (!crypto::randomBytes(yPriv.data(), 32)) {
+      res.error = "crypto handshake: PAKE RNG failed";
+      return res;
+    }
+    yPriv[0] &= 248;
+    yPriv[31] &= 127;
+    yPriv[31] |= 64;
+    crypto::Bytes32 g = cpaceGenerator(sid, expectedPin);
+    crypto::Bytes32 p_s = crypto::x25519(yPriv, g);
+    crypto::secureZero(g.data(), g.size());
+    kPake = crypto::x25519(yPriv, p_c);
+    if (isAllZero32(p_s) || isAllZero32(kPake)) {
+      res.error = "invalid client PAKE key";
+      return res;
+    }
+    m2.insert(m2.end(), p_s.begin(), p_s.end());
+    mixHash(h, p_s.data(), 32);
+    mixKey(ck, kPake, k);
+  }
+
+  uint8_t m2Enc[48];
   crypto::Bytes12 zeroNonce{};
   crypto::Bytes16 tag2{};
-  crypto::chacha20Poly1305Encrypt(k, zeroNonce, h.data(), 32, localIdentity.pub.data(), 32, m2 + 32, tag2);
-  std::memcpy(m2 + 64, tag2.data(), 16);
-  mixHash(h, m2 + 32, 48);
+  crypto::chacha20Poly1305Encrypt(k, zeroNonce, h.data(), 32, localIdentity.pub.data(), 32, m2Enc, tag2);
+  std::memcpy(m2Enc + 32, tag2.data(), 16);
+  m2.insert(m2.end(), m2Enc, m2Enc + sizeof(m2Enc));
+  mixHash(h, m2Enc, sizeof(m2Enc));
 
-  if (!conn.sendRawBytes(m2, sizeof(m2))) {
+  if (!conn.sendRawBytes(m2.data(), m2.size())) {
     res.error = "crypto handshake: send msg2 failed";
     return res;
   }
 
   // es = DH(s_s, e_c)
-  crypto::Bytes32 es = crypto::x25519(localIdentity.secret, rePub);
+  es = crypto::x25519(localIdentity.secret, rePub);
   if (isAllZero32(es)) { res.error = "DH es failed"; return res; }
   mixKey(ck, es, k);
 
-  // Msg 3: enc(clientStaticPub(32) + pinTag(32)) + tag(16)
-  uint8_t m3[80];
+  // Msg 3: enc_es(clientStaticPub(32)) + tag3s(16) || confirmTag_se_ss(16) = 64 bytes
+  uint8_t m3[64];
   if (!conn.recvRawExact(m3, sizeof(m3), 4000, keepGoing)) {
-    res.error = "crypto handshake: recv msg3 failed";
+    res.error = usePake ? "crypto handshake: client aborted msg3 (PIN mismatch or key rejected)"
+                        : "crypto handshake: recv msg3 failed";
     return res;
   }
-  crypto::Bytes16 tag3{};
-  std::memcpy(tag3.data(), m3 + 64, 16);
-  uint8_t pt3[64];
-  if (!crypto::chacha20Poly1305Decrypt(k, zeroNonce, h.data(), 32, m3, 64, tag3, pt3)) {
-    res.error = "crypto handshake: msg3 authentication failed";
-    return res;
-  }
-  crypto::Bytes32 expectedPinTag = crypto::hmacSha256(
-      reinterpret_cast<const uint8_t*>(expectedPin.data()), expectedPin.size(), h.data(), 32);
-  uint8_t diff = 0;
-  for (int i = 0; i < 32; ++i) diff |= (pt3[32 + i] ^ expectedPinTag[i]);
-  res.pinMatched = (!expectedPin.empty() && diff == 0);
-
-  mixHash(h, m3, sizeof(m3));
-
+  crypto::Bytes16 tag3s{};
+  std::memcpy(tag3s.data(), m3 + 32, 16);
   crypto::Bytes32 rsPub{};
-  std::memcpy(rsPub.data(), pt3, 32);
+  if (!crypto::chacha20Poly1305Decrypt(k, zeroNonce, h.data(), 32, m3, 32, tag3s, rsPub.data())) {
+    res.error = "crypto handshake: msg3 static key authentication failed";
+    return res;
+  }
+  mixHash(h, m3, 48);
 
-  crypto::Bytes32 se = crypto::x25519(ePriv, rsPub);
-  crypto::Bytes32 ss = crypto::x25519(localIdentity.secret, rsPub);
+  // se = DH(e_s, s_c), ss = DH(s_s, s_c) — verify proof-of-possession BEFORE returning ok=true!
+  se = crypto::x25519(ePriv, rsPub);
+  ss = crypto::x25519(localIdentity.secret, rsPub);
   if (isAllZero32(se) || isAllZero32(ss)) { res.error = "invalid client static key"; return res; }
-  crypto::Bytes32 tmp{};
-  mixKey(ck, se, tmp);
-  mixKey(ck, ss, tmp);
+  mixKey(ck, se, k);
+  mixKey(ck, ss, k);
 
-  crypto::Bytes32 c2s{}, s2c{};
+  crypto::Bytes16 confirmTag{};
+  std::memcpy(confirmTag.data(), m3 + 48, 16);
+  if (!crypto::chacha20Poly1305Decrypt(k, zeroNonce, h.data(), 32, nullptr, 0, confirmTag, nullptr)) {
+    res.error = "crypto handshake: client static key proof-of-possession failed";
+    return res;
+  }
+  mixHash(h, confirmTag.data(), 16);
+
   deriveTrafficKeys(ck, h, c2s, s2c);
-  conn.installCipher(std::make_unique<TransportCipher>(s2c, c2s));
+  if (!conn.installCipher(std::make_unique<TransportCipher>(s2c, c2s))) {
+    res.error = "crypto handshake: cipher installation failed";
+    return res;
+  }
 
   res.ok = true;
   res.encrypted = true;
+  res.pinMatched = usePake;
   res.peerPublicKey = rsPub;
+  res.peerKeyHash = crypto::publicKeyHashHex(rsPub);
   res.peerFingerprint = crypto::publicKeyFingerprint(rsPub);
   return res;
 }

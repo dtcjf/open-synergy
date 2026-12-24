@@ -10,7 +10,7 @@
 
 OpenSynergy 是一款轻量级、开源的局域网键鼠共享工具（软件 KVM）。把一套物理键盘鼠标接在主机上，即可用它控制多台 macOS、Windows 与 Linux 电脑：光标移动到共享屏幕边缘时，焦点自动切换到相邻电脑。
 
-本项目是采用 C++17 从零实现的独立项目，复刻 Synergy 风格的核心功能集，不依赖第三方库。当前版本：**0.0.2**。
+本项目是采用 C++17 从零实现的独立项目，复刻 Synergy 风格的核心功能集，不依赖第三方库。当前版本：**0.0.3**。
 
 ## 目录
 
@@ -32,11 +32,11 @@ OpenSynergy 是一款轻量级、开源的局域网键鼠共享工具（软件 K
 
 - **键鼠共享与扩展设备支持** —— 转发鼠标移动、左/右/中键及**侧键（Mouse 4/5 前进后退）**、拖拽、**高精度平滑滚轮（修正 macOS ↔ Windows 水平滚轮方向）**，以及全键盘、**F13–F24、菜单键、多媒体键（音量/静音/播放暂停/切歌）与 Unicode 字符回退**。
 - **跨平台效率增强与全局快捷键** —— 支持按被控机独立配置 **Ctrl ↔ Cmd 互换（macOS ↔ Windows 无缝复制粘贴）**、垂直/水平滚轮翻转、指针速度倍率（`0.25x`–`4.0x`）；提供**死角保护（Dead Corners）**、**边缘切换延迟**、**按住 Alt/Ctrl 切屏**、**双击边缘切屏**，以及主机全局快捷键（`ScrollLock` 锁定屏幕、`Ctrl+Alt+Esc` 紧急回主机、`Ctrl+Alt+1..9` / 方向键直切屏幕）。
-- **端到端加密与零配置局域网发现** —— 内置零依赖 **Noise_XX（X25519 + ChaCha20-Poly1305 + SHA-256/HKDF）端到端加密**与持久化设备指纹，支持 **6 位 PIN 配对 / TOFU 信任列表**及主机端**新设备一键批准加入**；支持 **UDP 局域网自动发现**与 DHCP IP 变化自动追踪。
+- **端到端加密与零配置局域网发现** —— 内置零依赖 **OSE2（Noise_XX + CPace-X25519 PAKE + ChaCha20-Poly1305 + SHA-256/HKDF）端到端加密**，支持客户端 256 位 TOFU 服务端公钥钉扎、**6 位 PIN 配对 / 信任列表（带按 IP 防爆破限流）**及主机端**新设备指纹校验一键批准**；支持基于真实子网广播的 **UDP 局域网自动发现**与 DHCP IP 变化自动追踪。
 - **流式零内存放大剪贴板与跨机文件拖拽** —— 文本、图片（支持图文共存）及大文件直接从磁盘流式分块传输（峰值内存仅约 2 MB，32 位 Windows 7 也可稳定传输数百 MB 文件）；支持按类型过滤、传输进度与取消、可选**按需延迟拉取（Lazy）**模式，以及**跨机文件拖拽**。
 - **多显示器与视觉辅助** —— 支持 macOS / Windows（`MOUSEEVENTF_VIRTUALDESK`）/ Linux（XRandR）多显示器虚拟桌面与热插拔分辨率实时同步、切入自动唤醒黑屏、切屏光环视觉提示，以及崩溃安全的 Windows 主机光标隐藏。
 - **常驻托盘、开机自启与双语界面** —— macOS 顶部状态栏与 Windows 系统托盘常驻、关闭隐藏到托盘、登录开机自启、打开软件自动共享、中英双语（`zh-CN` / `en-US`）实时切换、日志时间戳分级与导出。
-- **Windows 锁屏与 UAC 服务** —— 可选 `LocalSystem` 后台服务，支持锁屏、登录界面及 UAC 弹窗下继续控制（含 GUI 一键启停与卸载），并在登录后自动重新附着桌面以恢复剪贴板同步。
+- **Windows 锁屏与 UAC 服务** —— 可选安全加固的 `LocalSystem` 后台服务，支持锁屏、登录界面及 UAC 弹窗下继续控制（含 GUI 异步启停与卸载），自动将服务二进制与身份密钥隔离至仅 SYSTEM/管理员可写的 `%ProgramData%\OpenSynergy\` 目录，并通过活动用户令牌模拟将剪贴板/拖拽文件写入当前用户私有 `%LOCALAPPDATA%\Temp`。
 - **跨平台支持** —— 支持 macOS（Apple Silicon 及 Universal `arm64+x86_64`）、Windows 7 SP1 x86、Windows 10/11 x64 与 Linux（X11/XTest/XRandR/XFixes CLI）。
 
 ## 支持的平台
@@ -46,7 +46,7 @@ OpenSynergy 是一款轻量级、开源的局域网键鼠共享工具（软件 K
 | macOS 11+ | arm64 / Universal (`arm64+x86_64`) | 原生 `.app`（含菜单栏常驻与 `.icns` 图标）；`CGEventTap` 捕获、`CGEvent` 注入、多显示器支持；需要「辅助功能」权限 |
 | Windows 7 SP1 | 32 位 (x86) | 低级钩子（`WH_KEYBOARD_LL` / `WH_MOUSE_LL`）捕获、`SendInput`（含 `MOUSEEVENTF_VIRTUALDESK` 多屏）注入；静态 CRT，含 ComCtl32 v6 清单与系统托盘 |
 | Windows 10 / 11 | 64 位 (x64) | 同一套代码；UCRT 随系统自带 |
-| Linux | x86_64 / arm64 | X11（`XTest` / `XRandR` / `XFixes`）CLI 后端（安装 `xclip` 时支持剪贴板；无 X11 开发库时自动回退为 `null` 测试后端） |
+| Linux | x86_64 / arm64 | X11（`XTest` / `XRandR` / `XFixes`）CLI 后端，采用事件驱动 `XFixes` 剪贴板监听（经安全 `xclip` 支持 `TARGETS` 文本/PNG/BMP/文件；无 X11 开发库时自动回退为 `null` 测试后端） |
 
 macOS、Windows 与 Linux（X11 CLI）均支持主机和被控机两种角色。
 
@@ -80,11 +80,11 @@ open build/OpenSynergy.app
 生成签名发布包与压缩包：
 
 ```sh
-./scripts/package-macos.sh              # dist/OpenSynergy-0.0.2-macOS-arm64.zip
-UNIVERSAL=1 ./scripts/package-macos.sh  # dist/OpenSynergy-0.0.2-macOS-universal.zip
+./scripts/package-macos.sh              # dist/OpenSynergy-0.0.3-macOS-<arch>.zip
+UNIVERSAL=1 ./scripts/package-macos.sh  # dist/OpenSynergy-0.0.3-macOS-universal.zip
 ```
 
-脚本会执行构建与测试、对 `build/OpenSynergy.app` 做 ad-hoc 签名并复制到 `dist/OpenSynergy.app`；支持通过 `VERSION=<version>` 覆盖版本号（默认 `0.0.2`）。
+脚本会执行构建与测试、对 `OpenSynergy.app` 做 ad-hoc 签名并复制到 `dist/OpenSynergy.app`；支持通过 `VERSION=<version>` 覆盖版本号（默认 `0.0.3`）。
 
 ### Linux（X11 CLI）
 
@@ -133,13 +133,13 @@ macOS：`brew install mingw-w64 cmake nsis zip`。在 Debian/Ubuntu 上，构建
 
 脚本工作内容：
 
-- **`build-windows-cross.sh`（Win7 x86）** 使用 `cmake/mingw-i686-win7.cmake` 配置（`_WIN32_WINNT=0x0601`、子系统版本 6.1、静态链接 `libgcc`/`libstdc++`/`libwinpthread`、使用系统 `msvcrt.dll` CRT）。打包前会审计 PE 头：x86 机器类型、子系统版本 6.1、无 `api-ms-win-*` / VC++ / libstdc++ / libwinpthread 导入。产物：
-  - `dist/OpenSynergy-0.0.2-win7-x86-setup.exe` —— NSIS MUI2 安装包（管理员安装、开始菜单及可选桌面快捷方式、可选放行 Windows 防火墙 TCP 24800 / UDP 24801、卸载项）
-  - `dist/OpenSynergy-0.0.2-win32-portable.zip` —— 免安装版
+- **`build-windows-cross.sh`（Win7 x86）** 使用 `cmake/mingw-i686-win7.cmake` 配置（`_WIN32_WINNT=0x0601`、子系统版本 6.1、静态链接 `libgcc`/`libstdc++`/`libwinpthread`、使用系统 `msvcrt.dll` CRT）。打包前会审计 PE 头：x86 机器类型、子系统版本 6.1、无 `api-ms-win-*` / VC++ / libstdc++ / libwinpthread 导入。（注：macOS Homebrew `mingw-w64` 固定链接 UCRT，正式 Win7 SP1 安装包请在 Debian/Ubuntu CI 或 Visual Studio 2019 下构建。）产物：
+  - `dist/OpenSynergy-0.0.3-win7-x86-setup.exe` —— NSIS MUI2 安装包（管理员安装、开始菜单及可选桌面快捷方式、可选放行 Windows 防火墙 TCP 24800 / UDP 24801、卸载项）
+  - `dist/OpenSynergy-0.0.3-win32-portable.zip` —— 免安装版
 - **`build-windows-cross-x64.sh`（Win10/11 x64）** 使用 `cmake/mingw-x86_64-win10.cmake` 配置，静态链接 `libgcc`/`libstdc++`/`libwinpthread`，子系统版本 6.1。PE 审计：x86_64、子系统 6.1、无 `VCRUNTIME` / `MSVCP` / libstdc++ / libwinpthread 导入（允许 UCRT `api-ms-win-crt-*` 导入，Windows 10/11 自带）。产物：
-  - `dist/OpenSynergy-0.0.2-win10-x64-setup.exe` —— NSIS MUI2 安装包（安装到 `Program Files\OpenSynergy`，使用 64 位注册表视图；检测到旧的 32 位 Win7 版会先静默卸载）
-  - `dist/OpenSynergy-0.0.2-win64-portable.zip` —— 免安装版
-- 两个脚本都支持 `VERSION=<version>`（默认 `0.0.2`）与 `SKIP_PACKAGE=1`（跳过 NSIS/zip 打包），并打印安装包的 SHA-256 校验值。
+  - `dist/OpenSynergy-0.0.3-win10-x64-setup.exe` —— NSIS MUI2 安装包（安装到 `Program Files\OpenSynergy`，使用 64 位注册表视图；检测到旧的 32 位 Win7 版会先静默卸载）
+  - `dist/OpenSynergy-0.0.3-win64-portable.zip` —— 免安装版
+- 两个脚本都支持 `VERSION=<version>`（默认 `0.0.3`）与 `SKIP_PACKAGE=1`（跳过 NSIS/zip 打包），并打印安装包的 SHA-256 校验值。
 
 如果不使用封装脚本，也可手动交叉配置：
 
@@ -173,7 +173,7 @@ PE 审计不是运行验证 —— 发布前请在真实的 Windows 7 SP1 x86 �
 
 ### 快速上手（GUI）
 
-GUI 现已支持**中英双语（`zh-CN` / `en-US`）**：默认自动跟随系统语言，也可通过菜单「**连接配置 → 界面语言 / Language**」实时切换。
+GUI 现已支持**中英双语（`zh-CN` / `en-US`）**：默认自动跟随系统语言，可在**主窗口**右上角语言下拉框、**连接与高级配置**窗口、顶部菜单「**连接配置 → 界面语言 / Language**」或**状态栏/系统托盘**菜单中随时切换，全部窗口与菜单即时生效并自动保存（无需重启）。
 
 首次运行前：
 
@@ -224,7 +224,7 @@ GUI 现已支持**中英双语（`zh-CN` / `en-US`）**：默认自动跟随系�
 - **流式零内存放大：** 文本、图片（PNG；Windows 侧写入 `CF_DIB` + PNG，且支持图文共存）以及文件和文件夹直接从磁盘流式分块传输（峰值内存约 2 MB，32 位 Windows 7 也可稳定传输数百 MB 大文件）。
 - **按类型过滤与传输控制：** 可分别开关文字（`clipSyncText`）、图片（`clipSyncImage`）和文件（`clipSyncFiles`）；支持查看实时传输进度并随时取消。
 - **可选按需延迟拉取（Lazy）：** 开启 `clipLazy=1` 后，超过 `clipLazyThresholdKB`（默认 `512` KB）的内容会先通告元数据，按需触发后再拉取。
-- **接收文件落盘：** 写入系统临时目录下的 `OpenSynergy-Clipboard/`（仅保留最近两次），随后以文件形式放入剪贴板，直接「粘贴」即可。
+- **接收文件落盘：** 写入当前用户私有目录（macOS/Linux 为 `$XDG_RUNTIME_DIR` 或 `~/.cache/OpenSynergy-Clipboard/` 且权限 `0700`；Windows 含 `LocalSystem` 锁屏服务模式均通过活动用户令牌写入该用户私有的 `%LOCALAPPDATA%\Temp\OpenSynergy-Clipboard`，仅保留最近两次），随后以文件形式放入剪贴板，直接「粘贴」即可。
 - **跨机文件拖拽（`dragDrop=1`）：** 按住鼠标左键将文件拖过亮绿色共享边缘，即可直接流式传输到目标机。
 - **大小上限：** 单次上限默认 100 MB（`clipboardMaxMB`，最大 `1024`）。剪贴板与拖拽采用有界低优先级分块，不影响键鼠低延迟。
 - macOS 读取「桌面/文稿/下载」中的文件时，系统可能弹出文件访问授权，请允许。
@@ -238,7 +238,8 @@ Windows 将锁屏、开机登录界面与 UAC 弹窗隔离在 `WinSta0\Winlogon`
    - 安装的 Windows 服务名为 `OpenSynergy`（`LocalSystem`、开机自启）。
    - 服务运行在 Session 0，会自动将工作进程 `open-synergy-cli.exe --service-worker` 以 `SYSTEM` 身份启动到当前活跃交互会话（`WTSGetActiveConsoleSessionId`）。
    - 输入捕获与注入线程通过 `OpenInputDesktop` + `SetThreadDesktop` 自动跟随 `Default` ↔ `Winlogon` 桌面切换；锁屏桌面会跳过剪贴板同步以防泄露，登录后剪贴板工作线程会自动重新附着到活跃的 `Default` 桌面。
-   - 配置文件以 UTF-8 安全方式复制到 `%ProgramData%\OpenSynergy\open-synergy.conf`（支持中文用户名及开机未登录状态），运行日志写入 `%ProgramData%\OpenSynergy\service.log`。
+   - 服务二进制（`open-synergy-cli.exe`）、配置文件（`open-synergy.conf`）与身份私钥（`identity.key`）会自动隔离复制到仅 `SYSTEM`/`Administrators` 可写 ACL 的 `%ProgramData%\OpenSynergy\` 目录（拒绝符号链接/重解析点），运行日志写入 `%ProgramData%\OpenSynergy\service.log`。
+   - 服务模式下收到的剪贴板与拖拽文件通过 `WTSQueryUserToken` 模拟写入当前登录用户的私有 `%LOCALAPPDATA%\Temp`，不再使用公共目录 `C:\Users\Public`。
 3. 修改配置后，请先停止再重新启动服务（「服务 → 停止锁屏后台服务」→「启动锁屏后台服务」）以应用新配置。
 4. 也可以在管理员命令行中执行相同操作：
 
@@ -278,12 +279,13 @@ open-synergy-cli --backend null --role client --name ClientA \
 | `--listen-host <ip>` | 监听地址（主机角色，默认 `0.0.0.0`） |
 | `--backend real\|null` | 输入后端（`null` 表示不捕获/不注入真实输入，用于测试） |
 | `--no-clipboard` | 关闭剪贴板同步（文字/图片/文件） |
-| `--no-encryption` | 关闭 Noise_XX 端到端加密（明文调试模式） |
+| `--no-encryption` | 关闭 OSE2/Noise_XX 端到端加密（明文调试模式） |
 | `--require-pairing` | 启用 PIN 配对或信任指纹验证 |
 | `--pin <6-digits>` | 配对 PIN（主机期望 PIN / 客户端连接 PIN） |
 | `--no-discovery` | 关闭 UDP 局域网自动发现 |
 | `--dead-corner <px>` | 屏幕四角防误触死区像素（默认 `32`） |
 | `--switch-delay <ms>` | 边缘停留切屏延迟（毫秒） |
+| `--language auto\|zh\|en` | 写入配置文件的界面语言偏好（`auto`、`zh` 或 `en`） |
 | `--client <name>=<x>,<y>,<w>,<h>@<ip>[:<port>]` | 在布局中添加或更新一台被控机 |
 | `--demo` | 合成鼠标/键盘事件（null 后端集成演示） |
 | `--install-service` / `--uninstall-service` / `--start-service` / `--stop-service` / `--restart-service` | 仅 Windows：管理锁屏后台服务（需管理员权限） |
@@ -351,7 +353,7 @@ invertScrollH=0
 mouseScale=1
 
 [trusted]
-WinPC=A1B2:C3D4:E5F6:7890
+"WinPC"=a1b2c3d4e5f67890a1b2c3d4e5f67890a1b2c3d4e5f67890a1b2c3d4e5f67890
 ```
 
 | 键 | 含义 |
@@ -371,7 +373,7 @@ WinPC=A1B2:C3D4:E5F6:7890
 | `encryption`、`requirePairing`、`pairingPin`、`identityKeyPath` | Noise_XX 端到端加密（默认 `1`）、配对模式、6 位 PIN、自定义身份密钥路径 |
 | `discovery`、`discoveryPort` | UDP 局域网自动发现开关（默认 `1`）及端口（默认 `24801`） |
 | `[screen "<name>"]` | 屏幕矩形（`x`、`y`、`w`、`h`、`ip`、`port`、`host=1\|0`）及单机项 `swapCmdCtrl`、`invertScrollV`、`invertScrollH`、`mouseScale`（`0.25`–`4.0`） |
-| `[trusted]` | TOFU 已信任对端指纹列表（`<对端名称>=<指纹>`） |
+| `[trusted]` | 引号转义的 TOFU 256 位 SHA-256 公钥哈希表（`"<对端名称>"=<64位十六进制>`，向下兼容读取旧版短指纹） |
 
 ## 架构
 
@@ -397,7 +399,7 @@ packaging/        NSIS MUI2 安装包、Windows VERSIONINFO 资源、ComCtl32 v6
 
 - **统一键码映射：** 线协议以 USB HID 用法码为标准键码（`src/core/KeyMap.cpp`），并配合 Unicode 码点回退（`KeyUnicode`），让 macOS 虚拟键码、Windows 扫描码与 Linux X11 KeySym 准确互译。
 - **虚拟桌面坐标：** 鼠标使用目标屏幕虚拟桌面空间（覆盖该机全部显示器）中的绝对像素坐标，不受两端鼠标加速设置影响。
-- **加密传输层：** TCP 建立后先执行 Noise_XX 风格认证握手（X25519 + ChaCha20-Poly1305 + SHA-256/HKDF），后续所有帧均经单调 64 位 nonce 的 AEAD 分组加密传输。
+- **加密传输层（`OSE2`）：** TCP 建立后执行 Noise_XX + CPace-X25519 PAKE 认证握手（X25519 + Elligator2 + ChaCha20-Poly1305 + SHA-256/HKDF），客户端在发送 Msg 3 前验证已钉扎的 256 位服务端公钥哈希，服务端在返回前校验基于 `(se, ss)` 的客户端私钥持有权确认标签，后续帧全部经单调 64 位 nonce 的 AEAD 分组加密传输。
 - **单状态机引擎：** `Engine`（`src/core/Engine.cpp`）唯一持有切换状态机、全局快捷键、多屏几何热更新及流式剪贴板/拖拽工作线程（`src/core/EngineClipboard.cpp`）；被控机为无状态注入端。
 
 ## 测试
@@ -409,18 +411,18 @@ ctest --test-dir build --output-on-failure     # 通过 CTest 运行同样的测
 
 Linux：`ctest --test-dir build-linux --output-on-failure`。MSVC：`ctest --test-dir build-win -C Release --output-on-failure`。交叉编译产物同样包含 `build-win-cross/synergy-tests.exe` 与 `build-win-cross-x64/synergy-tests.exe`。
 
-测试套件覆盖（`tests/test_main.cpp`）：
+测试套件覆盖（`tests/test_main.cpp`，已在 Debug ASan+UBSan、ThreadSanitizer 及 Release 下全量验证）：
 
-- 帧编解码与增量 `FrameParser`（分片喂入、游标压缩、坏数据拒收）
-- 密码学 RFC 标准测试向量（FIPS 180-4 SHA-256、RFC 2104 HMAC-SHA256、RFC 5869 HKDF、RFC 7748 X25519、RFC 8439 ChaCha20-Poly1305）与 Noise_XX 加密握手
-- UDP 局域网发现广播帧编解码
-- 布局相邻判定、多机磁吸与缩放防重叠
-- 跨平台 HID 与 X11 键码映射
-- UTF-8 原子配置往返（含单机调优项与 `[trusted]` 信任列表）
-- 双引擎加密回环集成测试（跨屏切换、死角保护、全局快捷键、Ctrl↔Cmd 互换、滚轮反转、Unicode 按键、切回释放、新设备一键批准）
-- 流式剪贴板（`OSCB`）、按需延迟拉取、路径净化、文件落盘、防回环，以及跨机文件拖拽
-- 共享 `GuiModel` 画布计算与双语 `I18n`
-- 非阻塞 TCP 连接取消响应速度
+- 帧编解码与增量 `FrameParser`（分片喂入、缓冲上限、UTF-8 码点安全截断、坏数据拒收）
+- 密码学 RFC 标准测试向量（FIPS 180-4 SHA-256、RFC 2104 HMAC-SHA256、RFC 5869 HKDF、RFC 7748 X25519、RFC 8439 ChaCha20-Poly1305）、Elligator2 CPace-X25519 交换律、`0600` 私钥持久化与 `"OSE2"` 实时握手安全测试（PIN 验证、MITM 公钥错配拦截、伪造 Msg 3 拒收）
+- UDP 局域网发现广播帧校验与并发启停/探测测试
+- 多邻居同侧按光标坐标穿越、L 型屏幕子图缩放平移、多机磁吸与防重叠
+- 跨平台 HID、Windows NumLock 扩展扫描码与 Linux X11 level-0 小键盘键码映射
+- UTF-8 原子配置往返、INI 注入防御、UTF-8 BOM、未知段隔离及 `NaN`/`Inf` 容错
+- 双引擎加密回环集成与 TSan 高并发压力测试（跨屏切换、死角保护、主机修饰键连发不卡键、全局快捷键、Ctrl↔Cmd 互换、滚轮反转、客户端服务端公钥 TOFU 钉扎、指纹校验一键批准）
+- 流式剪贴板（`OSCB`）安全与 I/O（32 位溢出与 OOM DoS 防御、分片序号校验、严格哈希校验、文件读错中止不填零、半成品目录清理、快速复制切回不丢、空手不误触发拖拽、按需延迟拉取与跨机拖拽）
+- 共享 `GuiModel` 画布计算、双语 `I18n` 与并发 `Logger::setSink(nullptr)` 无 UAF 回归测试
+- 非阻塞 TCP 连接与握手途中取消响应速度
 
 ## 已知限制
 
@@ -432,9 +434,15 @@ Linux：`ctest --test-dir build-linux --output-on-failure`。MSVC：`ctest --tes
 
 ## 安全说明
 
-自 **0.0.2** 起，OpenSynergy 默认启用**零依赖端到端加密（Noise_XX：X25519 密钥交换 + ChaCha20-Poly1305 AEAD 认证加密 + SHA-256/HKDF 持久化指纹）**，保护键鼠输入与剪贴板/文件传输免受局域网窃听与篡改。建议在共享网络环境中同时开启「PIN 配对 / 信任验证」模式（`requirePairing=1` / `--require-pairing`），并通过设备指纹确认对方身份。调试排错或兼容 v0.0.1 时，可通过配置 `encryption=0` 或 CLI `--no-encryption` 退回明文模式。
+自 **0.0.3** 起，OpenSynergy 默认启用加固的 **`OSE2`** 端到端加密传输（**Noise_XX + CPace-X25519 PAKE + ChaCha20-Poly1305 AEAD + 客户端 256 位 SHA-256 TOFU 服务端公钥钉扎**），保护键鼠输入与剪贴板/文件传输免受局域网窃听、篡改与主动中间人攻击：
+
+- **升级提示：** `OSE2` 取代了 v0.0.2 的旧版 `OSE1` 握手，彻底阻断主动 MITM 对 6 位 PIN 的离线暴力枚举并强化客户端私钥持有权校验。加密模式下请确保主机与被控机同步升级至 **0.0.3**（调试排错时仍可通过 `encryption=0` 或 `--no-encryption` 退回明文模式）。
+- **配对与防爆破：** 建议在共享网络中开启「PIN 配对 / 信任验证」（`requirePairing=1` / `--require-pairing`），配合主机端按 IP 认证限流与指纹确认一键批准。
+- **系统级隔离：** 身份密钥与 POSIX 配置以 `0600` 原子写入；POSIX 剪贴板落盘目录为当前用户私有 `0700`；Windows `LocalSystem` 锁屏服务从 ACL 锁紧的 `%ProgramData%\OpenSynergy\bin\` 运行并将接收文件写入活动用户私有 `%LOCALAPPDATA%\Temp`。
 
 ## 路线图
+
+已在 **0.0.3** 完成：全仓库 P0~P2 安全、并发与稳定性彻底修复 —— `OSE2` 加密握手升级（CPace-X25519 PAKE + 严格 Msg 3 确认 + 256 位 TOFU 服务端公钥钉扎）、Windows `LocalSystem` 锁屏服务二进制/配置/临时目录安全隔离与 GDI+ 防劫持、Linux `XFixes` 事件驱动剪贴板与安全 `fork/execvp("xclip")` 全 `TARGETS` 支持、X25519 UB 修复、光标过渡串行化与主机修饰键连发防卡键、多邻居与 L 型布局引擎、macOS/Windows GUI 线程安全与双语实时切换完善、NSIS x64 升级卸载与 MSVC 清单冲突修复，以及 ASan/UBSan/TSan 全套自动化回归门禁（224 项断言）。
 
 已在 **0.0.2** 完成：Noise_XX 端到端加密与 PIN/TOFU 配对、UDP 局域网自动发现与一键批准、多显示器虚拟桌面与热分辨率同步、Ctrl↔Cmd 互换与单机调优、死角保护与边缘延迟/修饰键/双击切屏、全局快捷键、菜单栏/系统托盘与开机自启、流式零内存放大剪贴板与按需拉取、跨机文件拖拽、Linux X11 CLI 后端、macOS Universal 通用包、双语界面、应用与托盘图标设计及 GitHub Actions CI。
 

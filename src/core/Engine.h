@@ -13,6 +13,7 @@
 #include <mutex>
 #include <set>
 #include <thread>
+#include <utility>
 #include <vector>
 
 namespace osyn {
@@ -21,7 +22,8 @@ namespace osyn {
 struct PendingClientRequest {
   std::string name;
   std::string ip;
-  std::string fingerprint;
+  std::string fingerprint;  // Display short fingerprint (AAAA:BBBB:CCCC:DDDD)
+  std::string keyHash;      // Full 64-hex SHA-256 public key hash (when encrypted)
   int screenW = 1920;
   int screenH = 1080;
   bool unknownScreen = true;
@@ -54,10 +56,10 @@ class Engine {
   bool isRemoteActive() const { return remoteActive_.load(std::memory_order_acquire); }
   bool isScreenLocked() const { return screenLocked_.load(std::memory_order_acquire); }
   void setScreenLocked(bool locked);
-  int boundPort() const { return listener_ ? listener_->boundPort() : cfg_.port; }
+  int boundPort() const { return boundPort_.load(std::memory_order_acquire); }
   bool connected() const;
   bool connectionEncrypted() const;
-  std::string localFingerprint() const { return identity_.fingerprint(); }
+  std::string localFingerprint() const;
   std::string activePairingPin() const;
   std::string peerFingerprint(const std::string& clientName = "") const;
 
@@ -67,6 +69,14 @@ class Engine {
   std::pair<int, int> localCursorTarget() const;
   std::vector<ScreenRect> screensSnapshot() const;
   void updateScreens(const std::vector<ScreenRect>& screens);
+
+  // Thread-safe snapshots and live option updates (safe to call while Engine is running).
+  std::map<std::string, std::string> trustedPeersSnapshot() const;
+  LiveEngineOptions liveOptionsSnapshot() const;
+  void updateLiveOptions(const LiveEngineOptions& opts);
+  std::pair<std::string, int> connectedServerEndpoint() const;
+  void resetHostHeldKeys();
+  void recenterRemoteParkIfActive();
 
   // Live runtime controls (P1/P2):
   void switchToScreen(const std::string& name);
@@ -81,9 +91,11 @@ class Engine {
   std::vector<DiscoveredServer> discoveredServers() const;
   void refreshDiscovery();
   std::vector<PendingClientRequest> pendingClientRequests() const;
-  bool approvePendingClient(const std::string& name, bool trustKey = true);
+  bool approvePendingClient(const std::string& name, bool trustKey = true,
+                            const std::string& expectedFingerprint = "");
   void rejectPendingClient(const std::string& name);
 
+  // Only safe to access when Engine is stopped (or for read-only immutable fields like role/backend).
   AppConfig& config() { return cfg_; }
   const AppConfig& config() const { return cfg_; }
   NullInjector* nullInjector() { return dynamic_cast<NullInjector*>(injector_.get()); }
@@ -104,6 +116,7 @@ class Engine {
     std::string name;
     std::string ip;
     std::string fingerprint;
+    std::string keyHash;
     bool encrypted = false;
     int64_t lastSeenMs = 0;
   };
@@ -116,6 +129,7 @@ class Engine {
   struct TransitionAction {
     TransitionKind kind = TransitionKind::None;
     int x = 0, y = 0;
+    uint64_t seq = 0;
   };
   struct ClipEvent {
     enum Kind {
@@ -128,6 +142,7 @@ class Engine {
       PullOffer,
       ClientConnected,
       ClientGone,
+      CheckDragFiles,
       DragFiles,
     } kind = Deliver;
     std::string name;
@@ -151,6 +166,7 @@ class Engine {
   bool dispatchClientFrame(const Frame& f, ClipStreamDecoder& streamDec, ClipStreamDecoder& dragDec);
   bool sendTo(const std::string& screenName, MsgType t, const std::vector<uint8_t>& payload);
   void broadcast(MsgType t, const std::vector<uint8_t>& payload);
+  TransitionAction makeTransitionLocked(TransitionKind kind, int x, int y);
   void switchToClientLocked(const std::string& name, int virtualX, int virtualY, TransitionAction& act);
   void switchToHostLocked(Direction exitDir, int virtualX, int virtualY, TransitionAction& act);
   bool applyRemoteDeltaLocked(int dx, int dy, bool warpEachMove, TransitionAction& act);
@@ -161,6 +177,8 @@ class Engine {
   bool checkEdgeGuardsLocked(const ScreenRect& host, int x, int y, Direction dir);
   void sendLocalGeometry(const std::shared_ptr<TcpConnection>& conn);
   void handleScreenGeometryFrame(const Frame& f, const std::string& clientName);
+  bool isIpRateLimited(const std::string& ip);
+  void recordIpAuthFailure(const std::string& ip);
 
   // Clipboard & Drag-Drop sync (EngineClipboard.cpp).
   void clipboardLoop();
@@ -173,9 +191,11 @@ class Engine {
   bool sendDragDropFiles(const std::shared_ptr<TcpConnection>& conn, const std::vector<std::string>& paths,
                          const std::string& peerName, int dropX, int dropY);
   void updateClipProgress(bool active, bool sending, const std::string& peer,
-                          const std::string& summary, uint64_t done, uint64_t total);
+                          const std::string& summary, uint64_t done, uint64_t total,
+                          uint32_t transferId = 0);
   size_t clipMaxBytes() const;
 
+  std::mutex lifecycleMu_;
   AppConfig cfg_;
   crypto::KeyPair identity_;
   std::string runtimePin_;
@@ -194,6 +214,7 @@ class Engine {
   uint32_t clipNextId_ = 0;  // clipboard worker thread only
   mutable std::mutex clipProgressMu_;
   ClipTransferProgress clipProgress_;
+  uint64_t activeClipProgressKey_ = 0;
   PendingClipOffer pendingOffer_;
 
   std::atomic<bool> running_{false};
@@ -201,11 +222,16 @@ class Engine {
   std::atomic<bool> permissionOk_{true};
   std::atomic<bool> remoteActive_{false};
   std::atomic<bool> screenLocked_{false};
+  std::atomic<int> boundPort_{24800};
   std::shared_ptr<TcpConnection> listener_;
   std::shared_ptr<TcpConnection> serverConn_;  // client role
   std::string serverFingerprint_;
   bool serverEncrypted_ = false;
   mutable std::mutex serverConnMu_;
+
+  std::mutex transitionMu_;
+  uint64_t appliedTransitionSeq_ = 0;
+  std::atomic<uint64_t> latestTransitionSeq_{0};
 
   std::thread acceptThread_, netThread_, heartbeatThread_;
   std::vector<ClientWorker> clientWorkers_;
@@ -215,12 +241,18 @@ class Engine {
   std::map<std::string, ClientInfo> clients_;  // server role, by screen name
   mutable std::mutex pendingMu_;
   std::map<std::string, PendingClientRequest> pendingClients_;
+  std::mutex authFailMu_;
+  std::map<std::string, std::deque<int64_t>> authFailures_;
 
   mutable std::mutex stateMu_;
+  LiveEngineOptions liveOpts_;
+  uint64_t transitionSeq_ = 0;
   std::string active_;                        // server role: "" = host, else client screen name
   int virtualX_ = 0, virtualY_ = 0;           // server role: cursor pos in layout coords
   double scaleFracX_ = 0.0, scaleFracY_ = 0.0;// fractional delta accumulator for mouseScale
   std::set<uint16_t> hostHeldKeys_;           // physical keys currently held on host (for hotkeys/mod guards)
+  std::set<uint16_t> hostOriginKeys_;         // keys held on host before switching to client (never swallow UP)
+  bool hostLeftBtnDown_ = false;              // primary mouse button held on host (for drag-drop detection)
   std::map<uint16_t, uint16_t> pressedKeys_;  // physical HID -> remapped HID sent to active client
   std::set<int> pressedButtons_;
   int64_t lastFrameMs_ = 0;                   // client role: last frame received from server
@@ -232,7 +264,7 @@ class Engine {
   Direction doubleTapDir_ = Direction::None;
   int64_t doubleTapFirstMs_ = 0;
   bool doubleTapLeftEdge_ = false;
-  // Last reported client virtual geometry (to detect hot monitor/resolution changes)
+  // Last reported virtual geometry (to detect hot monitor/resolution changes; guarded by stateMu_)
   MonitorRect lastReportedBounds_{0, 0, 0, 0, true};
   size_t lastReportedMonCount_ = 0;
 };

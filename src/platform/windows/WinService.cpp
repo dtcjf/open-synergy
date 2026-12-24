@@ -6,18 +6,17 @@
 //   to Administrator) cannot call SendInput, SetCursorPos, or install input
 //   hooks on Winlogon.
 //
-// How this works (same architecture as Synergy/Barrier/Deskflow):
-//   1. A Windows Service ("OpenSynergy") runs in Session 0 as LocalSystem.
-//   2. The service duplicates its own SYSTEM token, sets TokenSessionId to
-//      WTSGetActiveConsoleSessionId(), and launches:
-//        open-synergy-cli.exe --service-worker --config <path> --stop-event <ev>
-//      inside the active interactive session.
-//   3. Inside that worker process, WinPlatform automatically attaches its input
-//      thread (and capture hook thread) to whichever desktop is active
-//      (Default <-> Winlogon <-> Screen-saver) via OpenInputDesktop +
-//      SetThreadDesktop, so mouse/keyboard control keeps working while locked.
-//   4. When the active console session changes or the service stops, the
-//      service signals the stop event and cleans up / respawns the worker.
+// Security hardening:
+//   - %ProgramData%\OpenSynergy and %ProgramData%\OpenSynergy\bin are created
+//     with an explicit protected DACL (SYSTEM & Administrators full control,
+//     Users read-only) and reject NTFS reparse points / symlinks.
+//   - Installing the service copies open-synergy-cli.exe into the ACL-locked
+//     %ProgramData%\OpenSynergy\bin\ directory and rewrites identityKeyPath to
+//     %ProgramData%\OpenSynergy\identity.key so LocalSystem never executes or
+//     writes through user-writable directories.
+//   - Spawned session workers drop unneeded high-impact token privileges
+//     (SeTcbPrivilege, SeAssignPrimaryTokenPrivilege, SeIncreaseQuotaPrivilege)
+//     and receive properly CommandLineToArgvW-escaped arguments.
 //
 // Compatible with Windows 7 SP1 x86 (uses only Win2k/XP/Vista+ APIs).
 #ifndef UNICODE
@@ -27,14 +26,22 @@
 #define _UNICODE
 #endif
 #include "WinService.h"
+#include "Config.h"
 #include "Logger.h"
 #include <windows.h>
+#include <sddl.h>
 #include <shellapi.h>
+#include <climits>
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <fstream>
 #include <mutex>
 #include <string>
+
+#ifndef SE_PRIVILEGE_REMOVED
+#define SE_PRIVILEGE_REMOVED 0x00000004L
+#endif
 
 namespace osyn {
 namespace {
@@ -46,8 +53,11 @@ constexpr const wchar_t* kServiceDesc =
 constexpr const wchar_t* kRegKey = L"Software\\OpenSynergy";
 constexpr const wchar_t* kRegConfigVal = L"ConfigPath";
 
+// Protected DACL: SYSTEM full, Builtin Administrators full, Builtin Users read-only.
+constexpr const wchar_t* kProtectedDirSddl = L"D:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)(A;OICI;FR;;;BU)";
+
 std::wstring utf8ToWide(const std::string& s) {
-  if (s.empty()) return L"";
+  if (s.empty() || s.size() > size_t(INT_MAX)) return L"";
   int need = MultiByteToWideChar(CP_UTF8, 0, s.data(), int(s.size()), nullptr, 0);
   if (need <= 0) return L"";
   std::wstring out(size_t(need), L'\0');
@@ -56,7 +66,7 @@ std::wstring utf8ToWide(const std::string& s) {
 }
 
 std::string wideToUtf8(const std::wstring& w) {
-  if (w.empty()) return "";
+  if (w.empty() || w.size() > size_t(INT_MAX)) return "";
   int need = WideCharToMultiByte(CP_UTF8, 0, w.data(), int(w.size()), nullptr, 0, nullptr, nullptr);
   if (need <= 0) return "";
   std::string out(size_t(need), '\0');
@@ -65,9 +75,18 @@ std::string wideToUtf8(const std::wstring& w) {
 }
 
 std::wstring getSelfExePath() {
-  wchar_t buf[MAX_PATH] = {};
-  DWORD n = GetModuleFileNameW(nullptr, buf, MAX_PATH);
-  return (n > 0 && n < MAX_PATH) ? std::wstring(buf, n) : std::wstring();
+  DWORD cap = 512;
+  while (cap <= 32768) {
+    std::wstring buf(cap, L'\0');
+    DWORD n = GetModuleFileNameW(nullptr, &buf[0], cap);
+    if (n == 0) return L"";
+    if (n < cap - 1) {
+      buf.resize(n);
+      return buf;
+    }
+    cap *= 2;
+  }
+  return L"";
 }
 
 std::wstring dirOf(const std::wstring& p) {
@@ -75,13 +94,20 @@ std::wstring dirOf(const std::wstring& p) {
   return pos == std::wstring::npos ? L"" : p.substr(0, pos);
 }
 
-std::wstring programDataDir() {
-  wchar_t buf[MAX_PATH] = {};
-  DWORD n = GetEnvironmentVariableW(L"ProgramData", buf, MAX_PATH);
-  std::wstring base = (n > 0 && n < MAX_PATH) ? std::wstring(buf, n) : L"C:\\ProgramData";
-  std::wstring dir = base + L"\\OpenSynergy";
-  CreateDirectoryW(dir.c_str(), nullptr);
-  return dir;
+std::wstring fullNormalizedPath(const std::wstring& p) {
+  if (p.empty()) return L"";
+  DWORD need = GetFullPathNameW(p.c_str(), 0, nullptr, nullptr);
+  if (need == 0 || need > 32768) return p;
+  std::wstring out(need, L'\0');
+  DWORD got = GetFullPathNameW(p.c_str(), need, &out[0], nullptr);
+  if (got == 0 || got >= need) return p;
+  out.resize(got);
+  return out;
+}
+
+bool isReparsePoint(const std::wstring& path) {
+  DWORD attr = GetFileAttributesW(path.c_str());
+  return (attr != INVALID_FILE_ATTRIBUTES) && ((attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0);
 }
 
 std::string winErrStr(const char* prefix, DWORD err) {
@@ -90,7 +116,89 @@ std::string winErrStr(const char* prefix, DWORD err) {
   return buf;
 }
 
-// ---- Global service state ----
+bool ensureProtectedDir(const std::wstring& dir, std::string* errOut = nullptr) {
+  if (isReparsePoint(dir)) {
+    if (errOut) *errOut = "refusing to use directory symlink/reparse point";
+    return false;
+  }
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          kProtectedDirSddl, SDDL_REVISION_1, &sd, nullptr)) {
+    if (errOut) *errOut = winErrStr("ConvertStringSecurityDescriptor failed", GetLastError());
+    return false;
+  }
+  SECURITY_ATTRIBUTES sa{};
+  sa.nLength = sizeof(sa);
+  sa.lpSecurityDescriptor = sd;
+  sa.bInheritHandle = FALSE;
+
+  BOOL created = CreateDirectoryW(dir.c_str(), &sa);
+  DWORD createErr = GetLastError();
+  bool ok = true;
+  if (!created) {
+    if (createErr == ERROR_ALREADY_EXISTS) {
+      DWORD attr = GetFileAttributesW(dir.c_str());
+      if (attr == INVALID_FILE_ATTRIBUTES || (attr & FILE_ATTRIBUTE_DIRECTORY) == 0 ||
+          (attr & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+        if (errOut) *errOut = "protected directory path is invalid or a symlink";
+        ok = false;
+      } else {
+        // Harden ACL on pre-existing directory (best-effort when non-admin, strict when admin).
+        SetFileSecurityW(dir.c_str(),
+                         DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION, sd);
+      }
+    } else {
+      if (errOut) *errOut = winErrStr("CreateDirectory failed", createErr);
+      ok = false;
+    }
+  }
+  LocalFree(sd);
+  if (ok && isReparsePoint(dir)) {
+    if (errOut) *errOut = "directory became a reparse point";
+    return false;
+  }
+  return ok;
+}
+
+std::wstring programDataBase() {
+  wchar_t buf[MAX_PATH] = {};
+  DWORD n = GetEnvironmentVariableW(L"ProgramData", buf, MAX_PATH);
+  return (n > 0 && n < MAX_PATH) ? std::wstring(buf, n) : L"C:\\ProgramData";
+}
+
+std::wstring programDataDir() {
+  std::wstring dir = programDataBase() + L"\\OpenSynergy";
+  ensureProtectedDir(dir);
+  return dir;
+}
+
+// Escape one command-line argument according to Windows CommandLineToArgvW rules.
+std::wstring quoteWinArg(const std::wstring& arg) {
+  std::wstring out;
+  out.push_back(L'"');
+  size_t backslashes = 0;
+  for (wchar_t c : arg) {
+    if (c == L'\\') {
+      ++backslashes;
+    } else if (c == L'"') {
+      out.append(backslashes * 2 + 1, L'\\');
+      out.push_back(L'"');
+      backslashes = 0;
+    } else {
+      if (backslashes > 0) {
+        out.append(backslashes, L'\\');
+        backslashes = 0;
+      }
+      out.push_back(c);
+    }
+  }
+  if (backslashes > 0) out.append(backslashes * 2, L'\\');
+  out.push_back(L'"');
+  return out;
+}
+
+// ---- Global service state (protected by g_svcMu) ----
+std::mutex g_svcMu;
 SERVICE_STATUS_HANDLE g_statusHandle = nullptr;
 SERVICE_STATUS g_serviceStatus{};
 HANDLE g_svcStopEvent = nullptr;
@@ -98,11 +206,12 @@ HANDLE g_sessionChangeEvent = nullptr;
 
 void reportStatus(DWORD state, DWORD win32Exit = NO_ERROR, DWORD waitHint = 0) {
   static DWORD checkPoint = 1;
+  std::lock_guard<std::mutex> lk(g_svcMu);
   g_serviceStatus.dwServiceType = SERVICE_WIN32_OWN_PROCESS;
   g_serviceStatus.dwCurrentState = state;
   g_serviceStatus.dwWin32ExitCode = win32Exit;
   g_serviceStatus.dwWaitHint = waitHint;
-  if (state == SERVICE_START_PENDING) {
+  if (state == SERVICE_START_PENDING || state == SERVICE_STOP_PENDING || state == SERVICE_STOPPED) {
     g_serviceStatus.dwControlsAccepted = 0;
   } else {
     g_serviceStatus.dwControlsAccepted =
@@ -119,14 +228,17 @@ void reportStatus(DWORD state, DWORD win32Exit = NO_ERROR, DWORD waitHint = 0) {
 DWORD WINAPI serviceCtrlHandler(DWORD ctrl, DWORD eventType, LPVOID /*eventData*/, LPVOID /*ctx*/) {
   switch (ctrl) {
     case SERVICE_CONTROL_STOP:
-    case SERVICE_CONTROL_SHUTDOWN:
+    case SERVICE_CONTROL_SHUTDOWN: {
       reportStatus(SERVICE_STOP_PENDING, NO_ERROR, 5000);
+      std::lock_guard<std::mutex> lk(g_svcMu);
       if (g_svcStopEvent) SetEvent(g_svcStopEvent);
       return NO_ERROR;
+    }
     case SERVICE_CONTROL_SESSIONCHANGE:
       if (eventType == WTS_CONSOLE_CONNECT || eventType == WTS_CONSOLE_DISCONNECT ||
           eventType == WTS_SESSION_LOGON || eventType == WTS_SESSION_LOGOFF ||
           eventType == WTS_SESSION_LOCK || eventType == WTS_SESSION_UNLOCK) {
+        std::lock_guard<std::mutex> lk(g_svcMu);
         if (g_sessionChangeEvent) SetEvent(g_sessionChangeEvent);
       }
       return NO_ERROR;
@@ -137,13 +249,13 @@ DWORD WINAPI serviceCtrlHandler(DWORD ctrl, DWORD eventType, LPVOID /*eventData*
   }
 }
 
-void enablePrivilege(HANDLE tok, const wchar_t* name) {
+void setPrivilegeAttr(HANDLE tok, const wchar_t* name, DWORD attrs) {
   LUID luid{};
   if (!LookupPrivilegeValueW(nullptr, name, &luid)) return;
   TOKEN_PRIVILEGES tp{};
   tp.PrivilegeCount = 1;
   tp.Privileges[0].Luid = luid;
-  tp.Privileges[0].Attributes = SE_PRIVILEGE_ENABLED;
+  tp.Privileges[0].Attributes = attrs;
   AdjustTokenPrivileges(tok, FALSE, &tp, sizeof(tp), nullptr, nullptr);
 }
 
@@ -162,9 +274,9 @@ bool spawnWorkerInSession(DWORD sessionId,
     OSYN_LOGE(winErrStr("OpenProcessToken failed", GetLastError()));
     return false;
   }
-  enablePrivilege(selfTok, SE_TCB_NAME);
-  enablePrivilege(selfTok, SE_ASSIGNPRIMARYTOKEN_NAME);
-  enablePrivilege(selfTok, SE_INCREASE_QUOTA_NAME);
+  setPrivilegeAttr(selfTok, SE_TCB_NAME, SE_PRIVILEGE_ENABLED);
+  setPrivilegeAttr(selfTok, SE_ASSIGNPRIMARYTOKEN_NAME, SE_PRIVILEGE_ENABLED);
+  setPrivilegeAttr(selfTok, SE_INCREASE_QUOTA_NAME, SE_PRIVILEGE_ENABLED);
 
   HANDLE workerTok = nullptr;
   BOOL dupOk = DuplicateTokenEx(selfTok, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation,
@@ -181,10 +293,15 @@ bool spawnWorkerInSession(DWORD sessionId,
     return false;
   }
 
+  // Drop high-impact privileges not needed by the input/clipboard session worker.
+  setPrivilegeAttr(workerTok, SE_TCB_NAME, SE_PRIVILEGE_REMOVED);
+  setPrivilegeAttr(workerTok, SE_ASSIGNPRIMARYTOKEN_NAME, SE_PRIVILEGE_REMOVED);
+  setPrivilegeAttr(workerTok, SE_INCREASE_QUOTA_NAME, SE_PRIVILEGE_REMOVED);
+
   std::wstring workDir = dirOf(exePath);
-  std::wstring cmd = L"\"" + exePath + L"\" --service-worker --stop-event \"" + stopEventName + L"\"";
+  std::wstring cmd = quoteWinArg(exePath) + L" --service-worker --stop-event " + quoteWinArg(stopEventName);
   if (!configPathUtf8.empty()) {
-    cmd += L" --config \"" + utf8ToWide(configPathUtf8) + L"\"";
+    cmd += L" --config " + quoteWinArg(utf8ToWide(configPathUtf8));
   }
 
   // Try WinSta0\Default first; if unavailable (e.g. early boot pre-logon), try Winlogon.
@@ -233,15 +350,26 @@ void stopWorker(HANDLE& proc, HANDLE& stopEv) {
 
 VOID WINAPI serviceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
   setupServiceFileLogging("service");
-  g_statusHandle = RegisterServiceCtrlHandlerExW(kServiceName, serviceCtrlHandler, nullptr);
+  {
+    std::lock_guard<std::mutex> lk(g_svcMu);
+    g_statusHandle = RegisterServiceCtrlHandlerExW(kServiceName, serviceCtrlHandler, nullptr);
+  }
   if (!g_statusHandle) return;
   reportStatus(SERVICE_START_PENDING, NO_ERROR, 3000);
 
-  g_svcStopEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-  g_sessionChangeEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
-  if (!g_svcStopEvent || !g_sessionChangeEvent) {
-    reportStatus(SERVICE_STOPPED, GetLastError());
+  HANDLE stopEv = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+  HANDLE sessEv = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+  if (!stopEv || !sessEv) {
+    DWORD e = GetLastError();
+    if (stopEv) CloseHandle(stopEv);
+    if (sessEv) CloseHandle(sessEv);
+    reportStatus(SERVICE_STOPPED, e);
     return;
+  }
+  {
+    std::lock_guard<std::mutex> lk(g_svcMu);
+    g_svcStopEvent = stopEv;
+    g_sessionChangeEvent = sessEv;
   }
 
   std::wstring exePath = getSelfExePath();
@@ -253,7 +381,7 @@ VOID WINAPI serviceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
   DWORD workerSession = 0xFFFFFFFFu;
   DWORD seq = 0;
 
-  while (WaitForSingleObject(g_svcStopEvent, 0) != WAIT_OBJECT_0) {
+  while (WaitForSingleObject(stopEv, 0) != WAIT_OBJECT_0) {
     DWORD activeSession = WTSGetActiveConsoleSessionId();
 
     // Check whether existing worker exited on its own.
@@ -261,7 +389,7 @@ VOID WINAPI serviceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
       OSYN_LOGW("service worker exited; restarting soon");
       stopWorker(workerProc, workerStopEv);
       workerSession = 0xFFFFFFFFu;
-      if (WaitForSingleObject(g_svcStopEvent, 1000) == WAIT_OBJECT_0) break;
+      if (WaitForSingleObject(stopEv, 1000) == WAIT_OBJECT_0) break;
     }
 
     // Session changed (logout, login, fast user switching).
@@ -281,6 +409,7 @@ VOID WINAPI serviceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
                     static_cast<unsigned long>(++seq));
       HANDLE ev = CreateEventW(nullptr, TRUE, FALSE, evName);
       if (ev) {
+        if (GetLastError() == ERROR_ALREADY_EXISTS) ResetEvent(ev);
         PROCESS_INFORMATION pi{};
         std::string cfgPath = loadServiceConfigPath();
         if (spawnWorkerInSession(activeSession, exePath, cfgPath, evName, pi)) {
@@ -290,7 +419,7 @@ VOID WINAPI serviceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
           workerSession = activeSession;
         } else {
           CloseHandle(ev);
-          if (WaitForSingleObject(g_svcStopEvent, 2000) == WAIT_OBJECT_0) break;
+          if (WaitForSingleObject(stopEv, 2000) == WAIT_OBJECT_0) break;
         }
       }
     }
@@ -298,19 +427,24 @@ VOID WINAPI serviceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
     // Wait for stop, session change, worker exit, or periodic poll (2s).
     HANDLE waits[3];
     DWORD nWaits = 0;
-    waits[nWaits++] = g_svcStopEvent;
-    waits[nWaits++] = g_sessionChangeEvent;
+    waits[nWaits++] = stopEv;
+    waits[nWaits++] = sessEv;
     if (workerProc) waits[nWaits++] = workerProc;
     WaitForMultipleObjects(nWaits, waits, FALSE, 2000);
   }
 
   OSYN_LOGI("OpenSynergy service stopping");
   stopWorker(workerProc, workerStopEv);
-  CloseHandle(g_sessionChangeEvent);
-  CloseHandle(g_svcStopEvent);
-  g_sessionChangeEvent = nullptr;
-  g_svcStopEvent = nullptr;
+
+  // Detach global pointers under lock, report SERVICE_STOPPED, and THEN close handles.
+  {
+    std::lock_guard<std::mutex> lk(g_svcMu);
+    g_sessionChangeEvent = nullptr;
+    g_svcStopEvent = nullptr;
+  }
   reportStatus(SERVICE_STOPPED, NO_ERROR);
+  CloseHandle(sessEv);
+  CloseHandle(stopEv);
 }
 
 bool waitForServiceState(SC_HANDLE svc, DWORD desired, int timeoutMs) {
@@ -352,26 +486,35 @@ bool stopServiceHandle(SC_HANDLE svc, std::string& err) {
 
 void setupServiceFileLogging(const char* tag) {
   static std::mutex mu;
-  std::wstring logPath = programDataDir() + L"\\service.log";
+  std::wstring dir = programDataDir();
+  std::wstring logPath = dir + L"\\service.log";
   std::string tagStr = tag ? tag : "svc";
   Logger::instance().setSink([logPath, tagStr](const std::string& line) {
     std::lock_guard<std::mutex> lk(mu);
+    if (isReparsePoint(logPath)) return;
     // Rotate roughly above 1 MB.
     WIN32_FILE_ATTRIBUTE_DATA fad{};
-    std::ios::openmode mode = std::ios::app;
+    bool truncate = false;
     if (GetFileAttributesExW(logPath.c_str(), GetFileExInfoStandard, &fad)) {
+      if ((fad.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) return;
       if (fad.nFileSizeHigh > 0 || fad.nFileSizeLow > 1024 * 1024) {
-        mode = std::ios::trunc;
+        truncate = true;
       }
     }
     HANDLE f = CreateFileW(logPath.c_str(),
-                           (mode == std::ios::trunc) ? GENERIC_WRITE : FILE_APPEND_DATA,
+                           truncate ? GENERIC_WRITE : FILE_APPEND_DATA,
                            FILE_SHARE_READ | FILE_SHARE_WRITE,
                            nullptr,
-                           (mode == std::ios::trunc) ? CREATE_ALWAYS : OPEN_ALWAYS,
-                           FILE_ATTRIBUTE_NORMAL,
+                           truncate ? CREATE_ALWAYS : OPEN_ALWAYS,
+                           FILE_ATTRIBUTE_NORMAL | FILE_FLAG_OPEN_REPARSE_POINT,
                            nullptr);
     if (f == INVALID_HANDLE_VALUE) return;
+    BY_HANDLE_FILE_INFORMATION bhfi{};
+    if (!GetFileInformationByHandle(f, &bhfi) ||
+        (bhfi.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0) {
+      CloseHandle(f);
+      return;
+    }
     SYSTEMTIME st{};
     GetLocalTime(&st);
     char hdr[64];
@@ -441,21 +584,17 @@ ServiceState queryWindowsServiceState() {
 bool installWindowsService(const std::string& cliExePathUtf8,
                            const std::string& configPathUtf8,
                            std::string& err) {
-  std::wstring exeW = cliExePathUtf8.empty() ? getSelfExePath() : utf8ToWide(cliExePathUtf8);
-  if (exeW.empty()) {
+  std::wstring srcExeW = cliExePathUtf8.empty() ? getSelfExePath() : utf8ToWide(cliExePathUtf8);
+  if (srcExeW.empty()) {
     err = "cannot determine CLI executable path";
     return false;
   }
-  if (!configPathUtf8.empty()) {
-    // Copy config into %ProgramData%\OpenSynergy\open-synergy.conf (pure ASCII
-    // path readable by LocalSystem even before logon or with non-ASCII usernames).
-    std::wstring srcW = utf8ToWide(configPathUtf8);
-    std::wstring dstW = programDataDir() + L"\\open-synergy.conf";
-    std::string finalCfg = configPathUtf8;
-    if (CopyFileW(srcW.c_str(), dstW.c_str(), FALSE)) {
-      finalCfg = wideToUtf8(dstW);
-    }
-    if (!saveServiceConfigPath(finalCfg, err)) return false;
+
+  // 1. Create ACL-locked %ProgramData%\OpenSynergy and %ProgramData%\OpenSynergy\bin.
+  std::wstring progDir = programDataBase() + L"\\OpenSynergy";
+  std::wstring binDir = progDir + L"\\bin";
+  if (!ensureProtectedDir(progDir, &err) || !ensureProtectedDir(binDir, &err)) {
+    return false;
   }
 
   SC_HANDLE scm = OpenSCManagerW(nullptr, nullptr, SC_MANAGER_ALL_ACCESS);
@@ -464,12 +603,89 @@ bool installWindowsService(const std::string& cliExePathUtf8,
     return false;
   }
 
-  std::wstring binPath = L"\"" + exeW + L"\" --service";
+  // 2. If the service already exists, stop it first so we can safely update the protected binary.
   SC_HANDLE svc = OpenServiceW(scm, kServiceName, SERVICE_ALL_ACCESS);
   if (svc) {
-    // Stop first so the updated binary path/config takes effect cleanly.
     std::string stopErr;
-    stopServiceHandle(svc, stopErr);
+    if (!stopServiceHandle(svc, stopErr)) {
+      err = "failed to stop existing service before upgrade: " + stopErr;
+      CloseServiceHandle(svc);
+      CloseServiceHandle(scm);
+      return false;
+    }
+  }
+
+  // 3. Copy CLI executable into ACL-locked %ProgramData%\OpenSynergy\bin\open-synergy-cli.exe
+  //    so LocalSystem never executes a binary from a user-writable directory (e.g. Downloads).
+  std::wstring dstExeW = binDir + L"\\open-synergy-cli.exe";
+  if (isReparsePoint(dstExeW)) {
+    err = "refusing to overwrite symlink at protected service binary path";
+    if (svc) CloseServiceHandle(svc);
+    CloseServiceHandle(scm);
+    return false;
+  }
+  std::wstring normSrc = fullNormalizedPath(srcExeW);
+  std::wstring normDst = fullNormalizedPath(dstExeW);
+  if (_wcsicmp(normSrc.c_str(), normDst.c_str()) != 0) {
+    if (!CopyFileW(srcExeW.c_str(), dstExeW.c_str(), FALSE)) {
+      err = winErrStr("failed to copy CLI binary to protected ProgramData\\OpenSynergy\\bin", GetLastError());
+      if (svc) CloseServiceHandle(svc);
+      CloseServiceHandle(scm);
+      return false;
+    }
+  }
+
+  // 4. Copy & sanitize service config into %ProgramData%\OpenSynergy\open-synergy.conf and
+  //    rewrite identityKeyPath to %ProgramData%\OpenSynergy\identity.key.
+  if (!configPathUtf8.empty()) {
+    std::wstring dstCfgW = progDir + L"\\open-synergy.conf";
+    std::wstring dstKeyW = progDir + L"\\identity.key";
+    if (isReparsePoint(dstCfgW) || isReparsePoint(dstKeyW)) {
+      err = "refusing to overwrite symlink in ProgramData\\OpenSynergy";
+      if (svc) CloseServiceHandle(svc);
+      CloseServiceHandle(scm);
+      return false;
+    }
+    AppConfig cfg;
+    std::string loadErr;
+    if (!loadConfig(configPathUtf8, cfg, loadErr)) {
+      err = "failed to read source config for service: " + loadErr;
+      if (svc) CloseServiceHandle(svc);
+      CloseServiceHandle(scm);
+      return false;
+    }
+    // Preserve existing identity key when migrating into protected ProgramData directory.
+    if (!cfg.identityKeyPath.empty()) {
+      std::wstring srcKeyW = utf8ToWide(cfg.identityKeyPath);
+      std::wstring normSrcKey = fullNormalizedPath(srcKeyW);
+      std::wstring normDstKey = fullNormalizedPath(dstKeyW);
+      if (!srcKeyW.empty() && _wcsicmp(normSrcKey.c_str(), normDstKey.c_str()) != 0 &&
+          !isReparsePoint(srcKeyW)) {
+        DWORD attr = GetFileAttributesW(srcKeyW.c_str());
+        if (attr != INVALID_FILE_ATTRIBUTES && (attr & FILE_ATTRIBUTE_DIRECTORY) == 0) {
+          CopyFileW(srcKeyW.c_str(), dstKeyW.c_str(), FALSE);
+        }
+      }
+    }
+    std::string dstCfgUtf8 = wideToUtf8(dstCfgW);
+    cfg.identityKeyPath = wideToUtf8(dstKeyW);
+    std::string saveErr;
+    if (!saveConfig(dstCfgUtf8, cfg, saveErr)) {
+      err = "failed to write protected service config: " + saveErr;
+      if (svc) CloseServiceHandle(svc);
+      CloseServiceHandle(scm);
+      return false;
+    }
+    if (!saveServiceConfigPath(dstCfgUtf8, err)) {
+      if (svc) CloseServiceHandle(svc);
+      CloseServiceHandle(scm);
+      return false;
+    }
+  }
+
+  // 5. Create or reconfigure the Windows Service to run from the protected binary path.
+  std::wstring binPath = quoteWinArg(dstExeW) + L" --service";
+  if (svc) {
     if (!ChangeServiceConfigW(svc, SERVICE_WIN32_OWN_PROCESS, SERVICE_AUTO_START,
                               SERVICE_ERROR_NORMAL, binPath.c_str(),
                               nullptr, nullptr, nullptr,
@@ -519,9 +735,13 @@ bool installWindowsService(const std::string& cliExePathUtf8,
       return false;
     }
   }
-  waitForServiceState(svc, SERVICE_RUNNING, 7000);
+  bool reachedRunning = waitForServiceState(svc, SERVICE_RUNNING, 7000);
   CloseServiceHandle(svc);
   CloseServiceHandle(scm);
+  if (!reachedRunning) {
+    err = "service did not reach RUNNING state within 7s (check ProgramData\\OpenSynergy\\service.log)";
+    return false;
+  }
   return true;
 }
 
@@ -540,7 +760,9 @@ bool uninstallWindowsService(std::string& err) {
     return false;
   }
   std::string stopErr;
-  stopServiceHandle(svc, stopErr);
+  if (!stopServiceHandle(svc, stopErr)) {
+    OSYN_LOGW("uninstall stop warning: " + stopErr);
+  }
   bool ok = DeleteService(svc) != FALSE;
   if (!ok) {
     DWORD e = GetLastError();
@@ -568,8 +790,9 @@ bool startWindowsService(std::string& err) {
   if (!ok && GetLastError() == ERROR_SERVICE_ALREADY_RUNNING) ok = true;
   if (!ok) {
     err = winErrStr("StartService failed", GetLastError());
-  } else {
-    waitForServiceState(svc, SERVICE_RUNNING, 7000);
+  } else if (!waitForServiceState(svc, SERVICE_RUNNING, 7000)) {
+    err = "service did not reach RUNNING state in time";
+    ok = false;
   }
   CloseServiceHandle(svc);
   CloseServiceHandle(scm);
@@ -632,9 +855,19 @@ bool runElevatedCli(const std::string& cliExePathUtf8,
     return false;
   }
   if (!sei.hProcess) return true;
-  WaitForSingleObject(sei.hProcess, 15000);
+  DWORD w = WaitForSingleObject(sei.hProcess, 15000);
+  if (w == WAIT_TIMEOUT) {
+    CloseHandle(sei.hProcess);
+    err = "timed out waiting for elevated service command";
+    return false;
+  }
   DWORD code = 1;
-  GetExitCodeProcess(sei.hProcess, &code);
+  if (!GetExitCodeProcess(sei.hProcess, &code)) {
+    DWORD e = GetLastError();
+    CloseHandle(sei.hProcess);
+    err = winErrStr("GetExitCodeProcess failed", e);
+    return false;
+  }
   CloseHandle(sei.hProcess);
   if (code != 0) {
     err = "service command exited with code " + std::to_string(code);
