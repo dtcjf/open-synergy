@@ -10,7 +10,7 @@
 
 OpenSynergy is a lightweight, open-source keyboard and mouse sharing tool (software KVM) for local networks. Connect a physical keyboard and mouse to one host computer and control multiple macOS, Windows, and Linux computers with it: move the pointer to a shared screen edge and focus switches to the adjacent computer.
 
-It is an independent, from-scratch C++17 implementation of a Synergy-style core feature set, with zero third-party dependencies. Current version: **0.0.4**.
+It is an independent, from-scratch C++17 implementation of a Synergy-style core feature set, with zero third-party dependencies. Current version: **0.0.5**.
 
 ## Contents
 
@@ -35,7 +35,7 @@ It is an independent, from-scratch C++17 implementation of a Synergy-style core 
 - **Zero-dependency End-to-End Encryption & LAN Auto-Discovery** — built-in **OSE2 (Noise_XX + CPace-X25519 PAKE + ChaCha20-Poly1305 + SHA-256/HKDF)** encryption with persistent 256-bit TOFU server key pinning, optional **6-digit PIN pairing / trusted peers** (with per-IP brute-force rate limiting), and **one-click host approval banner** for incoming clients; **UDP LAN auto-discovery** with real subnet broadcast and automatic DHCP IP tracking.
 - **Zero-RAM-amplification streaming clipboard & cross-machine Drag-and-Drop** — text, images (coexisting with text), and files/folders stream directly between disk and socket (~2 MB peak memory even on 32-bit Windows 7); per-type filters, live transfer progress/cancel, optional **Lazy (metadata-first)** pull mode, and **cross-machine file drag-and-drop**.
 - **Multi-monitor & visual polish** — full multi-monitor virtual desktop support on macOS, Windows (`MOUSEEVENTF_VIRTUALDESK`), and Linux (XRandR) with hot resolution/monitor sync, Wake-on-Enter, visual switch-cue overlay, and crash-safe Windows host cursor hiding.
-- **Menu bar / system tray, autostart & bilingual UI** — macOS Menu Bar & Windows System Tray with close-to-tray, launch at login, auto-start sharing, live `zh-CN` / `en-US` language switching, timestamped leveled logging, and log export.
+- **Unified cross-platform desktop UI, tray & bilingual support** — single-window utility workspace shared across macOS (AppKit, native Light/Dark mode & SF Symbols) and Windows (modern flat Win32 cards, custom sidebar & segmented tabs) with left sidebar navigation (**Overview**, **Screens & Devices**, **Settings**, **Logs**, **Help & Guide**), persistent top action bar (**Save Config** + unsaved indicator + **Start/Stop Sharing**), unified **Service / View / Tools / Help** menus & keyboard shortcuts (`Cmd/Ctrl+1..5`, `Cmd/Ctrl+R`, `Cmd/Ctrl+S`), Menu Bar / System Tray with close-to-tray, launch at login, auto-start sharing, live `zh-CN` / `en-US` language switching, and timestamped leveled log export.
 - **Windows lock-screen & UAC support** — default-on hardened `LocalSystem` background service (`windowsService=1`, with `TokenUIAccess=1`, live GUI status & log streaming, and foreground fallback on UAC cancel) keeps Windows controllable on lock screens (`Win+L`), login screens, and UAC prompts, isolating its binary and identity key under ACL-locked `%ProgramData%\OpenSynergy\` and staging received clipboard/drag files into the active console user's private `%LOCALAPPDATA%\Temp`.
 - **Cross-platform targets** — macOS (`arm64` & Universal `arm64+x86_64`), Windows 7 SP1 x86, Windows 10/11 x64, and Linux (X11/XTest/XRandR/XFixes CLI).
 
@@ -80,11 +80,11 @@ Build outputs: `build/OpenSynergy.app` (GUI), `build/open-synergy-cli` (CLI), an
 To build, test, ad-hoc sign, and archive the release bundle:
 
 ```sh
-./scripts/package-macos.sh              # dist/OpenSynergy-0.0.4-macOS-<arch>.zip
-UNIVERSAL=1 ./scripts/package-macos.sh  # dist/OpenSynergy-0.0.4-macOS-universal.zip
+./scripts/package-macos.sh              # dist/OpenSynergy-0.0.5-macOS-<arch>.zip
+UNIVERSAL=1 ./scripts/package-macos.sh  # dist/OpenSynergy-0.0.5-macOS-universal.zip
 ```
 
-Both modes also copy the signed bundle to `dist/OpenSynergy.app` and accept `VERSION=<version>` (default `0.0.4`).
+Both modes also copy the signed bundle to `dist/OpenSynergy.app` and accept `VERSION=<version>` (default `0.0.5`).
 
 ### Linux (X11 CLI)
 
@@ -134,12 +134,12 @@ On macOS: `brew install mingw-w64 cmake nsis zip`. On Debian/Ubuntu the build sc
 What the scripts do:
 
 - **`build-windows-cross.sh` (Win7 x86)** configures with `cmake/mingw-i686-win7.cmake` (`_WIN32_WINNT=0x0601`, subsystem version 6.1, static `libgcc`/`libstdc++`/`libwinpthread`, system `msvcrt.dll` CRT). Before packaging it audits the PE headers: x86 machine, subsystem 6.1, and no `api-ms-win-*` / VC++ / libstdc++ / libwinpthread imports. (Note: macOS Homebrew `mingw-w64` links UCRT; build official Win7 SP1 packages on Debian/Ubuntu CI or Visual Studio 2019.) Outputs:
-  - `dist/OpenSynergy-0.0.4-win7-x86-setup.exe` — NSIS MUI2 installer (admin install, Start Menu & optional Desktop shortcuts, optional Windows Firewall rules for TCP 24800 / UDP 24801, uninstall entry)
-  - `dist/OpenSynergy-0.0.4-win32-portable.zip` — portable build
+  - `dist/OpenSynergy-0.0.5-win7-x86-setup.exe` — NSIS MUI2 installer (admin install, Start Menu & optional Desktop shortcuts, optional Windows Firewall rules for TCP 24800 / UDP 24801, uninstall entry)
+  - `dist/OpenSynergy-0.0.5-win32-portable.zip` — portable build
 - **`build-windows-cross-x64.sh` (Win10/11 x64)** configures with `cmake/mingw-x86_64-win10.cmake`, static `libgcc`/`libstdc++`/`libwinpthread`, subsystem version 6.1. PE audit: x86_64, subsystem 6.1, no `VCRUNTIME` / `MSVCP` / libstdc++ / libwinpthread imports (UCRT `api-ms-win-crt-*` imports are allowed; Windows 10/11 ship them). Outputs:
-  - `dist/OpenSynergy-0.0.4-win10-x64-setup.exe` — NSIS MUI2 installer (installs to `Program Files\OpenSynergy`, 64-bit registry view; silently removes an old 32-bit Win7 install first)
-  - `dist/OpenSynergy-0.0.4-win64-portable.zip` — portable build
-- Both scripts accept `VERSION=<version>` (default `0.0.4`) and `SKIP_PACKAGE=1` (skip NSIS/zip) and print SHA-256 checksums of the packages.
+  - `dist/OpenSynergy-0.0.5-win10-x64-setup.exe` — NSIS MUI2 installer (installs to `Program Files\OpenSynergy`, 64-bit registry view; silently removes an old 32-bit Win7 install first)
+  - `dist/OpenSynergy-0.0.5-win64-portable.zip` — portable build
+- Both scripts accept `VERSION=<version>` (default `0.0.5`) and `SKIP_PACKAGE=1` (skip NSIS/zip) and print SHA-256 checksums of the packages.
 
 Manual cross-configure if you prefer not to use the wrapper scripts:
 
@@ -173,32 +173,34 @@ Build `open-synergy-cli` from source (see [Linux (X11 CLI)](#linux-x11-cli)) and
 
 ### Quick start (GUI)
 
-The GUI is **bilingual (`zh-CN` / `en-US`)**: it auto-detects your system language and can be switched **live (without restart, auto-saved)** from the **Main Window** language selector, the **Connection & Advanced Settings** window, the **Config → Language** menu (**连接配置 → 界面语言 / Language**), or the **Menu Bar / System Tray** menu.
+OpenSynergy uses a **unified single-window desktop workspace** on both macOS and Windows with five sidebar views — **Overview** (`Cmd/Ctrl+1`), **Screens & Devices** (`Cmd/Ctrl+2`), **Settings** (`Cmd/Ctrl+3`), **Logs** (`Cmd/Ctrl+4`), and **Help & Guide** (`Cmd/Ctrl+5`) — plus a persistent top-right **Save Config** & **Start / Stop Sharing** bar and unified **Service / View / Tools / Help** menus.
+
+The GUI is **bilingual (`zh-CN` / `en-US`)**: it auto-detects your system language and can be switched **live (without restart, auto-saved)** from **Overview → Quick Controls**, **Settings → General & System**, the **View → Language** menu (**视图 → 界面语言 / Language**), or the **Menu Bar / System Tray** menu.
 
 Before the first run:
 
-- **macOS (both host and client):** OpenSynergy needs the Accessibility permission for both capturing and injecting input. Open **System Settings → Privacy & Security → Accessibility**, enable **OpenSynergy**, then quit and relaunch the app. The main window shows a permission banner with **Request Accessibility** and **Open System Settings** buttons; the same actions are in the **Service** menu. After rebuilding or upgrading the `.app`, remove it from the Accessibility list and add it again.
-- **Windows:** allow OpenSynergy through Windows Firewall — inbound TCP `24800` (data) and UDP `24801` (optional LAN auto-discovery). The NSIS installer can add these rules automatically. If the capture hook fails to start, or you need to control elevated/administrator windows, run OpenSynergy as administrator (or install the lock-screen background service).
+- **macOS (both host and client):** OpenSynergy needs the Accessibility permission for both capturing and injecting input. Open **System Settings → Privacy & Security → Accessibility**, enable **OpenSynergy**, then quit and relaunch the app. A contextual permission banner appears across views with **Request** and **Open Settings** buttons; the same controls are in **Settings → General & System** and the **Service** menu. After rebuilding or upgrading the `.app`, remove it from the Accessibility list and add it again.
+- **Windows:** allow OpenSynergy through Windows Firewall — inbound TCP `24800` (data) and UDP `24801` (optional LAN auto-discovery). The NSIS installer can add these rules automatically. If the capture hook fails to start, or you need to control elevated/administrator windows, run OpenSynergy as administrator (or keep the default lock-screen background service enabled).
 
 Configure the host:
 
-1. Start OpenSynergy on both computers. The main window shows the local LAN IP (filtering out virtual/VPN interfaces) and the device's persistent **E2E identity fingerprint**.
-2. On the host: **Config → Server Config (Host)...** (`连接配置 → 服务端配置 (主机模式)...`) — set role **Host (Server)**, local name (e.g. `MacPC`), port `24800` (default), review security/edge/clipboard preferences, and click **Save Config**.
-3. On the host: click **Start Sharing** on the main window (or **Service → Start Sharing**).
-4. Add clients in either of two ways:
-   - **One-click approval (easiest):** start the client and connect to the host; the host displays an incoming-client approval banner showing the client's name, IP, and fingerprint — click **Approve** to add and trust it automatically.
-   - **Manual:** open **Host → Controlled Machines...** (`主机管理 → 控制机器列表...`), enter the client's exact name (case-sensitive), optionally tune per-client ergonomics (Ctrl↔Cmd swap, scroll inversion, pointer speed), and click **Add / Update**.
-5. On the host: **Host → Screen Layout...** (`主机管理 → 屏幕布局...`) — drag the client's screen block next to the host screen (blocks snap on release and never overlap), or select the client and use the **Place Left / Right / Above / Below** buttons. A bright-green thick edge marks a crossable edge. Changes apply live while sharing is running; the host block is marked `★`.
+1. Start OpenSynergy on both computers. **Overview** displays the local LAN IP (filtering out virtual/VPN interfaces, with one-click **Copy** / **Refresh**) and the device's persistent **E2E identity fingerprint**.
+2. On the host (**Overview**): select **Host (Server)** in the role switcher, set your local name (e.g. `MacPC`) and port `24800` (default), review optional security/clipboard/edge settings under **Settings**, and click **Save Config** (`Cmd/Ctrl+S`).
+3. On the host: click **Start Sharing** (`Cmd/Ctrl+R`) in the top-right action bar (or **Service → Start Sharing**).
+4. Add and arrange clients on the unified **Screens & Devices** page (`Cmd/Ctrl+2`):
+   - **One-click approval (easiest):** start the client and connect to the host; a top contextual banner displays the incoming client's name, IP, resolution, and fingerprint — click **Approve & Add** to register and trust it automatically.
+   - **Manual:** enter the client's exact name (case-sensitive) and optional note/IP in the inline **Managed Devices** bar and click **Add / Update**.
+   - **Arrange & tune live:** drag screen blocks on the interactive canvas above (auto-snaps on release, never overlaps) or click **← Left / → Right / ↑ Above / ↓ Below** to place flush against the host. Select any client row or screen block to tune live per-client options (`Ctrl ↔ Cmd` swap, vertical/horizontal scroll inversion, cursor speed). Bright-green thick edges mark crossable boundaries; the host screen is marked `★`.
 
 Configure the client:
 
-6. On the client: **Config → Client Config...** (`连接配置 → 客户端配置 (被控机模式)...`) — set role **Client**, pick an online host from the **LAN Discovery** dropdown (click **Scan** to probe immediately) or enter the host LAN IP manually, enter the 6-digit PIN if Pairing Mode is enabled on the host, click **Save Config**, then click **Start Sharing**.
+5. On the client (**Overview**): select **Client** in the role switcher, pick an online host from the inline **LAN Hosts** dropdown (click **Scan** then **Use**) or enter the host LAN IP manually. If Pairing Mode is enabled on the host, enter the 6-digit PIN under **Settings → Security & Advanced**. Click **Save Config**, then click **Start Sharing**.
    - Clients automatically track DHCP IP changes when discovery is enabled and reconnect with exponential backoff if the link drops.
    - Real multi-monitor screen geometry is reported on handshake and synced live if monitors or resolutions change.
 
 Using it:
 
-7. Move the host pointer against a bright-green edge to enter the client; move it back through the corresponding edge to return. While a client is controlled, the host pointer is parked at the host screen center and hidden (using a crash-safe layered shield window on Windows).
+6. Move the host pointer against a bright-green edge to enter the client; move it back through the corresponding edge to return. While a client is controlled, the host pointer is parked at the host screen center and hidden (using a crash-safe layered shield window on Windows).
 
 ### Global hotkeys & ergonomics
 
@@ -210,7 +212,7 @@ When **Hotkeys** (`hotkeys=1`, enabled by default) is active on the host:
 | `Ctrl+Alt+1` … `Ctrl+Alt+9` | Jump directly to screen #1 (host) or client #2…#9 |
 | `Ctrl+Alt+Arrow` | Jump to the adjacent screen in that direction |
 
-Additional ergonomic controls available in **Config** and **Controlled Machines**:
+Additional ergonomic controls available in **Screens & Devices** and **Settings → Input & Clipboard**:
 
 - **Per-client overrides:** `Ctrl ↔ Cmd` swap (ideal between macOS and Windows), vertical scroll inversion, horizontal scroll inversion, and mouse speed scale (`0.25x`–`4.0x`).
 - **Anti-accident edge switching:** Dead Corners (`deadCornerPx`, default `32` px), Edge Switch Delay (`switchDelayMs`), Require Alt/Ctrl (`switchRequireMod`), and Double-Tap Edge (`doubleTapEdge`).
@@ -218,7 +220,7 @@ Additional ergonomic controls available in **Config** and **Controlled Machines*
 
 ### Clipboard sync & cross-machine drag-and-drop
 
-Enable **Clipboard Sync** (menu **Config → Clipboard Sync (Live)**, or `clipboard=1` in the config file) on **both** ends. It is on by default.
+Enable **Clipboard Sync** (**Overview → Quick Controls**, **Settings → Input & Clipboard**, menu **Tools → Clipboard Sync (Live)**, or `clipboard=1` in the config file) on **both** ends. It is on by default.
 
 - **Streaming, low-RAM I/O:** text, images (PNG; Windows writes `CF_DIB` + PNG, and text + image can coexist), and files/folders stream directly between disk and socket in bounded chunks (~2 MB peak RAM, safe for large transfers even on 32-bit Windows 7).
 - **Per-type filters & controls:** independently enable/disable Text (`clipSyncText`), Images (`clipSyncImage`), and Files (`clipSyncFiles`); monitor live transfer progress and cancel in-flight transfers from the UI.
@@ -233,7 +235,7 @@ Enable **Clipboard Sync** (menu **Config → Clipboard Sync (Live)**, or `clipbo
 Windows isolates the lock screen, the login screen and UAC prompts in the `WinSta0\Winlogon` secure desktop, where a normal process (even an administrator) cannot inject input. To keep controlling a Windows machine at the lock screen:
 
 1. Open OpenSynergy on Windows, configure role, name, port, security and host IP, and click **Save Config**.
-2. **Start Sharing** uses the Lock-Screen Background Service by default on Windows (`windowsService=1`, configurable in **Settings → Windows Lock-Screen & UAC Service**); you can also manage it manually from **Service → Enable/Stop Lock-Screen Background Service** (**服务 → 启用/停止锁屏后台服务**). Accept the UAC prompt when asked (cancelling offers a fallback to standard foreground mode without lock-screen support).
+2. **Start Sharing** uses the Lock-Screen Background Service by default on Windows (`windowsService=1`, configurable in **Settings → General & System** and toggleable from **Overview → Quick Controls**); you can also manage it manually from **Service → Enable/Stop Lock-Screen Background Service** (**服务 → 启用/停止锁屏后台服务**). Accept the UAC prompt when asked (cancelling offers a fallback to standard foreground mode without lock-screen support).
    - The installed Windows service is named `OpenSynergy` (`LocalSystem`, starts automatically at boot).
    - The service runs in Session 0 and launches `open-synergy-cli.exe --service-worker` as `SYSTEM` (with `TokenUIAccess=1` where permitted) in the active interactive console session (`WTSGetActiveConsoleSessionId`).
    - Input capture and injection threads follow desktop switches between `Default` and `Winlogon` via `OpenInputDesktop` + `SetThreadDesktop`, and the GUI displays live connection status (`service.status`) and worker logs (`service.log`). Clipboard sync is skipped on the lock-screen desktop to avoid leaking clipboard content, and re-attaches cleanly to the `Default` desktop after logon.
@@ -422,7 +424,7 @@ Test suite coverage (`tests/test_main.cpp`, verified under Debug ASan+UBSan, Thr
 - Atomic UTF-8 INI config round-trip, INI injection defense, UTF-8 BOM, unknown section isolation, and `NaN`/`Inf` resilience
 - Two-engine encrypted loopback integration & TSan concurrency stress tests (edge switching, dead corners, host-origin modifier auto-repeat non-sticking, hotkeys, Ctrl↔Cmd swap, scroll inversion, TOFU server pinning, one-click fingerprint-verified approval)
 - Streaming clipboard (`OSCB`) security & I/O (32-bit overflow & OOM DoS defense, sequence validation, strict hash verification, mid-stream file-error abort, incomplete dir cleanup, fast copy-and-leave, non-drag gating, lazy pull, and cross-machine drag-and-drop)
-- Shared `GuiModel` canvas math, anchor-based `LayoutDragSession` regression suite (120 Hz micro-step drag escape, edge sliding, click-jitter immunity, cancel rollback, minimum visual hit-test), bilingual `I18n` helpers, and concurrent `Logger::setSink(nullptr)` UAF regression
+- Shared `GuiModel` navigation schema, bilingual formatters, canvas math, anchor-based `LayoutDragSession` regression suite (120 Hz micro-step drag escape, edge sliding, click-jitter immunity, cancel rollback, minimum visual hit-test), bilingual `I18n` helpers, and concurrent `Logger::setSink(nullptr)` UAF regression
 - Non-blocking TCP connect and mid-flight handshake cancellation latency
 
 ## Known limitations
@@ -442,6 +444,8 @@ Starting in **0.0.3**, OpenSynergy uses the hardened **`OSE2`** end-to-end encry
 - **OS-level Isolation:** identity keys and POSIX configs are saved atomically with `0600` permissions; POSIX clipboard staging uses user-private `0700` directories; the Windows `LocalSystem` lock-screen service runs from ACL-locked `%ProgramData%\OpenSynergy\bin\` and stages files into the active user's private `%LOCALAPPDATA%\Temp`.
 
 ## Roadmap
+
+Shipped in **0.0.5**: complete cross-platform desktop UI & UX overhaul — replaced fragmented multi-window popups with a unified single-window desktop utility architecture across macOS (AppKit with native Light/Dark mode semantic surfaces, translucent sidebar, and SF Symbols) and Windows (modern flat white cards on light neutral canvas, double-buffered custom sidebar, segmented controls, and accented primary CTA, 100% Windows 7 SP1 x86 & Windows 10/11 x64 compatible); unified 5-page sidebar navigation (**Overview**, **Screens & Devices**, **Settings**, **Logs**, **Help & Guide**) with persistent top header (**Save Config** + unsaved-change indicator + **Start/Stop Sharing**), live sidebar status card, and global contextual banners (accessibility / client approval / clipboard progress); merged **Screen Layout** and **Controlled Machines** into a single cohesive **Screens & Devices** workspace with upgraded blueprint canvas & live per-client options; organized **Settings** into 3 clean category tabs (**General & System**, **Input & Clipboard**, **Security & Advanced**); unified top menu bars (**Service / View / Tools / Help**), keyboard shortcuts (`Cmd/Ctrl+1..5`, `Cmd/Ctrl+,`, `Cmd/Ctrl+R`, `Cmd/Ctrl+S`, `Cmd/Ctrl+E`, `F1`), and Menu Bar / System Tray menus; shared navigation schema & UI formatters in `GuiModel` with automated test suite expanded to **250 assertions**.
 
 Shipped in **0.0.4**: Windows Lock-Screen & UAC service UX and reliability overhaul — default-on `windowsService=1` mode on **Start Sharing** (with one-click foreground fallback on UAC cancel and immediate restart prompt after saving config), live service telemetry (`service.status`) and incremental worker log streaming (`service.log`) directly in the Windows GUI & tray, `TokenUIAccess=1` worker launch with graceful fallback, 2-second transient console session loss tolerance, STA COM + `SEE_MASK_NOASYNC` Win7-safe UAC elevation, `%TEMP%\OpenSynergy-crash.log` diagnostics, `WinSta0` recovery & faster `Winlogon` desktop switching + non-zero mouse nudge display wake; shared anchor-based `LayoutDragSession` for smooth macOS & Windows screen layout dragging (escaping magnetic snap traps on high-frequency trackpads/mice, click-jitter immunity, cancel rollback); removed `ScrollLock` cursor-lock hijacking so `ScrollLock` forwards normally; expanded automated test suite to **237 assertions**.
 

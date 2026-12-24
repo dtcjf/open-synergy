@@ -28,7 +28,7 @@ void onSignal(int) { g_stop = true; }
 
 void printHelp() {
   std::printf(
-      "OpenSynergy CLI (v0.0.4)\n"
+      "OpenSynergy CLI (v0.0.5)\n"
       "Usage: open-synergy-cli [options]\n"
       "  --config <path>        config file (default: open-synergy.conf; created if missing)\n"
       "  --role server|client   override config role\n"

@@ -11,19 +11,19 @@ inline constexpr const char* kAppSubtitleEn =
     "Cross-Platform LAN Software KVM (macOS / Windows 7+ / Linux X11)";
 
 inline constexpr const char* kRoleServerDesc =
-    u8"主机模式：使用本机连接的物理键盘和鼠标；请在菜单「主机管理 → 屏幕布局 / 控制机器列表」中配置被控机。";
+    u8"主机模式：使用本机连接的物理键盘和鼠标；可在左侧「屏幕与设备」页面拖动排列被控机屏幕。";
 inline constexpr const char* kRoleServerDescEn =
-    "Host mode: uses the physical keyboard and mouse on this machine; manage clients via Host -> Screen Layout / Controlled Machines.";
+    "Host mode: uses the physical keyboard and mouse on this machine; arrange clients in Screens & Devices.";
 
 inline constexpr const char* kRoleClientDesc =
-    u8"被控机模式：接收主机的键鼠操作。请填写主机的局域网 IP，并确保「本机名称」与主机控制机器列表中的名称完全一致。";
+    u8"被控机模式：接收主机的键鼠操作。填写主机局域网 IP 或点击「扫描」发现主机，并确保本机名称与主机一致。";
 inline constexpr const char* kRoleClientDescEn =
-    "Client mode: receives keyboard and mouse input from the Host. Enter the Host LAN IP or select a host from LAN Discovery below.";
+    "Client mode: receives keyboard and mouse input from the Host. Enter the Host LAN IP or scan LAN hosts below.";
 
 inline constexpr const char* kRoleRunningLockHint =
-    u8"共享运行中（停止服务后可修改角色、名称、端口与主机 IP；主机端屏幕布局支持运行中实时拖动生效）";
+    u8"共享运行中：停止共享后可切换角色或修改网络/安全参数；屏幕布局、单机选项、剪贴板与语言均支持运行中实时生效。";
 inline constexpr const char* kRoleRunningLockHintEn =
-    "Sharing is running (stop sharing to change role, name, port, or security; layout, language, and behavior options apply live).";
+    "Sharing is running: stop sharing to change role, network, or security; layout, per-client options, clipboard, and language apply live.";
 
 inline constexpr const char* kTooltipRole =
     u8"选择本机承担的角色：\n• 主机 (Server)：连接物理键鼠的电脑，负责捕获输入并转发。\n• 被控机 (Client)：被远程控制的电脑，只需连接主机 IP。";
@@ -98,9 +98,9 @@ inline constexpr const char* kTooltipLanguageEn =
     "Switch UI language (System Auto / 简体中文 / English). Updates all windows and menus immediately and saves automatically.";
 
 inline constexpr const char* kServerLayoutHint =
-    u8"拖动屏幕块排列相对位置（松手自动磁吸），或选中被控机点击下方方向键一键对齐；亮绿色粗边为可穿越边缘，运行中修改即时生效。";
+    u8"拖动屏幕块排列相对位置（松手自动磁吸），或选中被控机点右上角方向键贴边；亮绿色粗边可跨屏，运行中实时生效。";
 inline constexpr const char* kServerLayoutHintEn =
-    "Drag screen blocks to arrange (snaps on release), or select a client and use Quick Place below. Bright green edges are crossable and update live.";
+    "Drag screens to arrange (snaps on release) or use Quick Place above. Bright green edges are crossable and apply live.";
 
 inline constexpr const char* kLegendText =
     u8"图例：  [蓝] ★ 本机(主机)    [绿] ● 在线被控机    [灰] ○ 离线被控机    [亮绿线] ⇄ 可穿越边缘    [金框] ▶ 当前控制中";
@@ -135,25 +135,25 @@ inline constexpr const char* kFullHelpBody =
     u8"• 被控机 (Client)：被远程控制的电脑，主动连接主机并注入键鼠事件，自身无需配置屏幕排列。\n"
     u8"• 双向兼容：macOS 和 Windows 均可互为主机或被控机。\n\n"
 
-    u8"【二、界面菜单导航】\n"
-    u8"• 主页面：专注于显示当前连接状态、网络摘要、语言切换与实时运行日志，支持一键启停共享。\n"
-    u8"• 菜单「服务」：启动/停止共享、保存配置、启用/停止 Windows 锁屏后台服务（或检查 macOS 辅助功能权限）。\n"
-    u8"• 菜单「连接配置」：打开服务端（主机）或客户端（被控机）配置窗口，设置角色、本机名称、端口、主机 IP、输入后端、剪贴板同步与界面语言。\n"
-    u8"• 菜单「主机管理」：打开「屏幕布局」可视化拖拽画布，以及「控制机器列表」添加、更新或删除被控机。\n"
-    u8"• 菜单「帮助」：查看本使用说明与版本信息。\n\n"
+    u8"【二、统一工作台与菜单导航】\n"
+    u8"• 左侧导航栏（跨平台统一）：\n"
+    u8"    - 概览：切换主机/被控机模式、配置本机名称/端口/主机 IP、局域网扫描、查看加密指纹与快捷开关。\n"
+    u8"    - 屏幕与设备：一体化屏幕布局拖拽画布 + 被控机管理列表 + 单机独立选项（Ctrl↔Cmd 互换、滚轮反转、指针倍率）。\n"
+    u8"    - 偏好设置：按「常规」「输入与剪贴板」「安全与高级」三大分类集中管理所有参数。\n"
+    u8"    - 运行日志：查看实时连接、加密指纹与跨屏日志，支持切换 Debug/Info 级别、复制与导出。\n"
+    u8"    - 帮助与关于：查看快捷键速查、完整使用说明与配置文件路径。\n"
+    u8"• 顶部操作栏与菜单栏：右上角随时可「保存配置」与「启动/停止共享」；菜单栏统一分为「服务」「视图」「工具」「帮助」，状态栏/系统托盘支持一键启停、切回主机、剪贴板开关与实时语言切换。\n\n"
 
     u8"【三、快速上手步骤】\n"
     u8"▶ 主机端设置：\n"
-    u8"  1. 打开菜单「连接配置 → 服务端配置 (主机模式)」，确认角色为「主机 (Server)」，记下本机局域网 IP。\n"
-    u8"  2. 确认「本机名称」（如 MacPC）与端口（默认 24800），点击「保存配置」。\n"
-    u8"  3. 打开菜单「主机管理 → 控制机器列表」，填入被控机名称（须与被控机端的「本机名称」完全一致，如 WinPC），点击「添加 / 更新」。\n"
-    u8"  4. 打开菜单「主机管理 → 屏幕布局」，拖动屏幕方块（或选中后点「放主机左/右/上/下」），使两台屏幕紧贴并出现「亮绿色粗边」。\n"
-    u8"  5. 返回主页面点击「启动共享」（建议同时在菜单「服务 → 保存配置」中保存，以便下次自动加载）。\n\n"
+    u8"  1. 在「概览」页选择「主机 (Server)」，确认本机名称（如 MacPC）和端口（默认 24800），点击复制「本机局域网 IP」。\n"
+    u8"  2. 切换到「屏幕与设备」页，在下方输入被控机名称（须与被控机端的本机名称一致，如 WinPC）并点击「添加 / 更新」。\n"
+    u8"  3. 在上方画布中拖动屏幕方块（或选中后点击「← 左 / → 右 / ↑ 上 / ↓ 下」），使两台屏幕紧贴并出现亮绿色共享边。\n"
+    u8"  4. 点击右上角「保存配置」，然后点击「启动共享」。\n\n"
     u8"▶ 被控机端设置：\n"
-    u8"  1. 打开菜单「连接配置 → 客户端配置 (被控机模式)」，确认角色为「被控机 (Client)」。\n"
-    u8"  2. 确认「本机名称」与主机控制机器列表中添加的名称完全一致（区分大小写）。\n"
-    u8"  3. 在「主机 IP」中填入主机显示的局域网 IP，端口保持一致，保存后返回主页面点击「启动共享」。\n"
-    u8"  4. 连上后，在主机上把鼠标移向画布中「亮绿色共享边」对应的屏幕边界，即可跨屏操作被控机。\n\n"
+    u8"  1. 在「概览」页选择「被控机 (Client)」，确认「本机名称」与主机添加的名称完全一致（区分大小写）。\n"
+    u8"  2. 填写主机的局域网 IP，或直接点击「扫描」从局域网自动发现列表中选择主机并点击「填入」。\n"
+    u8"  3. 点击右上角「保存配置」与「启动共享」；连上后，在主机上把鼠标移向亮绿色共享边即可跨屏控制。\n\n"
 
     u8"【四、功能详解】\n"
     u8"• 屏幕布局画布：蓝色（★）代表本机主机，绿色（●）代表已连接的被控机，灰绿色（○）代表等待连接的被控机；金色外框（▶ 控制中）代表当前键鼠焦点所在屏幕；亮绿色粗边（⇄）代表光标可穿越切换的有效边缘。\n"
@@ -170,8 +170,8 @@ inline constexpr const char* kFullHelpBody =
     u8"• 日志提示 unknown client：表示被控机的「本机名称」未添加到主机，或大小写不一致，请核对两端名称。\n"
     u8"• 光标移到边缘无法切换：请检查（1）主机屏幕布局画布中两屏之间是否显示「亮绿色粗边」；（2）被控机状态是否为「● 在线」；（3）macOS 权限是否已生效。\n\n"
 
-    u8"【六、安全加密、快捷键、语言设置与新特性（0.0.4）】\n"
-    u8"• 界面语言设置：支持「跟随系统 / 简体中文 / English」，可在主窗口、连接与高级配置窗口、顶部菜单「连接配置 → 界面语言 / Language」及状态栏/系统托盘菜单中随时切换，全部窗口与菜单立即生效并自动保存。\n"
+    u8"【六、安全加密、快捷键、语言设置与新特性（0.0.5）】\n"
+    u8"• 界面语言设置：支持「跟随系统 / 简体中文 / English」，可在「概览」页、「偏好设置 → 常规与系统」、顶部菜单「视图 → 界面语言 / Language」及状态栏/系统托盘菜单中随时切换，全部页面与菜单立即生效并自动保存。\n"
     u8"• 端到端加密与配对（OSE2）：默认启用零依赖 OSE2 协议（Noise_XX + CPace-X25519 PAKE + ChaCha20-Poly1305），客户端自动 256 位 TOFU 钉扎服务端公钥并拦截中间人；可开启 PIN 配对/信任验证，新设备接入时主机顶部支持一键批准（加密模式下请确保主机与被控机均升级至 0.0.3 及以上版本）。\n"
     u8"• 局域网自动发现：客户端可在「连接配置」中直接扫描并选中在线主机，DHCP 更换 IP 后可自动追踪。\n"
     u8"• 单机效率选项与防误触：在「控制机器列表」中可按被控机单独开启 Ctrl ↔ Cmd 互换、滚轮反转与指针倍率；在「连接配置」中可设置死角保护、切屏延迟、需按 Alt/Ctrl 或双击边缘切屏。\n"

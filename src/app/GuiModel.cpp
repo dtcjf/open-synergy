@@ -1,9 +1,11 @@
 #include "GuiModel.h"
+#include "Clipboard.h"
 #include "GuiHelpText.h"
 #include "I18n.h"
 #include <algorithm>
 #include <climits>
 #include <cmath>
+#include <cstdio>
 #include <filesystem>
 #include <fstream>
 
@@ -353,30 +355,221 @@ bool applyLaunchAtLogin(bool enabled, const std::string& executablePathUtf8, std
 std::string localizedFullHelpBody() {
   if (i18n::isChinese()) return std::string(kFullHelpBody);
   return
-      "OpenSynergy 0.0.4 — User Guide\n\n"
+      "OpenSynergy 0.0.5 — User Guide\n\n"
       "[1. Overview]\n"
       "OpenSynergy is a lightweight, zero-dependency LAN software KVM for macOS, Windows (7 SP1 x86 & 10/11 x64), and Linux (X11).\n"
       "- Host (Server): The machine with your physical keyboard & mouse. Manages layout, security pairing, and switches focus at shared green edges.\n"
       "- Client: Connects to the Host (manually or via LAN Auto-Discovery) and injects input.\n\n"
-      "[2. Security & LAN Auto-Discovery]\n"
+      "[2. Unified Workspace & Menus]\n"
+      "- Left Navigation Sidebar (identical on macOS & Windows):\n"
+      "    * Overview: Switch Host/Client role, configure Name/Port/Host IP, scan LAN hosts, view E2E fingerprint, and access quick toggles.\n"
+      "    * Screens & Devices: Interactive drag-and-snap screen layout canvas, managed device list, and live per-client options (Ctrl<->Cmd swap, scroll inversion, cursor speed).\n"
+      "    * Settings: Organized into General, Input & Clipboard, and Security & Advanced tabs.\n"
+      "    * Logs: Live diagnostic console with Debug/Info filter, Copy, Clear, and Export.\n"
+      "    * Help & Guide: Global shortcuts cheat sheet, full user guide, and config file location.\n"
+      "- Top Action Bar & Menu Bar: Save Config and Start/Stop Sharing are always in the top-right header; menus are unified under Service, View, Tools, and Help, alongside the Menu Bar / System Tray icon.\n\n"
+      "[3. Security & LAN Auto-Discovery]\n"
       "- End-to-End Encryption: Enabled by default using OSE2 (Noise_XX + CPace-X25519 PAKE + ChaCha20-Poly1305) with persistent 256-bit identity pinning.\n"
-      "- Pairing PIN / One-Click Approval: Enable Pairing Mode to require a 6-digit PIN or approve incoming clients in one click.\n"
+      "- Pairing PIN / One-Click Approval: Enable Pairing Mode in Settings -> Security & Advanced to require a 6-digit PIN or approve incoming clients from the top banner in one click.\n"
       "- LAN Discovery: Clients automatically discover active Hosts on the same LAN and follow DHCP IP changes.\n\n"
-      "[3. Daily KVM Ergonomics & Hotkeys]\n"
-      "- Per-Client Options: Swap Ctrl <-> Cmd (ideal for macOS <-> Windows), invert vertical/horizontal scroll, adjust cursor speed scale.\n"
-      "- Anti-Accident Switching: Configure Dead Corners (px), Edge Switch Delay (ms), Require Alt/Ctrl, or Double-Tap Edge.\n"
+      "[4. Daily KVM Ergonomics & Hotkeys]\n"
+      "- Per-Client Options: Swap Ctrl <-> Cmd (ideal for macOS <-> Windows), invert vertical/horizontal scroll, and adjust cursor speed scale in Screens & Devices.\n"
+      "- Anti-Accident Switching: Configure Dead Corners (px), Edge Switch Delay (ms), Require Alt/Ctrl, or Double-Tap Edge in Settings -> Input & Clipboard.\n"
       "- Global Hotkeys (Host):\n"
       "    * Ctrl+Alt+Esc: Emergency return to Host & release all keys\n"
       "    * Ctrl+Alt+1..9: Jump directly to screen #1..#9\n"
       "    * Ctrl+Alt+Arrows: Jump to adjacent screen\n"
       "- Mouse 4/5 (Back/Forward), Media keys, Smooth trackpad scrolling, Multi-monitor virtual desktop, and Wake-on-Enter are built in.\n\n"
-      "[4. Streaming Clipboard & Cross-Machine Drag-and-Drop]\n"
+      "[5. Streaming Clipboard & Cross-Machine Drag-and-Drop]\n"
       "- Clipboard files stream directly between disk and socket (low RAM even on 32-bit Windows 7), with per-type filters, live progress/cancel, and optional Lazy (metadata-first) mode.\n"
       "- Drag files across a shared green edge while holding left click to stream them to the target machine.\n\n"
-      "[5. Language, System Tray, Autostart & Windows Lock-Screen Service]\n"
-      "- Language Settings: Switch live between System Auto, Simplified Chinese (简体中文), and English from the Main Window, Settings window, Config -> Language menu, or Menu Bar / System Tray. All windows and menus update immediately and persist automatically.\n"
+      "[6. Language Settings, System Tray, Autostart & Windows Lock-Screen Service]\n"
+      "- Language Settings: Switch live between System Auto, Simplified Chinese (简体中文), and English from Overview, Settings -> General, View -> Language menu, or Menu Bar / System Tray. All views and menus update immediately and persist automatically.\n"
       "- Closing the main window minimizes to the macOS Menu Bar / Windows System Tray when enabled.\n"
-      "- On Windows, Start Sharing runs via the LocalSystem Lock-Screen Service by default (configurable in Settings) and streams live connection status and logs to the main window so Lock Screen (Win+L), Sign-In, and UAC prompts stay controllable.";
+      "- On Windows, Start Sharing runs via the LocalSystem Lock-Screen Service by default (configurable in Settings -> General) and streams live connection status and logs to the main window so Lock Screen (Win+L), Sign-In, and UAC prompts stay controllable.";
+}
+
+const char* navPageLabel(NavPage page) {
+  switch (page) {
+    case NavPage::Overview: return i18n::tr(u8"概览", "Overview");
+    case NavPage::Screens:  return i18n::tr(u8"屏幕与设备", "Screens & Devices");
+    case NavPage::Settings: return i18n::tr(u8"偏好设置", "Settings");
+    case NavPage::Logs:     return i18n::tr(u8"运行日志", "Logs");
+    case NavPage::Help:     return i18n::tr(u8"帮助与关于", "Help & Guide");
+  }
+  return "";
+}
+
+const char* navPageTitle(NavPage page) {
+  switch (page) {
+    case NavPage::Overview: return i18n::tr(u8"概览与连接", "Overview & Connection");
+    case NavPage::Screens:  return i18n::tr(u8"屏幕布局与设备", "Screens & Devices");
+    case NavPage::Settings: return i18n::tr(u8"偏好设置", "Settings");
+    case NavPage::Logs:     return i18n::tr(u8"运行日志", "Runtime Logs");
+    case NavPage::Help:     return i18n::tr(u8"使用说明与快捷键", "User Guide & Shortcuts");
+  }
+  return "";
+}
+
+const char* navPageSubtitle(NavPage page) {
+  switch (page) {
+    case NavPage::Overview:
+      return i18n::tr(u8"切换本机角色、配置网络连接、扫描局域网主机并查看实时状态",
+                      "Host/client role, network address, LAN discovery, and quick controls");
+    case NavPage::Screens:
+      return i18n::tr(u8"拖动屏幕排列共享边界，管理受控设备并调整单机映射选项（实时生效）",
+                      "Arrange screen edges visually, manage clients, and tune device options");
+    case NavPage::Settings:
+      return i18n::tr(u8"管理启动托盘、剪贴板过滤、防误触切屏、端到端加密与系统集成",
+                      "Startup, clipboard filters, edge guards, E2E encryption, and OS integration");
+    case NavPage::Logs:
+      return i18n::tr(u8"查看连接握手、加密指纹、跨屏切换与剪贴板传输的实时运行日志",
+                      "Live connection, encryption, screen switching, and clipboard logs");
+    case NavPage::Help:
+      return i18n::tr(u8"快速上手指南、全局快捷键参考与当前配置文件信息",
+                      "Quick start guide, global hotkey reference, and active config path");
+  }
+  return "";
+}
+
+const char* settingsTabLabel(SettingsTab tab) {
+  switch (tab) {
+    case SettingsTab::General:         return i18n::tr(u8"常规与系统", "General & System");
+    case SettingsTab::InputClipboard:  return i18n::tr(u8"输入与剪贴板", "Input & Clipboard");
+    case SettingsTab::SecurityNetwork: return i18n::tr(u8"安全与高级", "Security & Advanced");
+  }
+  return "";
+}
+
+int mouseScaleToPresetIndex(double scale) {
+  int best = 2;
+  for (int i = 0; i < 6; ++i) {
+    if (std::abs(scale - kMouseScalePresets[i]) < std::abs(scale - kMouseScalePresets[best])) {
+      best = i;
+    }
+  }
+  return best;
+}
+
+double mouseScaleFromPresetIndex(int index) {
+  if (index < 0 || index >= 6) return 1.0;
+  return kMouseScalePresets[index];
+}
+
+std::string formatClientOptionsSummary(const ScreenRect& s) {
+  if (s.isHost) return "-";
+  std::vector<std::string> parts;
+  if (s.swapCmdCtrl) parts.push_back(u8"Ctrl⇄Cmd");
+  if (s.invertScrollV) parts.push_back(i18n::tr(u8"纵滚反", "InvV"));
+  if (s.invertScrollH) parts.push_back(i18n::tr(u8"横滚反", "InvH"));
+  if (std::abs(s.mouseScale - 1.0) > 0.05) {
+    char buf[16];
+    std::snprintf(buf, sizeof(buf), "%.2fx", s.mouseScale);
+    parts.push_back(buf);
+  }
+  if (parts.empty()) return i18n::tr(u8"默认", "Default");
+  std::string out;
+  for (size_t i = 0; i < parts.size(); ++i) {
+    if (i) out += " · ";
+    out += parts[i];
+  }
+  return out;
+}
+
+std::string formatScreenStatusText(const ScreenRect& s, bool online, bool isActive) {
+  if (s.isHost) {
+    return isActive ? i18n::tr(u8"主机 · ▶ 控制中", "Host · ▶ Active")
+                    : i18n::tr(u8"主机 (本机)", "Host");
+  }
+  if (online) {
+    return isActive ? i18n::tr(u8"● 在线 · ▶ 控制中", "● Online · ▶ Active")
+                    : i18n::tr(u8"● 在线", "● Online");
+  }
+  return i18n::tr(u8"○ 离线", "○ Offline");
+}
+
+std::string formatClipboardSummary(const AppConfig& cfg) {
+  if (!cfg.clipboardSync) return i18n::tr(u8"已关闭", "Disabled");
+  std::vector<std::string> kinds;
+  if (cfg.clipSyncText) kinds.push_back(i18n::tr(u8"文字", "Text"));
+  if (cfg.clipSyncImage) kinds.push_back(i18n::tr(u8"图片", "Image"));
+  if (cfg.clipSyncFiles) kinds.push_back(i18n::tr(u8"文件", "Files"));
+  std::string out;
+  if (kinds.empty()) {
+    out = i18n::tr(u8"未勾选任何类型", "No content types");
+  } else {
+    for (size_t i = 0; i < kinds.size(); ++i) {
+      if (i) out += "/";
+      out += kinds[i];
+    }
+  }
+  out += " · ";
+  out += std::to_string(cfg.clipboardMaxMB) + " MB";
+  if (cfg.clipLazy) out += i18n::tr(u8" · 按需拉取", " · Lazy");
+  return out;
+}
+
+std::string formatSecuritySummary(const AppConfig& cfg, const std::string& fingerprint,
+                                  const std::string& activePin) {
+  if (!cfg.encryptionEnabled) return i18n::tr(u8"明文模式（未加密）", "Plaintext (unencrypted)");
+  std::string out = i18n::tr(u8"Noise_XX 端到端加密", "Noise_XX E2E");
+  if (!fingerprint.empty()) out += " · FP: " + fingerprint;
+  if (cfg.requirePairing && !activePin.empty()) out += " · PIN: " + activePin;
+  else if (cfg.requirePairing) out += i18n::tr(u8" · PIN配对已启用", " · PIN Pairing On");
+  return out;
+}
+
+std::string formatDiscoveredServerLabel(const DiscoveredServer& s) {
+  std::string label = s.name + " (" + s.ip + ":" + std::to_string(s.tcpPort) + ")";
+  if (s.requirePairing) label += " [PIN]";
+  else if (s.encrypted) label += " [E2E]";
+  return label;
+}
+
+std::string formatScreensSummary(size_t totalScreens, size_t onlineClients,
+                                 const std::string& activeName, bool hostRunning,
+                                 const std::string& hostName) {
+  std::string focus = i18n::tr(u8"未启动", "Stopped");
+  if (hostRunning) {
+    focus = activeName.empty()
+                ? (std::string(i18n::tr(u8"本机", "Host")) + (hostName.empty() ? "" : (" (" + hostName + ")")))
+                : activeName;
+  }
+  char buf[256];
+  std::snprintf(buf, sizeof(buf),
+                i18n::tr(u8"%u 台屏幕 · %u 台在线 · 当前控制：%s",
+                         "%u screens · %u online · Active: %s"),
+                unsigned(totalScreens), unsigned(onlineClients), focus.c_str());
+  return std::string(buf);
+}
+
+std::string formatPendingClientPrompt(const std::string& name, const std::string& ip,
+                                      int w, int h, const std::string& fp) {
+  return std::string(i18n::tr(u8"新设备请求接入：", "Incoming client request: ")) + name +
+         " (" + ip + ", " + std::to_string(w) + "×" + std::to_string(h) +
+         (fp.empty() ? "" : (", FP:" + fp)) + ")";
+}
+
+std::string formatClipboardProgressText(bool sending, const std::string& peer,
+                                        const std::string& summary, uint64_t bytesDone,
+                                        uint64_t bytesTotal) {
+  int pct = bytesTotal > 0 ? int((bytesDone * 100) / bytesTotal) : 0;
+  return std::string(sending ? i18n::tr(u8"正在发送剪贴板 → ", "Sending clipboard → ")
+                             : i18n::tr(u8"正在接收剪贴板 ← ", "Receiving clipboard ← ")) +
+         peer + " (" + summary + "): " + std::to_string(pct) + "% (" +
+         osyn::formatBytes(bytesDone) + " / " + osyn::formatBytes(bytesTotal) + ")";
+}
+
+std::string formatClipboardOfferText(const std::string& from, const std::string& summary,
+                                     uint64_t totalBytes) {
+  return std::string(i18n::tr(u8"收到按需剪贴板通知 ← ", "Lazy clipboard available ← ")) +
+         from + ": " + summary + " (" + osyn::formatBytes(totalBytes) + ")";
+}
+
+std::string localizedShortcutsGuide() {
+  return i18n::tr(
+      u8"Ctrl+Alt+Esc：紧急切回主机并释放所有按键    ·    Ctrl+Alt+1..9：直达对应屏幕    ·    Ctrl+Alt+方向键：切换相邻屏幕",
+      "Ctrl+Alt+Esc: Return to Host & release keys    ·    Ctrl+Alt+1..9: Jump to screen    ·    Ctrl+Alt+Arrows: Adjacent screen");
 }
 
 }  // namespace osyn::ui

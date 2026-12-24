@@ -1,10 +1,57 @@
 #pragma once
+#include "Discovery.h"
 #include "Layout.h"
 #include "Types.h"
+#include <cstdint>
 #include <string>
 #include <vector>
 
 namespace osyn::ui {
+
+// Unified cross-platform navigation schema (shared by macOS & Windows GUIs).
+enum class NavPage : int {
+  Overview = 0,
+  Screens = 1,
+  Settings = 2,
+  Logs = 3,
+  Help = 4,
+};
+inline constexpr int kNavPageCount = 5;
+
+enum class SettingsTab : int {
+  General = 0,
+  InputClipboard = 1,
+  SecurityNetwork = 2,
+};
+inline constexpr int kSettingsTabCount = 3;
+
+inline constexpr double kMouseScalePresets[6] = {0.5, 0.75, 1.0, 1.25, 1.5, 2.0};
+
+const char* navPageLabel(NavPage page);
+const char* navPageTitle(NavPage page);
+const char* navPageSubtitle(NavPage page);
+const char* settingsTabLabel(SettingsTab tab);
+
+int mouseScaleToPresetIndex(double scale);
+double mouseScaleFromPresetIndex(int index);
+
+std::string formatClientOptionsSummary(const ScreenRect& s);
+std::string formatScreenStatusText(const ScreenRect& s, bool online, bool isActive);
+std::string formatClipboardSummary(const AppConfig& cfg);
+std::string formatSecuritySummary(const AppConfig& cfg, const std::string& fingerprint,
+                                  const std::string& activePin);
+std::string formatDiscoveredServerLabel(const DiscoveredServer& s);
+std::string formatScreensSummary(size_t totalScreens, size_t onlineClients,
+                                 const std::string& activeName, bool hostRunning,
+                                 const std::string& hostName);
+std::string formatPendingClientPrompt(const std::string& name, const std::string& ip,
+                                      int w, int h, const std::string& fp);
+std::string formatClipboardProgressText(bool sending, const std::string& peer,
+                                        const std::string& summary, uint64_t bytesDone,
+                                        uint64_t bytesTotal);
+std::string formatClipboardOfferText(const std::string& from, const std::string& summary,
+                                     uint64_t totalBytes);
+std::string localizedShortcutsGuide();
 
 struct CanvasTransform {
   double scale = 1.0;

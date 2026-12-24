@@ -1,14 +1,11 @@
 // OpenSynergy Windows GUI (Win32/GDI Unicode, Windows 7 SP1 x86 & Win10/11 x64 compatible).
-// Features:
-// - ComCtl32 v6 manifest + embedded app icon + System Tray (Shell_NotifyIconW) + close-to-tray
-// - Bilingual zh-CN / en-US UI via shared I18n & GuiModel
-// - E2E Noise_XX encryption fingerprint & PIN pairing + one-click client approval banner
-// - LAN Auto-Discovery browser in Config window
-// - Per-client Ctrl<->Cmd swap, scroll inversion, cursor speed scale
-// - Anti-accident dead corners / edge delay / require-mod / double-tap & hotkeys
-// - Streaming clipboard progress/cancel, per-type filters, lazy pull, log export
-// - Windows Lock-Screen service install / start / stop / uninstall controls
-// - Multi-monitor visualization inside Layout Canvas
+// Unified cross-platform desktop utility architecture (matching macOS AppKit UI):
+// - Single master window with Left Navigation Sidebar + Persistent Action Header + Contextual Banners
+// - 5 unified pages: Overview, Screens & Devices (Canvas + Table + Per-Client Options),
+//   Settings (General & System / Input & Clipboard / Security & Advanced), Logs, Help & Guide
+// - Unified Menu Bar (Service / View / Tools / Help), Accelerators, and System Tray
+// - Modern flat white cards on light neutral canvas, custom double-buffered Sidebar / Segmented Tabs / Primary CTA
+// - Full Windows LocalSystem Lock-Screen & UAC Background Service integration with live status & log tailing
 #ifndef UNICODE
 #define UNICODE
 #endif
@@ -44,11 +41,44 @@
 #include <vector>
 
 using osyn::i18n::tr;
+using osyn::ui::NavPage;
+using osyn::ui::SettingsTab;
 
 namespace {
 
 int g_dpi = 96;
 int S(int px) { return MulDiv(px, g_dpi, 96); }
+
+// ---- Modern Neutral & Semantic Palette ----
+constexpr COLORREF kColSidebarBg     = RGB(238, 242, 247);
+constexpr COLORREF kColSurfaceBg     = RGB(246, 248, 251);
+constexpr COLORREF kColCardBg        = RGB(255, 255, 255);
+constexpr COLORREF kColCardBorder    = RGB(218, 224, 232);
+constexpr COLORREF kColDivider       = RGB(226, 231, 238);
+constexpr COLORREF kColAccent        = RGB(24, 104, 219);
+constexpr COLORREF kColAccentHover   = RGB(17, 86, 188);
+constexpr COLORREF kColAccentPress   = RGB(13, 72, 160);
+constexpr COLORREF kColAccentSoft    = RGB(222, 236, 253);
+constexpr COLORREF kColHoverSoft     = RGB(228, 233, 240);
+constexpr COLORREF kColDanger        = RGB(212, 46, 48);
+constexpr COLORREF kColDangerHover   = RGB(184, 34, 36);
+constexpr COLORREF kColDangerPress   = RGB(156, 26, 28);
+constexpr COLORREF kColSuccess       = RGB(22, 130, 62);
+constexpr COLORREF kColWarn          = RGB(194, 104, 12);
+constexpr COLORREF kColError         = RGB(196, 36, 36);
+constexpr COLORREF kColTextPrimary   = RGB(26, 34, 46);
+constexpr COLORREF kColTextSecondary = RGB(92, 104, 122);
+constexpr COLORREF kColMutedDot      = RGB(148, 160, 176);
+
+constexpr COLORREF kColBannerBlueBg  = RGB(236, 244, 254);
+constexpr COLORREF kColBannerBlueBd  = RGB(82, 148, 236);
+constexpr COLORREF kColBannerGrnBg   = RGB(234, 248, 239);
+constexpr COLORREF kColBannerGrnBd   = RGB(46, 168, 96);
+
+HBRUSH g_surfaceBrush = nullptr;
+HBRUSH g_cardBrush = nullptr;
+HBRUSH g_bannerBlueBrush = nullptr;
+HBRUSH g_bannerGrnBrush = nullptr;
 
 std::wstring utf8ToWide(const std::string& s) {
   if (s.empty()) return L"";
@@ -113,77 +143,107 @@ void copyTextToClipboard(HWND owner, const std::wstring& text) {
   CloseClipboard();
 }
 
-// ---- Global handles & state ----
+// ---- Global Handles & App State ----
 HICON g_appIcon = nullptr;
 HICON g_appIconSmall = nullptr;
 std::atomic<HWND> g_main{nullptr};
 HMENU g_menuBar = nullptr;
 HWND g_tooltip = nullptr;
-HFONT g_uiFont = nullptr, g_boldFont = nullptr, g_smallFont = nullptr, g_monoFont = nullptr;
+HFONT g_titleFont = nullptr, g_headingFont = nullptr, g_uiFont = nullptr;
+HFONT g_boldFont = nullptr, g_smallFont = nullptr, g_monoFont = nullptr;
 bool g_trayAdded = false;
 bool g_quitting = false;
 UINT g_msgTaskbarCreated = 0;
 
-// Main window
-HWND g_statusGrp = nullptr, g_status = nullptr, g_infoLine = nullptr, g_subInfoLine = nullptr;
-HWND g_startBtn = nullptr, g_copyIpBtn = nullptr, g_mainLangCombo = nullptr;
-HWND g_approveGrp = nullptr, g_approveLbl = nullptr, g_approveAllowBtn = nullptr, g_approveRejectBtn = nullptr;
-HWND g_clipGrp = nullptr, g_clipLbl = nullptr, g_clipActBtn = nullptr;
-HWND g_logGrp = nullptr, g_logHint = nullptr, g_logLevel = nullptr;
-HWND g_exportLogBtn = nullptr, g_copyLogBtn = nullptr, g_clearLogBtn = nullptr, g_log = nullptr;
-COLORREF g_statusColor = RGB(96, 96, 96);
-std::string g_pendingApproveName;
-std::string g_pendingApproveFp;
+NavPage g_activePage = NavPage::Overview;
+SettingsTab g_activeSettingsTab = SettingsTab::General;
+bool g_configDirty = false;
+bool g_syncingUI = false;
+
+// Shell chrome
+HWND g_sidebar = nullptr;
+HWND g_pageTitle = nullptr, g_pageSubtitle = nullptr, g_dirtyLbl = nullptr;
+HWND g_saveBtn = nullptr, g_startBtn = nullptr;
+
+// Contextual banners (child of main window)
+HWND g_approveBanner = nullptr, g_approveLbl = nullptr, g_approveAllowBtn = nullptr, g_approveRejectBtn = nullptr;
+HWND g_clipBanner = nullptr, g_clipLbl = nullptr, g_clipActBtn = nullptr;
 bool g_showApproveBanner = false;
 bool g_showClipBanner = false;
+std::string g_pendingApproveName;
+std::string g_pendingApproveFp;
+
+// Page containers
+HWND g_pageOverview = nullptr, g_pageScreens = nullptr, g_pageSettings = nullptr;
+HWND g_pageLogs = nullptr, g_pageHelp = nullptr;
+HWND g_setTabGeneral = nullptr, g_setTabInput = nullptr, g_setTabSecurity = nullptr;
+
+// Page 0: Overview controls
+HWND g_ovStatusLbl = nullptr, g_ovReturnHostBtn = nullptr;
+HWND g_ovRoleCaption = nullptr, g_roleSegment = nullptr, g_roleDesc = nullptr;
+HWND g_ovNetTitle = nullptr, g_nameLbl = nullptr, g_name = nullptr;
+HWND g_portLbl = nullptr, g_port = nullptr, g_ipLbl = nullptr, g_ipVal = nullptr;
+HWND g_copyIpBtn = nullptr, g_refreshIpBtn = nullptr;
+// Host section
+HWND g_ovHostStats = nullptr, g_ovHostSec = nullptr, g_ovGoScreensBtn = nullptr, g_ovGoSecBtn = nullptr;
+// Client section
+HWND g_serverLbl = nullptr, g_serverHost = nullptr, g_cliConn = nullptr;
+HWND g_discLbl = nullptr, g_discCombo = nullptr, g_discScanBtn = nullptr, g_discUseBtn = nullptr;
+HWND g_ovClientSec = nullptr;
+// Quick controls card
+HWND g_ovQuickTitle = nullptr, g_ovClipCheck = nullptr, g_ovClipSummary = nullptr, g_ovClipMoreBtn = nullptr;
+HWND g_ovLangLbl = nullptr, g_ovLangCombo = nullptr;
+HWND g_ovSvcCaption = nullptr, g_ovSvcStatus = nullptr, g_ovSvcBtn = nullptr;
+
+// Page 1: Screens & Devices controls
+HWND g_clientNoticeLbl = nullptr, g_switchHostQuickBtn = nullptr;
+HWND g_layoutSummary = nullptr, g_quickLbl = nullptr;
+HWND g_placeLeftBtn = nullptr, g_placeRightBtn = nullptr, g_placeTopBtn = nullptr, g_placeBottomBtn = nullptr;
+HWND g_layoutCanvas = nullptr, g_layoutHint = nullptr;
+HWND g_devicesTitle = nullptr, g_newName = nullptr, g_newIp = nullptr, g_addBtn = nullptr, g_removeBtn = nullptr;
+HWND g_machList = nullptr, g_machOptTitle = nullptr;
+HWND g_optSwap = nullptr, g_optInvV = nullptr, g_optInvH = nullptr;
+HWND g_optScaleLbl = nullptr, g_optScaleCombo = nullptr;
+
+// Page 2: Settings controls
+HWND g_settingsTabSeg = nullptr;
+// Tab 0: General & System
+HWND g_setStartupTitle = nullptr, g_chkAutoStart = nullptr, g_chkLaunchLogin = nullptr, g_chkCloseTray = nullptr;
+HWND g_setLangTitle = nullptr, g_cfgLangLbl = nullptr, g_cfgLangCombo = nullptr, g_cfgLangHint = nullptr;
+HWND g_setSvcTitle = nullptr, g_chkUseWinSvc = nullptr, g_cfgSvcStatus = nullptr;
+HWND g_cfgSvcBtn = nullptr, g_cfgSvcUninstBtn = nullptr;
+// Tab 1: Input & Clipboard
+HWND g_setClipTitle = nullptr, g_clipSync = nullptr, g_clipMaxLbl = nullptr, g_clipMaxEdit = nullptr;
+HWND g_clipTypesLbl = nullptr, g_chkClipText = nullptr, g_chkClipImg = nullptr, g_chkClipFile = nullptr, g_chkClipLazy = nullptr;
+HWND g_chkDragDrop = nullptr;
+HWND g_setEdgeTitle = nullptr, g_dcLbl = nullptr, g_dcEdit = nullptr, g_delayLbl = nullptr, g_delayEdit = nullptr;
+HWND g_chkReqMod = nullptr, g_chkDoubleTap = nullptr;
+HWND g_setErgoTitle = nullptr, g_chkHotkeys = nullptr, g_chkWake = nullptr, g_chkCue = nullptr;
+// Tab 2: Security & Advanced
+HWND g_setSecTitle = nullptr, g_setSecLockHint = nullptr;
+HWND g_chkEncrypt = nullptr, g_chkReqPair = nullptr, g_pinLbl = nullptr, g_pinEdit = nullptr;
+HWND g_fpCaption = nullptr, g_fpValue = nullptr;
+HWND g_setAdvTitle = nullptr, g_chkDiscovery = nullptr, g_backendLbl = nullptr, g_backend = nullptr;
+HWND g_cfgPathCaption = nullptr, g_cfgPathValue = nullptr;
+
+// Page 3: Logs controls
+HWND g_logLevelLbl = nullptr, g_logLevel = nullptr;
+HWND g_exportLogBtn = nullptr, g_copyLogBtn = nullptr, g_clearLogBtn = nullptr, g_log = nullptr;
+
+// Page 4: Help controls
+HWND g_helpVerLbl = nullptr, g_helpSubLbl = nullptr, g_helpShortTitle = nullptr, g_helpShortLbl = nullptr;
+HWND g_helpEdit = nullptr;
+
+// Live visual state
+COLORREF g_statusDotColor = kColMutedDot;
+std::string g_sidebarStatusTitle;
+std::string g_sidebarStatusSub;
+COLORREF g_cliConnColor = kColTextSecondary;
+COLORREF g_ovSvcColor = kColTextSecondary;
 bool g_startFailed = false;
 std::atomic<bool> g_svcOpBusy{false};
 
-// Config sub-window
-HWND g_cfgWin = nullptr;
-HWND g_cfgRoleGrp = nullptr, g_roleServer = nullptr, g_roleClient = nullptr, g_roleDesc = nullptr;
-HWND g_nameLbl = nullptr, g_name = nullptr, g_portLbl = nullptr, g_port = nullptr;
-HWND g_backendLbl = nullptr, g_backend = nullptr;
-HWND g_cfgSrvGrp = nullptr, g_cfgIpInfo = nullptr, g_cfgCopyIpBtn = nullptr, g_cfgRefreshIpBtn = nullptr;
-HWND g_cfgOpenLayoutBtn = nullptr, g_cfgOpenMachinesBtn = nullptr;
-HWND g_cfgCliGrp = nullptr, g_serverLbl = nullptr, g_serverHost = nullptr, g_cliConn = nullptr;
-HWND g_discLbl = nullptr, g_discCombo = nullptr, g_discScanBtn = nullptr, g_discUseBtn = nullptr;
-COLORREF g_cliConnColor = RGB(96, 96, 96);
-
-HWND g_cfgSecGrp = nullptr, g_chkEncrypt = nullptr, g_chkReqPair = nullptr, g_pinLbl = nullptr, g_pinEdit = nullptr;
-HWND g_chkDiscovery = nullptr, g_fpLbl = nullptr;
-
-HWND g_cfgBehavGrp = nullptr;
-HWND g_clipSync = nullptr, g_clipMaxLbl = nullptr, g_clipMaxEdit = nullptr;
-HWND g_chkClipText = nullptr, g_chkClipImg = nullptr, g_chkClipFile = nullptr, g_chkClipLazy = nullptr;
-HWND g_dcLbl = nullptr, g_dcEdit = nullptr, g_delayLbl = nullptr, g_delayEdit = nullptr;
-HWND g_chkReqMod = nullptr, g_chkDoubleTap = nullptr, g_chkHotkeys = nullptr, g_chkDragDrop = nullptr;
-HWND g_chkWake = nullptr, g_chkCue = nullptr, g_chkAutoStart = nullptr, g_chkLaunchLogin = nullptr, g_chkCloseTray = nullptr;
-HWND g_cfgLangLbl = nullptr, g_cfgLangCombo = nullptr, g_cfgLangHint = nullptr;
-
-HWND g_cfgSvcGrp = nullptr, g_chkUseWinSvc = nullptr, g_cfgSvcStatus = nullptr, g_cfgSvcBtn = nullptr, g_cfgSvcUninstBtn = nullptr;
-HWND g_cfgSaveBtn = nullptr, g_cfgCloseBtn = nullptr;
-
-// Screen Layout sub-window
-HWND g_layoutWin = nullptr;
-HWND g_layoutSummary = nullptr, g_layoutHint = nullptr, g_layout = nullptr;
-HWND g_quickLbl = nullptr, g_placeLeftBtn = nullptr, g_placeRightBtn = nullptr;
-HWND g_placeTopBtn = nullptr, g_placeBottomBtn = nullptr;
-HWND g_layoutMachinesBtn = nullptr, g_layoutSaveBtn = nullptr;
-
-// Controlled Machines List sub-window
-HWND g_machinesWin = nullptr;
-HWND g_machAddGrp = nullptr, g_addLbl = nullptr, g_newName = nullptr;
-HWND g_newIpLbl = nullptr, g_newIp = nullptr, g_addBtn = nullptr;
-HWND g_machList = nullptr;
-HWND g_machOptGrp = nullptr, g_optSwap = nullptr, g_optInvV = nullptr, g_optInvH = nullptr;
-HWND g_optScaleLbl = nullptr, g_optScaleCombo = nullptr;
-HWND g_removeBtn = nullptr, g_machLayoutBtn = nullptr, g_machSaveBtn = nullptr, g_machCloseBtn = nullptr;
-
-// Help sub-window
-HWND g_helpWin = nullptr, g_helpEdit = nullptr, g_helpCloseBtn = nullptr;
-
-// App state
+// Core app state
 osyn::AppConfig g_cfg;
 osyn::Engine* g_engine = nullptr;
 osyn::LanDiscovery g_uiDiscovery;
@@ -195,12 +255,61 @@ std::string g_primaryLanIp;
 std::string g_allLanIps;
 int g_localScreenW = 1920, g_localScreenH = 1080;
 int g_selectedIndex = -1;
-bool g_syncingUI = false;
 osyn::ServiceState g_lastSvcState = osyn::ServiceState::NotInstalled;
 osyn::ServiceRuntimeStatus g_svcStatus;
 uint64_t g_svcLogOffset = 0;
 bool g_svcLogInitialized = false;
 DWORD g_lastSvcCheckTick = 0;
+
+// ---- Page Card Painting Metadata ----
+struct CardRectSpec {
+  RECT rc{};
+  COLORREF fill = kColCardBg;
+  COLORREF border = kColCardBorder;
+  bool visible = true;
+};
+struct LineSpec {
+  int x1 = 0, y1 = 0, x2 = 0, y2 = 0;
+  COLORREF color = kColDivider;
+  bool visible = true;
+};
+struct PageVisualSpec {
+  std::vector<CardRectSpec> cards;
+  std::vector<LineSpec> lines;
+  bool hasStatusDot = false;
+  RECT statusDotRect{};
+};
+
+PageVisualSpec g_visOverview, g_visScreens, g_visSetGen, g_visSetInp, g_visSetSec, g_visLogs, g_visHelp;
+
+// ---- Segmented Control Data ----
+struct SegmentData {
+  std::vector<std::wstring> labels;
+  int selected = 0;
+  int hovered = -1;
+  bool enabled = true;
+  bool tracking = false;
+};
+
+// ---- Accent CTA Button State ----
+struct AccentBtnState {
+  bool hovered = false;
+  bool pressed = false;
+  bool tracking = false;
+  bool dangerStyle = false;
+  bool enabled = true;
+};
+AccentBtnState g_ctaState;
+
+// ---- Sidebar Interaction State ----
+struct SidebarState {
+  int hoveredIdx = -1;
+  bool tracking = false;
+  RECT itemRects[osyn::ui::kNavPageCount]{};
+  RECT statusCardRect{};
+  int dividerY = 0;
+};
+SidebarState g_sideState;
 
 LONG WINAPI unhandledCrashFilter(EXCEPTION_POINTERS* ep) {
   wchar_t tmpDir[MAX_PATH] = {};
@@ -239,31 +348,31 @@ struct SvcOpResult {
 };
 
 enum {
-  kIdStart = 100, kIdReturnHost, kIdSvc, kIdSvcUninst, kIdSave, kIdExit, kIdShowMain,
-  kIdMenuSettings, kIdMenuServerCfg, kIdMenuClientCfg, kIdMenuClipSync, kIdCopyIp, kIdRefreshIp,
-  kIdLangAuto, kIdLangZh, kIdLangEn, kIdMainLang, kIdCfgLang,
-  kIdMenuLayout, kIdMenuMachines, kIdHelp, kIdAbout,
+  kIdStart = 100, kIdReturnHost, kIdSvc, kIdSvcUninst, kIdSave, kIdExportLog, kIdExit, kIdShowMain,
+  kIdNavOverview, kIdNavScreens, kIdNavSettings, kIdNavLogs, kIdNavHelp,
+  kIdRoleHost, kIdRoleClient, kIdRoleSegment, kIdSettingsTabSeg,
+  kIdMenuClipSync, kIdCopyIp, kIdRefreshIp, kIdMenuScanLan,
+  kIdLangAuto, kIdLangZh, kIdLangEn, kIdOvLang, kIdCfgLang,
+  kIdHelp, kIdAbout,
   kIdApproveAllow, kIdApproveReject, kIdClipAct,
-  kIdLog, kIdLogLevel, kIdExportLog, kIdCopyLog, kIdClearLog,
-  kIdRoleServer, kIdRoleClient, kIdName, kIdPort, kIdServerHost, kIdBackend,
+  kIdName, kIdPort, kIdServerHost, kIdBackend,
   kIdDiscCombo, kIdDiscScan, kIdDiscUse,
+  kIdOvGoScreens, kIdOvGoSec, kIdOvClipCheck, kIdOvClipMore, kIdOvSvcBtn,
+  kIdSwitchHostQuick,
+  kIdPlaceLeft, kIdPlaceRight, kIdPlaceTop, kIdPlaceBottom,
+  kIdNewName, kIdNewIp, kIdAdd, kIdRemove, kIdMachList,
+  kIdOptSwap, kIdOptInvV, kIdOptInvH, kIdOptScale,
   kIdEncrypt, kIdReqPair, kIdPin, kIdDiscovery,
   kIdClipSync, kIdClipMax, kIdClipText, kIdClipImg, kIdClipFile, kIdClipLazy,
   kIdDeadCorner, kIdDelay, kIdReqMod, kIdDoubleTap, kIdHotkeys, kIdDragDrop,
   kIdWake, kIdCue, kIdAutoStart, kIdLaunchLogin, kIdCloseTray,
-  kIdCfgCopyIp, kIdCfgRefreshIp, kIdCfgOpenLayout, kIdCfgOpenMachines,
-  kIdUseWinSvc, kIdCfgSvc, kIdCfgSvcUninst, kIdCfgSave, kIdCfgClose,
-  kIdPlaceLeft, kIdPlaceRight, kIdPlaceTop, kIdPlaceBottom, kIdLayoutOpenMachines, kIdLayoutSave,
-  kIdNewName, kIdNewIp, kIdAdd, kIdMachList,
-  kIdOptSwap, kIdOptInvV, kIdOptInvH, kIdOptScale,
-  kIdRemove, kIdMachOpenLayout, kIdMachSave, kIdMachClose,
-  kIdHelpClose
+  kIdUseWinSvc, kIdCfgSvc, kIdCfgSvcUninst,
+  kIdLogLevel, kIdCopyLog, kIdClearLog, kIdLog
 };
 
-void showConfigWindow(bool switchRole, osyn::Role targetRole);
-void showLayoutWindow();
-void showMachinesWindow();
-void showHelpWindow();
+// Forward declarations
+void selectPage(NavPage page);
+void selectSettingsTab(SettingsTab tab);
 void saveConfigWithLog();
 void startForegroundEngine();
 void startStop();
@@ -271,14 +380,9 @@ void toggleLockScreenService(HWND hwnd);
 void uninstallLockScreenService(HWND hwnd);
 void refreshAllViews();
 void syncMenuStates();
-void updateMainSummary();
-void updateConfigWindowFromModel();
-void updateLayoutWindowState();
-void refreshMachinesList();
+void updateControlsFromModel();
+void updateScreensAndDevicesState();
 void relayoutMain(HWND hwnd);
-void relayoutConfigWin(HWND hwnd);
-void relayoutLayoutWin(HWND hwnd);
-void relayoutMachinesWin(HWND hwnd);
 HMENU buildMainMenu();
 void rebuildMainMenu(HWND hwnd);
 void rebuildLangCombos();
@@ -286,6 +390,7 @@ void syncLangComboSelection();
 void applyLocalizedTexts();
 void setLanguagePreference(const std::string& pref);
 
+// ---- Helpers ----
 void applyFont(HWND h, HFONT f) { if (h && f) SendMessageW(h, WM_SETFONT, reinterpret_cast<WPARAM>(f), TRUE); }
 
 void addTooltip(HWND owner, HWND target, const char* utf8Text) {
@@ -307,17 +412,10 @@ void setCueBanner(HWND edit, const char* utf8Text) {
   SendMessageW(edit, EM_SETCUEBANNER, TRUE, reinterpret_cast<LPARAM>(w.c_str()));
 }
 
-HWND mkGroup(HWND parent, const char* title) {
-  HWND h = CreateWindowExW(0, L"BUTTON", utf8ToWide(title).c_str(),
-                           WS_CHILD | WS_VISIBLE | BS_GROUPBOX,
-                           0, 0, 100, 100, parent, nullptr, nullptr, nullptr);
-  applyFont(h, g_boldFont ? g_boldFont : g_uiFont);
-  return h;
-}
 HWND mkButton(HWND parent, int id, const char* title, const char* tip = nullptr) {
   HWND h = CreateWindowExW(0, L"BUTTON", utf8ToWide(title).c_str(),
                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                           0, 0, 80, 24, parent, reinterpret_cast<HMENU>(INT_PTR(id)), nullptr, nullptr);
+                           0, 0, 80, 26, parent, reinterpret_cast<HMENU>(INT_PTR(id)), nullptr, nullptr);
   applyFont(h, g_uiFont);
   if (tip) addTooltip(parent, h, tip);
   return h;
@@ -329,30 +427,44 @@ HWND mkCheck(HWND parent, int id, const char* title) {
   applyFont(h, g_uiFont);
   return h;
 }
-HWND mkRadio(HWND parent, int id, const char* title, bool firstInGroup) {
-  DWORD st = WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTORADIOBUTTON | (firstInGroup ? WS_GROUP : 0);
-  HWND h = CreateWindowExW(0, L"BUTTON", utf8ToWide(title).c_str(), st,
-                           0, 0, 180, 20, parent, reinterpret_cast<HMENU>(INT_PTR(id)), nullptr, nullptr);
-  applyFont(h, g_uiFont);
-  return h;
-}
 HWND mkEdit(HWND parent, int id, const char* text, DWORD extraStyle = 0) {
   HWND h = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", utf8ToWide(text).c_str(),
                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_AUTOHSCROLL | extraStyle,
-                           0, 0, 100, 22, parent, reinterpret_cast<HMENU>(INT_PTR(id)), nullptr, nullptr);
+                           0, 0, 100, 24, parent, reinterpret_cast<HMENU>(INT_PTR(id)), nullptr, nullptr);
   applyFont(h, g_uiFont);
   return h;
 }
-HWND mkLabel(HWND parent, const char* text, HFONT font = nullptr) {
+HWND mkLabel(HWND parent, const char* text, HFONT font = nullptr, DWORD extraStyle = 0) {
   HWND h = CreateWindowExW(0, L"STATIC", utf8ToWide(text).c_str(),
-                           WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS,
+                           WS_CHILD | WS_VISIBLE | SS_ENDELLIPSIS | extraStyle,
                            0, 0, 100, 18, parent, nullptr, nullptr, nullptr);
   applyFont(h, font ? font : g_uiFont);
   return h;
 }
-void showGroup(HWND const* ctrls, size_t count, bool visible) {
+HWND mkCombo(HWND parent, int id, HFONT font = nullptr) {
+  HWND h = CreateWindowExW(0, L"COMBOBOX", L"",
+                           WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
+                           0, 0, 140, 140, parent, reinterpret_cast<HMENU>(INT_PTR(id)), nullptr, nullptr);
+  applyFont(h, font ? font : g_uiFont);
+  return h;
+}
+void showCtrls(HWND const* ctrls, size_t count, bool visible) {
   int cmd = visible ? SW_SHOW : SW_HIDE;
   for (size_t i = 0; i < count; ++i) if (ctrls[i]) ShowWindow(ctrls[i], cmd);
+}
+
+void markConfigDirty(bool dirty) {
+  bool changed = (g_configDirty != dirty);
+  g_configDirty = dirty;
+  if (g_dirtyLbl) {
+    setTextUtf8(g_dirtyLbl, dirty ? tr("● 未保存", "● Unsaved") : "");
+    ShowWindow(g_dirtyLbl, dirty ? SW_SHOW : SW_HIDE);
+    InvalidateRect(g_dirtyLbl, nullptr, TRUE);
+  }
+  if (changed) {
+    HWND mainHwnd = g_main.load(std::memory_order_acquire);
+    if (mainHwnd) relayoutMain(mainHwnd);
+  }
 }
 
 void appendLog(const std::string& line) {
@@ -362,10 +474,17 @@ void appendLog(const std::string& line) {
   if (!PostMessageW(mainHwnd, kMsgLog, reinterpret_cast<WPARAM>(copy), 0)) delete copy;
 }
 
-void setStatusText(const std::string& text, COLORREF col) {
-  g_statusColor = col;
-  setTextUtf8(g_status, text);
-  if (g_status) InvalidateRect(g_status, nullptr, TRUE);
+void setLiveStatus(COLORREF dotCol, const std::string& primaryText,
+                   const std::string& shortTitle, const std::string& shortSub) {
+  g_statusDotColor = dotCol;
+  g_sidebarStatusTitle = shortTitle;
+  g_sidebarStatusSub = shortSub;
+  setTextUtf8(g_ovStatusLbl, primaryText);
+  if (g_ovStatusLbl) InvalidateRect(g_ovStatusLbl, nullptr, TRUE);
+  if (g_pageOverview && IsWindowVisible(g_pageOverview) && g_visOverview.hasStatusDot) {
+    InvalidateRect(g_pageOverview, &g_visOverview.statusDotRect, FALSE);
+  }
+  if (g_sidebar) InvalidateRect(g_sidebar, &g_sideState.statusCardRect, FALSE);
 }
 
 std::string selfExePathUtf8() {
@@ -384,6 +503,850 @@ std::string cliExePathSiblingUtf8() {
   return wideToUtf8(cli);
 }
 
+bool isSharingActive() {
+  return g_engine != nullptr || g_lastSvcState == osyn::ServiceState::Running;
+}
+
+// ---- Custom Modern Segmented Control ----
+void segSetLabels(HWND h, const std::vector<std::wstring>& labels) {
+  auto* d = reinterpret_cast<SegmentData*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+  if (!d) return;
+  d->labels = labels;
+  InvalidateRect(h, nullptr, FALSE);
+}
+void segSetSelected(HWND h, int idx) {
+  auto* d = reinterpret_cast<SegmentData*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+  if (!d || d->labels.empty()) return;
+  d->selected = std::clamp(idx, 0, int(d->labels.size()) - 1);
+  InvalidateRect(h, nullptr, FALSE);
+}
+int segGetSelected(HWND h) {
+  auto* d = reinterpret_cast<SegmentData*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+  return d ? d->selected : 0;
+}
+void segSetEnabled(HWND h, bool en) {
+  auto* d = reinterpret_cast<SegmentData*>(GetWindowLongPtrW(h, GWLP_USERDATA));
+  if (!d) return;
+  if (d->enabled != en) {
+    d->enabled = en;
+    InvalidateRect(h, nullptr, FALSE);
+  }
+}
+
+LRESULT CALLBACK segmentProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+  auto* d = reinterpret_cast<SegmentData*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+  switch (msg) {
+    case WM_CREATE: {
+      SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(new SegmentData()));
+      return 0;
+    }
+    case WM_DESTROY: {
+      delete d;
+      SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+      return 0;
+    }
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+      PAINTSTRUCT ps{};
+      HDC screenDc = BeginPaint(hwnd, &ps);
+      RECT rc{}; GetClientRect(hwnd, &rc);
+      int w = std::max(1, int(rc.right - rc.left)), h = std::max(1, int(rc.bottom - rc.top));
+      HDC dc = CreateCompatibleDC(screenDc);
+      HBITMAP bmp = CreateCompatibleBitmap(screenDc, w, h);
+      HBITMAP oldBmp = reinterpret_cast<HBITMAP>(SelectObject(dc, bmp));
+
+      // Blend corners cleanly with parent card/surface bg
+      HWND par = GetParent(hwnd);
+      HBRUSH bgBr = (par == g_pageSettings) ? g_surfaceBrush : g_cardBrush;
+      FillRect(dc, &rc, bgBr ? bgBr : static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+
+      // Outer rounded pill track
+      HBRUSH trackBr = CreateSolidBrush(RGB(234, 238, 244));
+      HPEN trackPen = CreatePen(PS_SOLID, 1, RGB(214, 221, 230));
+      HBRUSH ob = reinterpret_cast<HBRUSH>(SelectObject(dc, trackBr));
+      HPEN op = reinterpret_cast<HPEN>(SelectObject(dc, trackPen));
+      RoundRect(dc, 0, 0, w, h, S(8), S(8));
+      SelectObject(dc, op); DeleteObject(trackPen);
+      SelectObject(dc, ob); DeleteObject(trackBr);
+
+      if (d && !d->labels.empty()) {
+        int n = int(d->labels.size());
+        int inset = S(3);
+        int innerW = std::max(1, w - inset * 2);
+        SetBkMode(dc, TRANSPARENT);
+        for (int i = 0; i < n; ++i) {
+          int x1 = inset + (innerW * i) / n;
+          int x2 = inset + (innerW * (i + 1)) / n;
+          RECT sr = {x1, inset, x2, h - inset};
+          bool sel = (i == d->selected);
+          bool hov = (d->enabled && !sel && i == d->hovered);
+          if (sel) {
+            HBRUSH sb = CreateSolidBrush(d->enabled ? kColCardBg : RGB(244, 246, 249));
+            HPEN sp = CreatePen(PS_SOLID, 1, d->enabled ? RGB(204, 212, 224) : RGB(216, 221, 228));
+            HBRUSH o1 = reinterpret_cast<HBRUSH>(SelectObject(dc, sb));
+            HPEN o2 = reinterpret_cast<HPEN>(SelectObject(dc, sp));
+            RoundRect(dc, sr.left, sr.top, sr.right, sr.bottom, S(6), S(6));
+            SelectObject(dc, o2); DeleteObject(sp);
+            SelectObject(dc, o1); DeleteObject(sb);
+          } else if (hov) {
+            HBRUSH hb = CreateSolidBrush(RGB(224, 230, 238));
+            HPEN hp = static_cast<HPEN>(GetStockObject(NULL_PEN));
+            HBRUSH o1 = reinterpret_cast<HBRUSH>(SelectObject(dc, hb));
+            HPEN o2 = reinterpret_cast<HPEN>(SelectObject(dc, hp));
+            RoundRect(dc, sr.left, sr.top, sr.right, sr.bottom, S(6), S(6));
+            SelectObject(dc, o2); SelectObject(dc, o1); DeleteObject(hb);
+          }
+          HFONT oldF = reinterpret_cast<HFONT>(SelectObject(dc, sel ? g_boldFont : g_uiFont));
+          SetTextColor(dc, !d->enabled ? RGB(140, 148, 160) : (sel ? kColAccent : kColTextPrimary));
+          DrawTextW(dc, d->labels[size_t(i)].c_str(), int(d->labels[size_t(i)].size()), &sr,
+                    DT_CENTER | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+          if (oldF) SelectObject(dc, oldF);
+        }
+      }
+
+      BitBlt(screenDc, 0, 0, w, h, dc, 0, 0, SRCCOPY);
+      SelectObject(dc, oldBmp); DeleteObject(bmp); DeleteDC(dc);
+      EndPaint(hwnd, &ps);
+      return 0;
+    }
+    case WM_MOUSEMOVE: {
+      if (d && d->enabled && !d->labels.empty()) {
+        if (!d->tracking) {
+          TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+          TrackMouseEvent(&tme);
+          d->tracking = true;
+        }
+        RECT rc{}; GetClientRect(hwnd, &rc);
+        int w = std::max(1, int(rc.right - rc.left));
+        int idx = std::clamp((GET_X_LPARAM(lParam) * int(d->labels.size())) / w, 0, int(d->labels.size()) - 1);
+        if (idx != d->hovered) { d->hovered = idx; InvalidateRect(hwnd, nullptr, FALSE); }
+      }
+      return 0;
+    }
+    case WM_MOUSELEAVE: {
+      if (d) { d->tracking = false; if (d->hovered != -1) { d->hovered = -1; InvalidateRect(hwnd, nullptr, FALSE); } }
+      return 0;
+    }
+    case WM_LBUTTONDOWN: {
+      if (d && d->enabled && !d->labels.empty()) {
+        RECT rc{}; GetClientRect(hwnd, &rc);
+        int w = std::max(1, int(rc.right - rc.left));
+        int idx = std::clamp((GET_X_LPARAM(lParam) * int(d->labels.size())) / w, 0, int(d->labels.size()) - 1);
+        if (idx != d->selected) {
+          d->selected = idx;
+          InvalidateRect(hwnd, nullptr, FALSE);
+          int id = GetDlgCtrlID(hwnd);
+          SendMessageW(g_main.load(std::memory_order_acquire), WM_COMMAND, MAKEWPARAM(id, BN_CLICKED), reinterpret_cast<LPARAM>(hwnd));
+        }
+      }
+      return 0;
+    }
+    default: break;
+  }
+  return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// ---- Custom Modern Primary CTA Button ----
+LRESULT CALLBACK accentBtnProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+  switch (msg) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+      PAINTSTRUCT ps{};
+      HDC screenDc = BeginPaint(hwnd, &ps);
+      RECT rc{}; GetClientRect(hwnd, &rc);
+      int w = std::max(1, int(rc.right - rc.left)), h = std::max(1, int(rc.bottom - rc.top));
+      HDC dc = CreateCompatibleDC(screenDc);
+      HBITMAP bmp = CreateCompatibleBitmap(screenDc, w, h);
+      HBITMAP oldBmp = reinterpret_cast<HBITMAP>(SelectObject(dc, bmp));
+
+      FillRect(dc, &rc, g_cardBrush ? g_cardBrush : static_cast<HBRUSH>(GetStockObject(WHITE_BRUSH)));
+
+      COLORREF fill = kColAccent;
+      if (!g_ctaState.enabled) fill = RGB(178, 186, 198);
+      else if (g_ctaState.dangerStyle) fill = g_ctaState.pressed ? kColDangerPress : (g_ctaState.hovered ? kColDangerHover : kColDanger);
+      else fill = g_ctaState.pressed ? kColAccentPress : (g_ctaState.hovered ? kColAccentHover : kColAccent);
+
+      HBRUSH br = CreateSolidBrush(fill);
+      HPEN pen = CreatePen(PS_SOLID, 1, fill);
+      HBRUSH ob = reinterpret_cast<HBRUSH>(SelectObject(dc, br));
+      HPEN op = reinterpret_cast<HPEN>(SelectObject(dc, pen));
+      RoundRect(dc, 0, 0, w, h, S(8), S(8));
+      SelectObject(dc, op); DeleteObject(pen);
+      SelectObject(dc, ob); DeleteObject(br);
+
+      wchar_t buf[128] = {};
+      int len = GetWindowTextW(hwnd, buf, 128);
+      SetBkMode(dc, TRANSPARENT);
+      SetTextColor(dc, RGB(255, 255, 255));
+      HFONT of = reinterpret_cast<HFONT>(SelectObject(dc, g_boldFont));
+      DrawTextW(dc, buf, len, &rc, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+      if (of) SelectObject(dc, of);
+
+      BitBlt(screenDc, 0, 0, w, h, dc, 0, 0, SRCCOPY);
+      SelectObject(dc, oldBmp); DeleteObject(bmp); DeleteDC(dc);
+      EndPaint(hwnd, &ps);
+      return 0;
+    }
+    case WM_MOUSEMOVE: {
+      if (g_ctaState.enabled) {
+        if (!g_ctaState.tracking) {
+          TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+          TrackMouseEvent(&tme);
+          g_ctaState.tracking = true;
+        }
+        if (!g_ctaState.hovered) { g_ctaState.hovered = true; InvalidateRect(hwnd, nullptr, FALSE); }
+      }
+      return 0;
+    }
+    case WM_MOUSELEAVE:
+      g_ctaState.tracking = false;
+      g_ctaState.hovered = false;
+      g_ctaState.pressed = false;
+      InvalidateRect(hwnd, nullptr, FALSE);
+      return 0;
+    case WM_LBUTTONDOWN:
+      if (g_ctaState.enabled) {
+        g_ctaState.pressed = true;
+        SetCapture(hwnd);
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      return 0;
+    case WM_LBUTTONUP: {
+      bool wasPressed = g_ctaState.pressed;
+      g_ctaState.pressed = false;
+      if (GetCapture() == hwnd) ReleaseCapture();
+      InvalidateRect(hwnd, nullptr, FALSE);
+      if (wasPressed && g_ctaState.enabled) {
+        RECT rc{}; GetClientRect(hwnd, &rc);
+        POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+        if (PtInRect(&rc, pt)) {
+          SendMessageW(g_main.load(std::memory_order_acquire), WM_COMMAND, MAKEWPARAM(kIdStart, BN_CLICKED), reinterpret_cast<LPARAM>(hwnd));
+        }
+      }
+      return 0;
+    }
+    default: break;
+  }
+  return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// ---- Custom Left Navigation Sidebar ----
+void drawNavIcon(HDC dc, int pageIdx, int cx, int cy, COLORREF col) {
+  HPEN pen = CreatePen(PS_SOLID, std::max(1, S(1)), col);
+  HPEN oldP = reinterpret_cast<HPEN>(SelectObject(dc, pen));
+  HBRUSH oldB = reinterpret_cast<HBRUSH>(SelectObject(dc, GetStockObject(HOLLOW_BRUSH)));
+  int r = S(6);
+  switch (pageIdx) {
+    case 0: {  // Overview (house)
+      POINT roof[3] = {{cx - r, cy - S(1)}, {cx, cy - r}, {cx + r, cy - S(1)}};
+      Polyline(dc, roof, 3);
+      Rectangle(dc, cx - r + S(2), cy - S(1), cx + r - S(1), cy + r);
+      break;
+    }
+    case 1: {  // Screens & Devices (dual displays)
+      Rectangle(dc, cx - r, cy - S(4), cx + S(1), cy + S(3));
+      Rectangle(dc, cx, cy - S(2), cx + r + S(1), cy + S(5));
+      break;
+    }
+    case 2: {  // Settings (sliders/gear)
+      Ellipse(dc, cx - r + S(1), cy - r + S(1), cx + r, cy + r);
+      Ellipse(dc, cx - S(2), cy - S(2), cx + S(3), cy + S(3));
+      break;
+    }
+    case 3: {  // Logs (terminal box + prompt)
+      Rectangle(dc, cx - r, cy - S(5), cx + r + S(1), cy + S(5));
+      MoveToEx(dc, cx - S(3), cy - S(2), nullptr); LineTo(dc, cx - S(1), cy); LineTo(dc, cx - S(3), cy + S(2));
+      MoveToEx(dc, cx + S(1), cy + S(2), nullptr); LineTo(dc, cx + S(4), cy + S(2));
+      break;
+    }
+    case 4: {  // Help (circle + ?)
+      Ellipse(dc, cx - r, cy - r, cx + r + S(1), cy + r + S(1));
+      SetBkMode(dc, TRANSPARENT);
+      SetTextColor(dc, col);
+      RECT qr = {cx - r, cy - r, cx + r + S(1), cy + r + S(1)};
+      HFONT of = reinterpret_cast<HFONT>(SelectObject(dc, g_smallFont));
+      DrawTextW(dc, L"?", 1, &qr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+      if (of) SelectObject(dc, of);
+      break;
+    }
+    default: break;
+  }
+  SelectObject(dc, oldB);
+  SelectObject(dc, oldP);
+  DeleteObject(pen);
+}
+
+LRESULT CALLBACK sidebarProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+  switch (msg) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+      PAINTSTRUCT ps{};
+      HDC screenDc = BeginPaint(hwnd, &ps);
+      RECT rc{}; GetClientRect(hwnd, &rc);
+      int w = std::max(1, int(rc.right - rc.left)), h = std::max(1, int(rc.bottom - rc.top));
+      HDC dc = CreateCompatibleDC(screenDc);
+      HBITMAP bmp = CreateCompatibleBitmap(screenDc, w, h);
+      HBITMAP oldBmp = reinterpret_cast<HBITMAP>(SelectObject(dc, bmp));
+
+      HBRUSH bg = CreateSolidBrush(kColSidebarBg);
+      FillRect(dc, &rc, bg); DeleteObject(bg);
+
+      // Right 1px divider
+      RECT divRc = {w - 1, 0, w, h};
+      HBRUSH divBr = CreateSolidBrush(kColCardBorder);
+      FillRect(dc, &divRc, divBr); DeleteObject(divBr);
+
+      SetBkMode(dc, TRANSPARENT);
+
+      // Brand header
+      if (g_appIcon) {
+        DrawIconEx(dc, S(16), S(16), g_appIcon, S(30), S(30), 0, nullptr, DI_NORMAL);
+      }
+      HFONT oldF = reinterpret_cast<HFONT>(SelectObject(dc, g_headingFont));
+      SetTextColor(dc, kColTextPrimary);
+      RECT titleR = {S(54), S(14), w - S(10), S(34)};
+      DrawTextW(dc, L"OpenSynergy", -1, &titleR, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+      SelectObject(dc, g_smallFont);
+      SetTextColor(dc, kColTextSecondary);
+      std::wstring brandSub = L"v0.0.5 · " + wTr(g_cfg.role == osyn::Role::Client ? "被控机" : "主机",
+                                                  g_cfg.role == osyn::Role::Client ? "Client" : "Host");
+      RECT subR = {S(54), S(33), w - S(10), S(48)};
+      DrawTextW(dc, brandSub.c_str(), int(brandSub.size()), &subR, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+      // Layout nav items & footer dynamically
+      int statusH = S(62);
+      int statusY = h - S(14) - statusH;
+      g_sideState.statusCardRect = {S(12), statusY, w - S(12), statusY + statusH};
+
+      int itemH = S(34), itemGap = S(4);
+      int ny = S(64);
+      for (int i = 0; i < 4; ++i) {
+        g_sideState.itemRects[i] = {S(10), ny, w - S(10), ny + itemH};
+        ny += itemH + itemGap;
+      }
+      int helpY = statusY - S(12) - itemH;
+      g_sideState.itemRects[4] = {S(10), helpY, w - S(10), helpY + itemH};
+      g_sideState.dividerY = helpY - S(9);
+
+      // Divider above Help
+      RECT navDiv = {S(14), g_sideState.dividerY, w - S(14), g_sideState.dividerY + 1};
+      HBRUSH ndBr = CreateSolidBrush(kColCardBorder);
+      FillRect(dc, &navDiv, ndBr); DeleteObject(ndBr);
+
+      // Draw each nav item
+      for (int i = 0; i < osyn::ui::kNavPageCount; ++i) {
+        const RECT& ir = g_sideState.itemRects[i];
+        bool sel = (int(g_activePage) == i);
+        bool hov = (!sel && g_sideState.hoveredIdx == i);
+        if (sel || hov) {
+          HBRUSH pb = CreateSolidBrush(sel ? kColAccentSoft : kColHoverSoft);
+          HPEN pp = static_cast<HPEN>(GetStockObject(NULL_PEN));
+          HBRUSH ob = reinterpret_cast<HBRUSH>(SelectObject(dc, pb));
+          HPEN op = reinterpret_cast<HPEN>(SelectObject(dc, pp));
+          RoundRect(dc, ir.left, ir.top, ir.right, ir.bottom, S(8), S(8));
+          SelectObject(dc, op); SelectObject(dc, ob); DeleteObject(pb);
+          if (sel) {
+            HBRUSH ab = CreateSolidBrush(kColAccent);
+            RECT bar = {ir.left + S(1), ir.top + S(7), ir.left + S(4), ir.bottom - S(7)};
+            FillRect(dc, &bar, ab); DeleteObject(ab);
+          }
+        }
+        COLORREF fg = sel ? kColAccent : kColTextPrimary;
+        drawNavIcon(dc, i, ir.left + S(18), (ir.top + ir.bottom) / 2, fg);
+
+        // Optional badge for Screens (client count)
+        int rightEdge = ir.right - S(8);
+        if (i == int(NavPage::Screens)) {
+          size_t count = (isSharingActive() && g_cfg.role == osyn::Role::Server && !g_connectedNames.empty())
+                             ? g_connectedNames.size()
+                             : (g_cfg.screens.size() > 1 ? g_cfg.screens.size() - 1 : 0);
+          if (count > 0) {
+            std::wstring btxt = std::to_wstring(count);
+            SelectObject(dc, g_smallFont);
+            SIZE bsz{}; GetTextExtentPoint32W(dc, btxt.c_str(), int(btxt.size()), &bsz);
+            int bw = std::max(S(18), int(bsz.cx) + S(10)), bh = S(17);
+            RECT br = {rightEdge - bw, (ir.top + ir.bottom - bh) / 2, rightEdge, (ir.top + ir.bottom + bh) / 2};
+            HBRUSH bb = CreateSolidBrush(sel ? RGB(196, 220, 250) : RGB(222, 228, 236));
+            HPEN bp = static_cast<HPEN>(GetStockObject(NULL_PEN));
+            HBRUSH ob = reinterpret_cast<HBRUSH>(SelectObject(dc, bb));
+            HPEN op = reinterpret_cast<HPEN>(SelectObject(dc, bp));
+            RoundRect(dc, br.left, br.top, br.right, br.bottom, S(8), S(8));
+            SelectObject(dc, op); SelectObject(dc, ob); DeleteObject(bb);
+            SetTextColor(dc, sel ? kColAccent : kColTextSecondary);
+            DrawTextW(dc, btxt.c_str(), int(btxt.size()), &br, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+            rightEdge = br.left - S(6);
+          }
+        }
+
+        SelectObject(dc, sel ? g_boldFont : g_uiFont);
+        SetTextColor(dc, fg);
+        std::wstring lbl = utf8ToWide(osyn::ui::navPageLabel(NavPage(i)));
+        RECT tr = {ir.left + S(34), ir.top, rightEdge, ir.bottom};
+        DrawTextW(dc, lbl.c_str(), int(lbl.size()), &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+      }
+
+      // Bottom Live Status Card
+      {
+        const RECT& sc = g_sideState.statusCardRect;
+        HBRUSH cb = CreateSolidBrush(kColCardBg);
+        HPEN cp = CreatePen(PS_SOLID, 1, kColCardBorder);
+        HBRUSH ob = reinterpret_cast<HBRUSH>(SelectObject(dc, cb));
+        HPEN op = reinterpret_cast<HPEN>(SelectObject(dc, cp));
+        RoundRect(dc, sc.left, sc.top, sc.right, sc.bottom, S(8), S(8));
+        SelectObject(dc, op); DeleteObject(cp);
+        SelectObject(dc, ob); DeleteObject(cb);
+
+        // Status dot
+        int dr = S(4);
+        int dx = sc.left + S(14), dy = sc.top + S(19);
+        HBRUSH db = CreateSolidBrush(g_statusDotColor);
+        HPEN dp = CreatePen(PS_SOLID, 1, g_statusDotColor);
+        HBRUSH o1 = reinterpret_cast<HBRUSH>(SelectObject(dc, db));
+        HPEN o2 = reinterpret_cast<HPEN>(SelectObject(dc, dp));
+        Ellipse(dc, dx - dr, dy - dr, dx + dr, dy + dr);
+        SelectObject(dc, o2); DeleteObject(dp);
+        SelectObject(dc, o1); DeleteObject(db);
+
+        SelectObject(dc, g_boldFont);
+        SetTextColor(dc, kColTextPrimary);
+        std::wstring stT = utf8ToWide(g_sidebarStatusTitle);
+        RECT tr1 = {sc.left + S(25), sc.top + S(10), sc.right - S(8), sc.top + S(28)};
+        DrawTextW(dc, stT.c_str(), int(stT.size()), &tr1, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        SelectObject(dc, g_smallFont);
+        SetTextColor(dc, kColTextSecondary);
+        std::wstring stS = utf8ToWide(g_sidebarStatusSub);
+        RECT tr2 = {sc.left + S(10), sc.top + S(33), sc.right - S(8), sc.bottom - S(8)};
+        DrawTextW(dc, stS.c_str(), int(stS.size()), &tr2, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+      }
+
+      if (oldF) SelectObject(dc, oldF);
+      BitBlt(screenDc, 0, 0, w, h, dc, 0, 0, SRCCOPY);
+      SelectObject(dc, oldBmp); DeleteObject(bmp); DeleteDC(dc);
+      EndPaint(hwnd, &ps);
+      return 0;
+    }
+    case WM_MOUSEMOVE: {
+      if (!g_sideState.tracking) {
+        TRACKMOUSEEVENT tme{sizeof(tme), TME_LEAVE, hwnd, 0};
+        TrackMouseEvent(&tme);
+        g_sideState.tracking = true;
+      }
+      POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+      int hit = -1;
+      for (int i = 0; i < osyn::ui::kNavPageCount; ++i) {
+        if (PtInRect(&g_sideState.itemRects[i], pt)) { hit = i; break; }
+      }
+      if (hit != g_sideState.hoveredIdx) {
+        g_sideState.hoveredIdx = hit;
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      return 0;
+    }
+    case WM_MOUSELEAVE:
+      g_sideState.tracking = false;
+      if (g_sideState.hoveredIdx != -1) {
+        g_sideState.hoveredIdx = -1;
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      return 0;
+    case WM_LBUTTONDOWN: {
+      POINT pt{GET_X_LPARAM(lParam), GET_Y_LPARAM(lParam)};
+      for (int i = 0; i < osyn::ui::kNavPageCount; ++i) {
+        if (PtInRect(&g_sideState.itemRects[i], pt)) {
+          selectPage(NavPage(i));
+          break;
+        }
+      }
+      return 0;
+    }
+    default: break;
+  }
+  return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// ---- Page Container Proc (paints clean white cards on #F6F8FB surface & forwards commands) ----
+LRESULT CALLBACK pageContainerProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+  auto* spec = reinterpret_cast<PageVisualSpec*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+  switch (msg) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+      PAINTSTRUCT ps{};
+      HDC dc = BeginPaint(hwnd, &ps);
+      RECT rc{}; GetClientRect(hwnd, &rc);
+      FillRect(dc, &rc, g_surfaceBrush);
+      if (spec) {
+        for (const auto& c : spec->cards) {
+          if (!c.visible) continue;
+          HBRUSH cb = CreateSolidBrush(c.fill);
+          HPEN cp = CreatePen(PS_SOLID, 1, c.border);
+          HBRUSH ob = reinterpret_cast<HBRUSH>(SelectObject(dc, cb));
+          HPEN op = reinterpret_cast<HPEN>(SelectObject(dc, cp));
+          RoundRect(dc, c.rc.left, c.rc.top, c.rc.right, c.rc.bottom, S(10), S(10));
+          SelectObject(dc, op); DeleteObject(cp);
+          SelectObject(dc, ob); DeleteObject(cb);
+        }
+        for (const auto& ln : spec->lines) {
+          if (!ln.visible) continue;
+          HPEN lp = CreatePen(PS_SOLID, 1, ln.color);
+          HPEN op = reinterpret_cast<HPEN>(SelectObject(dc, lp));
+          MoveToEx(dc, ln.x1, ln.y1, nullptr);
+          LineTo(dc, ln.x2, ln.y2);
+          SelectObject(dc, op); DeleteObject(lp);
+        }
+        if (spec->hasStatusDot) {
+          HBRUSH db = CreateSolidBrush(g_statusDotColor);
+          HPEN dp = CreatePen(PS_SOLID, 1, g_statusDotColor);
+          HBRUSH ob = reinterpret_cast<HBRUSH>(SelectObject(dc, db));
+          HPEN op = reinterpret_cast<HPEN>(SelectObject(dc, dp));
+          Ellipse(dc, spec->statusDotRect.left, spec->statusDotRect.top,
+                  spec->statusDotRect.right, spec->statusDotRect.bottom);
+          SelectObject(dc, op); DeleteObject(dp);
+          SelectObject(dc, ob); DeleteObject(db);
+        }
+      }
+      EndPaint(hwnd, &ps);
+      return 0;
+    }
+    case WM_CTLCOLORSTATIC:
+    case WM_CTLCOLORBTN: {
+      HDC hdc = reinterpret_cast<HDC>(wParam);
+      HWND ctrl = reinterpret_cast<HWND>(lParam);
+      SetBkMode(hdc, OPAQUE);
+      if (ctrl == g_clientNoticeLbl) {
+        SetBkColor(hdc, kColBannerBlueBg);
+        SetTextColor(hdc, kColTextPrimary);
+        return reinterpret_cast<LRESULT>(g_bannerBlueBrush);
+      }
+      SetBkColor(hdc, kColCardBg);
+      if (ctrl == g_cliConn) SetTextColor(hdc, g_cliConnColor);
+      else if (ctrl == g_ovSvcStatus) SetTextColor(hdc, g_ovSvcColor);
+      else if (ctrl == g_helpShortTitle) SetTextColor(hdc, kColAccent);
+      else if (ctrl == g_roleDesc || ctrl == g_ovHostSec || ctrl == g_ovClientSec ||
+               ctrl == g_ovClipSummary || ctrl == g_layoutHint || ctrl == g_machOptTitle ||
+               ctrl == g_cfgLangHint || ctrl == g_cfgSvcStatus || ctrl == g_setSecLockHint ||
+               ctrl == g_cfgPathValue || ctrl == g_helpSubLbl || ctrl == g_quickLbl ||
+               ctrl == g_ovRoleCaption || ctrl == g_nameLbl || ctrl == g_portLbl || ctrl == g_ipLbl ||
+               ctrl == g_serverLbl || ctrl == g_discLbl || ctrl == g_ovSvcCaption ||
+               ctrl == g_clipMaxLbl || ctrl == g_clipTypesLbl || ctrl == g_dcLbl || ctrl == g_delayLbl ||
+               ctrl == g_pinLbl || ctrl == g_fpCaption || ctrl == g_backendLbl || ctrl == g_cfgPathCaption ||
+               ctrl == g_logLevelLbl) {
+        SetTextColor(hdc, kColTextSecondary);
+      } else {
+        SetTextColor(hdc, kColTextPrimary);
+      }
+      return reinterpret_cast<LRESULT>(g_cardBrush);
+    }
+    case WM_COMMAND:
+    case WM_NOTIFY:
+      return SendMessageW(g_main.load(std::memory_order_acquire), msg, wParam, lParam);
+    default: break;
+  }
+  return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// ---- Contextual Banner Container Proc ----
+LRESULT CALLBACK bannerProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+  bool isBlue = (hwnd == g_approveBanner);
+  switch (msg) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+      PAINTSTRUCT ps{};
+      HDC dc = BeginPaint(hwnd, &ps);
+      RECT rc{}; GetClientRect(hwnd, &rc);
+      FillRect(dc, &rc, g_surfaceBrush);
+      HBRUSH cb = CreateSolidBrush(isBlue ? kColBannerBlueBg : kColBannerGrnBg);
+      HPEN cp = CreatePen(PS_SOLID, 1, isBlue ? kColBannerBlueBd : kColBannerGrnBd);
+      HBRUSH ob = reinterpret_cast<HBRUSH>(SelectObject(dc, cb));
+      HPEN op = reinterpret_cast<HPEN>(SelectObject(dc, cp));
+      RoundRect(dc, rc.left, rc.top, rc.right, rc.bottom, S(8), S(8));
+      SelectObject(dc, op); DeleteObject(cp);
+      SelectObject(dc, ob); DeleteObject(cb);
+      EndPaint(hwnd, &ps);
+      return 0;
+    }
+    case WM_CTLCOLORSTATIC: {
+      HDC hdc = reinterpret_cast<HDC>(wParam);
+      SetBkMode(hdc, OPAQUE);
+      SetBkColor(hdc, isBlue ? kColBannerBlueBg : kColBannerGrnBg);
+      SetTextColor(hdc, isBlue ? RGB(18, 72, 148) : RGB(18, 102, 52));
+      return reinterpret_cast<LRESULT>(isBlue ? g_bannerBlueBrush : g_bannerGrnBrush);
+    }
+    case WM_COMMAND:
+      return SendMessageW(g_main.load(std::memory_order_acquire), msg, wParam, lParam);
+    default: break;
+  }
+  return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+// ============================================================================
+//  Interactive Precision Blueprint Screen Layout Canvas
+// ============================================================================
+osyn::ui::LayoutDragSession g_dragSession;
+
+int legendHeightPx() { return S(26); }
+
+osyn::ui::CanvasTransform currentWinTransform(HWND hwnd) {
+  RECT rc{}; GetClientRect(hwnd, &rc);
+  return osyn::ui::computeCanvasTransform(
+      g_cfg.screens, double(rc.right - rc.left),
+      std::max(20.0, double(rc.bottom - rc.top - legendHeightPx())), double(S(16)));
+}
+
+LRESULT CALLBACK layoutCanvasProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+  switch (msg) {
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+      PAINTSTRUCT ps{};
+      HDC screenDc = BeginPaint(hwnd, &ps);
+      RECT rc{}; GetClientRect(hwnd, &rc);
+      int cw = std::max(1, int(rc.right - rc.left));
+      int ch = std::max(1, int(rc.bottom - rc.top));
+      int legH = legendHeightPx();
+      int canvasH = std::max(1, ch - legH);
+      int pad = S(16);
+
+      HDC dc = CreateCompatibleDC(screenDc);
+      HBITMAP bmp = CreateCompatibleBitmap(screenDc, cw, ch);
+      HBITMAP oldBmp = reinterpret_cast<HBITMAP>(SelectObject(dc, bmp));
+
+      HBRUSH bg = CreateSolidBrush(RGB(27, 32, 40));
+      FillRect(dc, &rc, bg); DeleteObject(bg);
+
+      // Architectural dot grid
+      int gridStep = S(20);
+      HBRUSH dotBr = CreateSolidBrush(RGB(48, 56, 68));
+      for (int gx = gridStep; gx < cw; gx += gridStep) {
+        for (int gy = gridStep; gy < canvasH; gy += gridStep) {
+          RECT dr = {gx, gy, gx + 2, gy + 2};
+          FillRect(dc, &dr, dotBr);
+        }
+      }
+      DeleteObject(dotBr);
+
+      auto tf = (g_dragSession.active() && g_dragSession.tf.scale > 0) ? g_dragSession.tf : currentWinTransform(hwnd);
+      double scale = tf.scale;
+      int ox = tf.ox, oy = tf.oy;
+
+      HFONT oldFont = g_uiFont ? reinterpret_cast<HFONT>(SelectObject(dc, g_uiFont)) : nullptr;
+      SetBkMode(dc, TRANSPARENT);
+
+      // Ghost drop prompt when only Host exists
+      if (g_cfg.screens.size() == 1) {
+        const auto& h = g_cfg.screens[0];
+        int gx = pad + int((h.x + h.w + 40 - ox) * scale);
+        int gy = pad + int((h.y - oy) * scale);
+        int gw = std::max(S(96), int(h.w * scale));
+        int gh = std::max(S(56), int(h.h * scale));
+        HPEN gp = CreatePen(PS_DASH, 1, RGB(120, 134, 152));
+        HBRUSH gb = CreateSolidBrush(RGB(34, 40, 50));
+        HPEN op = reinterpret_cast<HPEN>(SelectObject(dc, gp));
+        HBRUSH ob = reinterpret_cast<HBRUSH>(SelectObject(dc, gb));
+        RoundRect(dc, gx, gy, gx + gw, gy + gh, S(6), S(6));
+        SelectObject(dc, ob); DeleteObject(gb);
+        SelectObject(dc, op); DeleteObject(gp);
+        SetTextColor(dc, RGB(180, 192, 208));
+        if (g_smallFont) SelectObject(dc, g_smallFont);
+        std::wstring tip = wTr("在下方添加被控机\n然后拖动至此排列边缘", "Add a client below\nand drag to arrange");
+        RECT tr = {gx + S(6), gy + S(12), gx + gw - S(6), gy + gh - S(6)};
+        DrawTextW(dc, tip.c_str(), int(tip.size()), &tr, DT_CENTER | DT_WORDBREAK);
+      }
+
+      bool runningHost = isSharingActive() && g_cfg.role == osyn::Role::Server;
+      auto drawScreenCard = [&](size_t i) {
+        auto& s = g_cfg.screens[i];
+        bool online = !s.isHost && g_connectedNames.count(s.name) != 0;
+        bool isActive = runningHost && ((s.isHost && g_activeScreen.empty()) || (!s.isHost && g_activeScreen == s.name));
+        bool isSelected = (int(i) == g_selectedIndex);
+        bool isDragging = (int(i) == g_dragSession.draggingIndex);
+
+        int x = pad + int((s.x - ox) * scale);
+        int y = pad + int((s.y - oy) * scale);
+        int w = std::max(S(30), int(s.w * scale));
+        int h = std::max(S(30), int(s.h * scale));
+        COLORREF fillCol = s.isHost ? RGB(38, 107, 194) : (online ? RGB(38, 140, 92) : RGB(72, 84, 102));
+        COLORREF borderCol = isActive ? RGB(250, 191, 61) : ((isDragging || isSelected) ? RGB(144, 214, 255) : RGB(185, 198, 214));
+        int penW = isActive ? 3 : ((isDragging || isSelected) ? 2 : 1);
+
+        HBRUSH br = CreateSolidBrush(fillCol);
+        HBRUSH oldBr = reinterpret_cast<HBRUSH>(SelectObject(dc, br));
+        HPEN pen = CreatePen(PS_SOLID, penW, borderCol);
+        HPEN oldPen = reinterpret_cast<HPEN>(SelectObject(dc, pen));
+        RoundRect(dc, x, y, x + w, y + h, S(6), S(6));
+        SelectObject(dc, oldPen); DeleteObject(pen);
+        SelectObject(dc, oldBr); DeleteObject(br);
+
+        // Multi-monitor sub-screen dividers
+        if (s.monitors.size() > 1) {
+          int minMx = s.monitors[0].x, minMy = s.monitors[0].y;
+          for (const auto& m : s.monitors) { minMx = std::min(minMx, m.x); minMy = std::min(minMy, m.y); }
+          HPEN mPen = CreatePen(PS_DOT, 1, RGB(210, 225, 240));
+          HBRUSH hollow = static_cast<HBRUSH>(GetStockObject(HOLLOW_BRUSH));
+          HPEN op = reinterpret_cast<HPEN>(SelectObject(dc, mPen));
+          HBRUSH ob = reinterpret_cast<HBRUSH>(SelectObject(dc, hollow));
+          for (const auto& m : s.monitors) {
+            int mx = x + int((m.x - minMx) * scale);
+            int my = y + int((m.y - minMy) * scale);
+            Rectangle(dc, mx + 1, my + 1, mx + int(m.w * scale) - 1, my + int(m.h * scale) - 1);
+          }
+          SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(mPen);
+        }
+
+        int saved = SaveDC(dc);
+        IntersectClipRect(dc, x + 2, y + 2, x + w - 2, y + h - 2);
+        SetTextColor(dc, RGB(255, 255, 255));
+        if (g_boldFont) SelectObject(dc, g_boldFont);
+        std::wstring title = utf8ToWide((s.isHost ? u8"★ " : "") + s.name);
+        RECT trRect = {x + S(8), y + S(6), x + w - S(8), y + S(24)};
+        DrawTextW(dc, title.c_str(), int(title.size()), &trRect, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+
+        if (g_smallFont) SelectObject(dc, g_smallFont);
+        if (h >= S(40)) {
+          std::string st = s.isHost ? tr("主机", "Host") : (online ? tr("● 在线", "● Online") : tr("○ 离线", "○ Offline"));
+          char subBuf[96];
+          std::snprintf(subBuf, sizeof(subBuf), "%s · %dx%d", st.c_str(), s.w, s.h);
+          std::wstring sub = utf8ToWide(subBuf);
+          SetTextColor(dc, RGB(232, 238, 246));
+          RECT sr = {x + S(8), y + S(24), x + w - S(8), y + S(40)};
+          DrawTextW(dc, sub.c_str(), int(sub.size()), &sr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+        }
+        if (h >= S(58) && !s.isHost) {
+          std::string opts = osyn::ui::formatClientOptionsSummary(s);
+          std::string line3;
+          if (opts != "-" && opts != tr("默认", "Default")) line3 = opts;
+          if (!s.ip.empty()) {
+            if (!line3.empty()) line3 += " · ";
+            line3 += s.ip;
+          }
+          if (!line3.empty()) {
+            std::wstring w3 = utf8ToWide(line3);
+            RECT r3 = {x + S(8), y + S(41), x + w - S(8), y + S(56)};
+            DrawTextW(dc, w3.c_str(), int(w3.size()), &r3, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
+          }
+        }
+        if (isActive && w >= S(68) && h >= S(36)) {
+          RECT pr = {x + w - S(66), y + h - S(22), x + w - S(6), y + h - S(5)};
+          HBRUSH pb = CreateSolidBrush(RGB(250, 198, 70));
+          HPEN pp = static_cast<HPEN>(GetStockObject(NULL_PEN));
+          HBRUSH ob = reinterpret_cast<HBRUSH>(SelectObject(dc, pb));
+          HPEN op = reinterpret_cast<HPEN>(SelectObject(dc, pp));
+          RoundRect(dc, pr.left, pr.top, pr.right, pr.bottom, S(4), S(4));
+          SelectObject(dc, op); SelectObject(dc, ob); DeleteObject(pb);
+          SetTextColor(dc, RGB(30, 24, 6));
+          std::wstring badge = wTr("▶ 控制中", "▶ Active");
+          DrawTextW(dc, badge.c_str(), int(badge.size()), &pr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        RestoreDC(dc, saved);
+      };
+
+      for (size_t i = 0; i < g_cfg.screens.size(); ++i) {
+        if (int(i) == g_dragSession.draggingIndex) continue;
+        drawScreenCard(i);
+      }
+      if (g_dragSession.active() && size_t(g_dragSession.draggingIndex) < g_cfg.screens.size()) {
+        drawScreenCard(size_t(g_dragSession.draggingIndex));
+      }
+
+      auto edges = osyn::sharedEdges(g_cfg.screens);
+      if (!edges.empty()) {
+        HPEN edgePen = CreatePen(PS_SOLID, std::max(3, S(3)), RGB(71, 245, 128));
+        HPEN oldPen = reinterpret_cast<HPEN>(SelectObject(dc, edgePen));
+        for (auto& e : edges) {
+          int x1 = pad + int((e.x1 - ox) * scale), y1 = pad + int((e.y1 - oy) * scale);
+          int x2 = pad + int((e.x2 - ox) * scale), y2 = pad + int((e.y2 - oy) * scale);
+          MoveToEx(dc, x1, y1, nullptr); LineTo(dc, x2, y2);
+          int mx = (x1 + x2) / 2, my = (y1 + y2) / 2;
+          RECT br = {mx - S(9), my - S(7), mx + S(9), my + S(7)};
+          HBRUSH pb = CreateSolidBrush(RGB(82, 248, 134));
+          HPEN pp = static_cast<HPEN>(GetStockObject(NULL_PEN));
+          HBRUSH ob = reinterpret_cast<HBRUSH>(SelectObject(dc, pb));
+          HPEN op = reinterpret_cast<HPEN>(SelectObject(dc, pp));
+          RoundRect(dc, br.left, br.top, br.right, br.bottom, S(4), S(4));
+          SelectObject(dc, op); SelectObject(dc, ob); DeleteObject(pb);
+          SetTextColor(dc, RGB(12, 46, 22));
+          if (g_smallFont) SelectObject(dc, g_smallFont);
+          const wchar_t* sym = (std::abs(x1 - x2) < 2) ? L"\u21C4" : L"\u21C5";
+          DrawTextW(dc, sym, 1, &br, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+        }
+        SelectObject(dc, oldPen); DeleteObject(edgePen);
+      }
+
+      // Legend Footer
+      RECT legRc = {0, canvasH, cw, ch};
+      HBRUSH legBg = CreateSolidBrush(RGB(19, 23, 30));
+      FillRect(dc, &legRc, legBg); DeleteObject(legBg);
+      if (g_smallFont) SelectObject(dc, g_smallFont);
+      int lx = S(12), ly = canvasH + S(5);
+      auto drawSwatch = [&](COLORREF col, const char* txt, bool isLine) {
+        HBRUSH sb = CreateSolidBrush(col);
+        RECT sr = isLine ? RECT{lx, ly + S(5), lx + S(14), ly + S(8)} : RECT{lx, ly + S(2), lx + S(10), ly + S(12)};
+        FillRect(dc, &sr, sb); DeleteObject(sb);
+        lx += isLine ? S(18) : S(14);
+        std::wstring wt = utf8ToWide(txt);
+        SetTextColor(dc, RGB(212, 220, 230));
+        SIZE sz{};
+        GetTextExtentPoint32W(dc, wt.c_str(), int(wt.size()), &sz);
+        TextOutW(dc, lx, ly, wt.c_str(), int(wt.size()));
+        lx += sz.cx + S(16);
+      };
+      drawSwatch(RGB(38, 107, 194), tr("★ 主机", "★ Host"), false);
+      drawSwatch(RGB(38, 140, 92), tr("● 在线", "● Online"), false);
+      drawSwatch(RGB(72, 84, 102), tr("○ 离线", "○ Offline"), false);
+      drawSwatch(RGB(71, 245, 128), tr("可穿越边", "Shared Edge"), true);
+      drawSwatch(RGB(250, 191, 61), tr("▶ 控制中", "▶ Active"), false);
+
+      if (oldFont) SelectObject(dc, oldFont);
+      BitBlt(screenDc, 0, 0, cw, ch, dc, 0, 0, SRCCOPY);
+      SelectObject(dc, oldBmp); DeleteObject(bmp); DeleteDC(dc);
+      EndPaint(hwnd, &ps);
+      return 0;
+    }
+    case WM_LBUTTONDOWN: {
+      RECT rc{}; GetClientRect(hwnd, &rc);
+      if (GET_Y_LPARAM(lParam) > (rc.bottom - rc.top - legendHeightPx())) return 0;
+      auto tf = currentWinTransform(hwnd);
+      int hit = g_dragSession.begin(g_cfg.screens, tf, double(S(16)),
+                                    double(GET_X_LPARAM(lParam)), double(GET_Y_LPARAM(lParam)),
+                                    double(S(30)));
+      if (hit >= 0) {
+        g_selectedIndex = hit;
+        SetCapture(hwnd);
+      }
+      updateScreensAndDevicesState();
+      InvalidateRect(hwnd, nullptr, FALSE);
+      return 0;
+    }
+    case WM_MOUSEMOVE: {
+      if (g_dragSession.active() && (wParam & MK_LBUTTON)) {
+        if (g_dragSession.update(g_cfg.screens, double(GET_X_LPARAM(lParam)), double(GET_Y_LPARAM(lParam)))) {
+          InvalidateRect(hwnd, nullptr, FALSE);
+        }
+      }
+      return 0;
+    }
+    case WM_LBUTTONUP: {
+      bool wasActive = g_dragSession.active();
+      bool changed = g_dragSession.finish(g_cfg.screens);
+      if (wasActive && GetCapture() == hwnd) ReleaseCapture();
+      if (changed) {
+        if (g_engine && g_cfg.role == osyn::Role::Server) g_engine->updateScreens(g_cfg.screens);
+        markConfigDirty(true);
+      }
+      if (wasActive) updateScreensAndDevicesState();
+      return 0;
+    }
+    case WM_CAPTURECHANGED:
+      if (g_dragSession.active()) {
+        g_dragSession.cancel(g_cfg.screens);
+        InvalidateRect(hwnd, nullptr, FALSE);
+      }
+      return 0;
+    default: break;
+  }
+  return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
 // ---- System Tray ----
 void updateTrayIcon(HWND hwnd) {
   NOTIFYICONDATAW nid{};
@@ -395,11 +1358,8 @@ void updateTrayIcon(HWND hwnd) {
   nid.hIcon = g_appIconSmall ? g_appIconSmall : (g_appIcon ? g_appIcon : LoadIconW(nullptr, IDI_APPLICATION));
   std::string tip = "OpenSynergy";
   if (g_engine) {
-    if (g_cfg.role == osyn::Role::Server) {
-      tip += tr(" [主机运行中]", " [Host Running]");
-    } else {
-      tip += g_engine->connected() ? tr(" [已连接]", " [Connected]") : tr(" [连接中...]", " [Connecting...]");
-    }
+    if (g_cfg.role == osyn::Role::Server) tip += tr(" [主机运行中]", " [Host Running]");
+    else tip += g_engine->connected() ? tr(" [已连接]", " [Connected]") : tr(" [连接中...]", " [Connecting...]");
   } else if (g_lastSvcState == osyn::ServiceState::Running) {
     if (g_svcStatus.valid && g_svcStatus.role == "client") {
       tip += g_svcStatus.connected ? tr(" [锁屏服务·已连接]", " [Service·Connected]")
@@ -414,9 +1374,7 @@ void updateTrayIcon(HWND hwnd) {
   wcsncpy(nid.szTip, wtip.c_str(), 127);
   nid.szTip[127] = L'\0';
   if (g_trayAdded) {
-    if (!Shell_NotifyIconW(NIM_MODIFY, &nid)) {
-      g_trayAdded = (Shell_NotifyIconW(NIM_ADD, &nid) != FALSE);
-    }
+    if (!Shell_NotifyIconW(NIM_MODIFY, &nid)) g_trayAdded = (Shell_NotifyIconW(NIM_ADD, &nid) != FALSE);
   } else {
     g_trayAdded = (Shell_NotifyIconW(NIM_ADD, &nid) != FALSE);
   }
@@ -434,134 +1392,49 @@ void removeTrayIcon(HWND hwnd) {
 
 void showTrayMenu(HWND hwnd) {
   HMENU m = CreatePopupMenu();
-  bool running = (g_engine != nullptr || g_lastSvcState == osyn::ServiceState::Running);
-  AppendMenuW(m, MF_STRING, kIdShowMain, wTr("显示主窗口", "Show Main Window").c_str());
+  bool running = isSharingActive();
+  std::wstring stHeader = wTr("状态：未启动", "Status: Stopped");
+  if (!g_sidebarStatusTitle.empty()) {
+    stHeader = utf8ToWide(g_sidebarStatusTitle + (g_sidebarStatusSub.empty() ? "" : (" · " + g_sidebarStatusSub)));
+  }
+  AppendMenuW(m, MF_STRING | MF_GRAYED, 0, stHeader.c_str());
   AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(m, MF_STRING, kIdShowMain, wTr("显示主窗口", "Show Main Window").c_str());
   AppendMenuW(m, MF_STRING, kIdStart, running ? wTr("停止共享", "Stop Sharing").c_str() : wTr("启动共享", "Start Sharing").c_str());
   if (g_engine && g_cfg.role == osyn::Role::Server) {
     AppendMenuW(m, MF_STRING, kIdReturnHost, wTr("切回主机", "Return to Host").c_str());
   }
   AppendMenuW(m, MF_STRING | (g_cfg.clipboardSync ? MF_CHECKED : 0), kIdMenuClipSync, wTr("同步剪贴板", "Clipboard Sync").c_str());
   AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(m, MF_STRING, kIdMenuLayout, wTr("屏幕布局...", "Screen Layout...").c_str());
-  AppendMenuW(m, MF_STRING, kIdMenuSettings, wTr("连接与高级配置...", "Settings...").c_str());
+  AppendMenuW(m, MF_STRING, kIdNavScreens, wTr("屏幕与设备", "Screens & Devices").c_str());
+  AppendMenuW(m, MF_STRING, kIdNavSettings, wTr("偏好设置", "Settings").c_str());
+  AppendMenuW(m, MF_STRING, kIdNavLogs, wTr("运行日志", "Logs").c_str());
   HMENU mLang = CreatePopupMenu();
   AppendMenuW(mLang, MF_STRING | (g_cfg.language == "auto" ? MF_CHECKED : 0), kIdLangAuto, wTr("跟随系统 (Auto)", "System Auto").c_str());
   AppendMenuW(mLang, MF_STRING | (g_cfg.language == "zh" ? MF_CHECKED : 0), kIdLangZh, L"\u7B80\u4F53\u4E2D\u6587");
   AppendMenuW(mLang, MF_STRING | (g_cfg.language == "en" ? MF_CHECKED : 0), kIdLangEn, L"English");
-  AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(mLang), wTr("语言 / Language", "Language / 语言").c_str());
+  AppendMenuW(m, MF_POPUP, reinterpret_cast<UINT_PTR>(mLang), wTr("界面语言 / Language", "Language / 语言").c_str());
   AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(m, MF_STRING, kIdExit, wTr("退出 OpenSynergy", "Exit OpenSynergy").c_str());
 
-  POINT pt{};
-  GetCursorPos(&pt);
+  POINT pt{}; GetCursorPos(&pt);
   SetForegroundWindow(hwnd);
   TrackPopupMenu(m, TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
   PostMessageW(hwnd, WM_NULL, 0, 0);
   DestroyMenu(m);
 }
 
-void refreshLanIps(bool logResult) {
-  auto ips = osyn::localIPv4Addresses();
-  g_primaryLanIp = ips.empty() ? "" : ips[0];
-  g_allLanIps.clear();
-  for (size_t i = 0; i < ips.size(); ++i) {
-    if (i) g_allLanIps += " / ";
-    g_allLanIps += ips[i];
-  }
-  if (g_copyIpBtn) EnableWindow(g_copyIpBtn, g_primaryLanIp.empty() ? FALSE : TRUE);
-  if (g_cfgWin && IsWindow(g_cfgWin)) {
-    if (g_cfgIpInfo) {
-      setTextUtf8(g_cfgIpInfo, std::string(tr("本机局域网 IP：", "Local LAN IP: ")) +
-                               (g_allLanIps.empty() ? tr("未检测到", "Not detected") : g_allLanIps));
-    }
-    if (g_cfgCopyIpBtn) EnableWindow(g_cfgCopyIpBtn, g_primaryLanIp.empty() ? FALSE : TRUE);
-  }
-  updateMainSummary();
-  syncMenuStates();
-  if (logResult) appendLog(std::string(tr("已刷新本机局域网 IP：", "Refreshed LAN IP: ")) + (g_allLanIps.empty() ? "None" : g_allLanIps));
-}
-
-void syncMenuStates() {
-  if (!g_menuBar) return;
-  bool svcRunning = (g_lastSvcState == osyn::ServiceState::Running);
-  bool running = (g_engine != nullptr || svcRunning);
-  bool busy = g_svcOpBusy.load(std::memory_order_acquire);
-  ModifyMenuW(g_menuBar, kIdStart, MF_BYCOMMAND | MF_STRING, kIdStart,
-              running ? wTr("停止共享(&R)", "Stop Sharing(&R)").c_str() : wTr("启动共享(&R)", "Start Sharing(&R)").c_str());
-  EnableMenuItem(g_menuBar, kIdStart, MF_BYCOMMAND | (busy ? MF_GRAYED : MF_ENABLED));
-
-  std::wstring svcLabel = svcRunning
-                              ? wTr("停止锁屏后台服务(&L)", "Stop Lock-Screen Service(&L)")
-                              : ((g_lastSvcState == osyn::ServiceState::Stopped)
-                                     ? wTr("启动锁屏后台服务(&L)", "Start Lock-Screen Service(&L)")
-                                     : wTr("启用锁屏后台服务(&L)", "Enable Lock-Screen Service(&L)"));
-  ModifyMenuW(g_menuBar, kIdSvc, MF_BYCOMMAND | MF_STRING, kIdSvc, svcLabel.c_str());
-  EnableMenuItem(g_menuBar, kIdSvc, MF_BYCOMMAND | (busy ? MF_GRAYED : MF_ENABLED));
-  EnableMenuItem(g_menuBar, kIdSvcUninst, MF_BYCOMMAND | ((!busy && g_lastSvcState != osyn::ServiceState::NotInstalled) ? MF_ENABLED : MF_GRAYED));
-
-  CheckMenuItem(g_menuBar, kIdMenuClipSync, MF_BYCOMMAND | (g_cfg.clipboardSync ? MF_CHECKED : MF_UNCHECKED));
-  EnableMenuItem(g_menuBar, kIdCopyIp, MF_BYCOMMAND | (g_primaryLanIp.empty() ? MF_GRAYED : MF_ENABLED));
-  CheckMenuItem(g_menuBar, kIdLangAuto, MF_BYCOMMAND | (g_cfg.language == "auto" ? MF_CHECKED : MF_UNCHECKED));
-  CheckMenuItem(g_menuBar, kIdLangZh, MF_BYCOMMAND | (g_cfg.language == "zh" ? MF_CHECKED : MF_UNCHECKED));
-  CheckMenuItem(g_menuBar, kIdLangEn, MF_BYCOMMAND | (g_cfg.language == "en" ? MF_CHECKED : MF_UNCHECKED));
-  DrawMenuBar(g_main);
-  syncLangComboSelection();
-
-  if (g_startBtn) {
-    setTextUtf8(g_startBtn, running ? tr("停止共享", "Stop Sharing") : tr("启动共享", "Start Sharing"));
-    EnableWindow(g_startBtn, busy ? FALSE : TRUE);
-  }
-  if (g_main) updateTrayIcon(g_main);
-}
-
-void updateMainSummary() {
-  if (!g_infoLine) return;
-  std::string ipDisp = g_allLanIps.empty() ? tr("未检测到", "None") : g_allLanIps;
-  std::string line;
-  if (g_cfg.role == osyn::Role::Server) {
-    line = std::string(tr("模式：主机 (Server)  |  本机：", "Role: Host  |  Name: ")) + g_cfg.name +
-           tr("  |  端口：", "  |  Port: ") + std::to_string(g_cfg.port) + "  |  IP: " + ipDisp;
-  } else {
-    std::string dispHost = g_cfg.serverHost;
-    int dispPort = g_cfg.serverPort;
-    if (g_engine) {
-      auto ep = g_engine->connectedServerEndpoint();
-      if (!ep.first.empty()) { dispHost = ep.first; dispPort = ep.second; }
-    } else if (g_lastSvcState == osyn::ServiceState::Running && g_svcStatus.valid && !g_svcStatus.serverHost.empty()) {
-      dispHost = g_svcStatus.serverHost;
-      dispPort = g_svcStatus.serverPort;
-    }
-    line = std::string(tr("模式：被控机 (Client)  |  本机：", "Role: Client  |  Name: ")) + g_cfg.name +
-           tr("  |  主机：", "  |  Host: ") + dispHost + ":" + std::to_string(dispPort) +
-           "  |  IP: " + ipDisp;
-  }
-  setTextUtf8(g_infoLine, line);
-
-  if (g_subInfoLine) {
-    std::string svcStr = (g_lastSvcState == osyn::ServiceState::Running)
-                             ? tr("锁屏服务：运行中", "LockSvc: Running")
-                             : (g_lastSvcState == osyn::ServiceState::Stopped ? tr("锁屏服务：已停止", "LockSvc: Stopped")
-                                                                              : tr("锁屏服务：未安装", "LockSvc: Off"));
-    std::string clipStr = g_cfg.clipboardSync ? tr("剪贴板：开", "Clip: On") : tr("剪贴板：关", "Clip: Off");
-    std::string secStr = g_cfg.encryptionEnabled ? tr("Noise_XX 加密", "Noise_XX E2E") : tr("明文", "Plaintext");
-    if (g_engine && g_cfg.encryptionEnabled) {
-      std::string fp = g_engine->localFingerprint();
-      std::string pin = g_engine->activePairingPin();
-      if (!fp.empty()) secStr = "E2E FP:" + fp;
-      if (!pin.empty() && g_cfg.requirePairing && g_cfg.role == osyn::Role::Server) secStr += " · PIN:" + pin;
-    } else if (g_lastSvcState == osyn::ServiceState::Running && g_svcStatus.valid && g_cfg.encryptionEnabled) {
-      if (!g_svcStatus.fingerprint.empty()) secStr = "E2E FP:" + g_svcStatus.fingerprint;
-      if (!g_svcStatus.pin.empty() && g_cfg.requirePairing && g_svcStatus.role == "server") {
-        secStr += " · PIN:" + g_svcStatus.pin;
-      }
-    }
-    setTextUtf8(g_subInfoLine, svcStr + "  |  " + clipStr + "  |  " + secStr);
-  }
+// ---- Discovery, Network & Config Sync ----
+void syncDiscoveryBrowserState() {
+  HWND mainHwnd = g_main.load(std::memory_order_acquire);
+  bool wantBrowser = (!g_engine && g_cfg.discoveryEnabled && g_cfg.role == osyn::Role::Client &&
+                      g_activePage == NavPage::Overview && mainHwnd && IsWindowVisible(mainHwnd));
+  if (wantBrowser) g_uiDiscovery.startClientBrowser(g_cfg.discoveryPort);
+  else if (!g_engine) g_uiDiscovery.stop();
 }
 
 void refreshDiscoveredCombo() {
-  if (!g_cfgWin || !IsWindow(g_cfgWin) || !g_discCombo || !IsWindow(g_discCombo)) return;
+  if (!g_discCombo || !IsWindow(g_discCombo)) return;
   if (SendMessageW(g_discCombo, CB_GETDROPPEDSTATE, 0, 0) != FALSE) return;
   auto list = g_engine ? g_engine->discoveredServers() : g_uiDiscovery.servers();
   bool same = (list.size() == g_cachedDiscovered.size());
@@ -575,7 +1448,7 @@ void refreshDiscoveredCombo() {
     }
   }
   if (same && SendMessageW(g_discCombo, CB_GETCOUNT, 0, 0) > 0) {
-    if (g_discUseBtn) EnableWindow(g_discUseBtn, (!list.empty() && g_engine == nullptr) ? TRUE : FALSE);
+    if (g_discUseBtn) EnableWindow(g_discUseBtn, (!list.empty() && !isSharingActive()) ? TRUE : FALSE);
     return;
   }
   g_cachedDiscovered = list;
@@ -588,17 +1461,115 @@ void refreshDiscoveredCombo() {
     if (g_discUseBtn) EnableWindow(g_discUseBtn, FALSE);
   } else {
     for (const auto& s : list) {
-      std::string label = s.name + " (" + s.ip + ":" + std::to_string(s.tcpPort) + ")" +
-                          (s.requirePairing ? " [PIN]" : (s.encrypted ? " [E2E]" : ""));
-      std::wstring wl = utf8ToWide(label);
+      std::wstring wl = utf8ToWide(osyn::ui::formatDiscoveredServerLabel(s));
       SendMessageW(g_discCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(wl.c_str()));
     }
     SendMessageW(g_discCombo, CB_SETCURSEL, (prev >= 0 && prev < int(list.size())) ? prev : 0, 0);
-    if (g_discUseBtn) EnableWindow(g_discUseBtn, g_engine == nullptr ? TRUE : FALSE);
+    if (g_discUseBtn) EnableWindow(g_discUseBtn, !isSharingActive() ? TRUE : FALSE);
   }
 }
 
-void refreshServiceStatus(bool force = false) {
+void refreshLanIps(bool logResult) {
+  auto ips = osyn::localIPv4Addresses();
+  g_primaryLanIp = ips.empty() ? "" : ips[0];
+  g_allLanIps.clear();
+  for (size_t i = 0; i < ips.size(); ++i) {
+    if (i) g_allLanIps += " / ";
+    g_allLanIps += ips[i];
+  }
+  refreshAllViews();
+  if (logResult) {
+    appendLog(std::string(tr("已刷新本机局域网 IP：", "Refreshed LAN IP: ")) +
+              (g_allLanIps.empty() ? "None" : g_allLanIps));
+  }
+}
+
+void applyFormToModel() {
+  if (g_syncingUI) return;
+  if (!isSharingActive()) {
+    if (g_roleSegment) g_cfg.role = (segGetSelected(g_roleSegment) == 1) ? osyn::Role::Client : osyn::Role::Server;
+    if (g_name) { std::string nm = getTextUtf8(g_name); if (!nm.empty()) g_cfg.name = nm; }
+    if (g_port) { int p = std::atoi(getTextUtf8(g_port).c_str()); if (p > 0 && p <= 65535) { g_cfg.port = p; g_cfg.serverPort = p; } }
+    if (g_serverHost) { std::string host = getTextUtf8(g_serverHost); if (!host.empty()) g_cfg.serverHost = host; }
+    if (g_backend) g_cfg.backend = (SendMessageW(g_backend, CB_GETCURSEL, 0, 0) == 1) ? osyn::Backend::Null : osyn::Backend::Real;
+    if (g_chkEncrypt) g_cfg.encryptionEnabled = (SendMessageW(g_chkEncrypt, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    if (g_chkReqPair) g_cfg.requirePairing = (SendMessageW(g_chkReqPair, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    if (g_pinEdit) g_cfg.pairingPin = getTextUtf8(g_pinEdit);
+    if (g_chkDiscovery) g_cfg.discoveryEnabled = (SendMessageW(g_chkDiscovery, BM_GETCHECK, 0, 0) == BST_CHECKED);
+  }
+  if (g_clipSync) g_cfg.clipboardSync = (SendMessageW(g_clipSync, BM_GETCHECK, 0, 0) == BST_CHECKED);
+  if (g_clipMaxEdit) { int maxMB = std::atoi(getTextUtf8(g_clipMaxEdit).c_str()); if (maxMB >= 1 && maxMB <= 1024) g_cfg.clipboardMaxMB = maxMB; }
+  if (g_chkClipText) g_cfg.clipSyncText = (SendMessageW(g_chkClipText, BM_GETCHECK, 0, 0) == BST_CHECKED);
+  if (g_chkClipImg) g_cfg.clipSyncImage = (SendMessageW(g_chkClipImg, BM_GETCHECK, 0, 0) == BST_CHECKED);
+  if (g_chkClipFile) g_cfg.clipSyncFiles = (SendMessageW(g_chkClipFile, BM_GETCHECK, 0, 0) == BST_CHECKED);
+  if (g_chkClipLazy) g_cfg.clipLazy = (SendMessageW(g_chkClipLazy, BM_GETCHECK, 0, 0) == BST_CHECKED);
+  if (g_dcEdit) g_cfg.deadCornerPx = std::clamp(std::atoi(getTextUtf8(g_dcEdit).c_str()), 0, 300);
+  if (g_delayEdit) g_cfg.switchDelayMs = std::clamp(std::atoi(getTextUtf8(g_delayEdit).c_str()), 0, 2000);
+  if (g_chkReqMod) g_cfg.switchRequireMod = (SendMessageW(g_chkReqMod, BM_GETCHECK, 0, 0) == BST_CHECKED);
+  if (g_chkDoubleTap) g_cfg.doubleTapEdge = (SendMessageW(g_chkDoubleTap, BM_GETCHECK, 0, 0) == BST_CHECKED);
+  if (g_chkHotkeys) g_cfg.hotkeysEnabled = (SendMessageW(g_chkHotkeys, BM_GETCHECK, 0, 0) == BST_CHECKED);
+  if (g_chkDragDrop) g_cfg.dragDropEnabled = (SendMessageW(g_chkDragDrop, BM_GETCHECK, 0, 0) == BST_CHECKED);
+  if (g_chkWake) g_cfg.wakeOnEnter = (SendMessageW(g_chkWake, BM_GETCHECK, 0, 0) == BST_CHECKED);
+  if (g_chkCue) g_cfg.visualSwitchCue = (SendMessageW(g_chkCue, BM_GETCHECK, 0, 0) == BST_CHECKED);
+  if (g_chkAutoStart) g_cfg.autoStartSharing = (SendMessageW(g_chkAutoStart, BM_GETCHECK, 0, 0) == BST_CHECKED);
+  if (g_chkLaunchLogin) g_cfg.launchAtLogin = (SendMessageW(g_chkLaunchLogin, BM_GETCHECK, 0, 0) == BST_CHECKED);
+  if (g_chkCloseTray) g_cfg.closeToTray = (SendMessageW(g_chkCloseTray, BM_GETCHECK, 0, 0) == BST_CHECKED);
+  if (g_chkUseWinSvc) g_cfg.useWindowsService = (SendMessageW(g_chkUseWinSvc, BM_GETCHECK, 0, 0) == BST_CHECKED);
+  if (osyn::ScreenRect* h = g_cfg.hostScreen()) h->name = g_cfg.name;
+
+  if (g_engine) g_engine->updateLiveOptions(osyn::liveOptionsFromConfig(g_cfg));
+}
+
+void sanitizeConfigBeforeSaveOrStart() {
+  osyn::ui::sanitizeAppConfig(g_cfg, "WinPC");
+  if (g_cfg.identityKeyPath.empty()) g_cfg.identityKeyPath = osyn::ui::defaultIdentityKeyPath(g_configPathUtf8);
+}
+
+// ---- Windows Lock-Screen Service Async Ops & Live Status Polling ----
+void refreshServiceStatus(bool force = false);
+
+void runElevatedServiceAsync(HWND owner, const std::string& cliUtf8, const std::string& argsUtf8,
+                             const std::string& okMsg, const std::string& failPrefix,
+                             bool fallbackForegroundOnCancel = false) {
+  if (g_svcOpBusy.exchange(true, std::memory_order_acq_rel)) {
+    appendLog(tr("已有后台服务操作正在执行，请稍候...", "A service operation is already in progress..."));
+    return;
+  }
+  refreshServiceStatus(true);
+
+  void* hProc = nullptr;
+  std::string launchErr;
+  bool cancelled = false;
+  if (!osyn::launchElevatedCli(owner, cliUtf8, argsUtf8, hProc, launchErr, cancelled)) {
+    g_svcOpBusy.store(false, std::memory_order_release);
+    refreshServiceStatus(true);
+    if (cancelled && fallbackForegroundOnCancel) {
+      int ans = MessageBoxW(
+          owner,
+          wTr("已取消管理员授权，无法启动锁屏后台服务。\n是否改为普通前台模式启动？（注意：普通前台模式在 Windows 锁屏和 UAC 弹窗下无法控制）",
+              "UAC elevation was cancelled.\nStart in standard foreground mode instead? (Note: foreground mode cannot control the Windows Lock Screen or UAC prompts.)").c_str(),
+          L"OpenSynergy", MB_YESNO | MB_ICONQUESTION);
+      if (ans == IDYES) startForegroundEngine();
+      else appendLog(tr("已取消启动锁屏后台服务。", "Cancelled starting lock-screen service."));
+    } else {
+      appendLog(failPrefix + launchErr);
+    }
+    return;
+  }
+
+  std::thread([hProc, okMsg, failPrefix]() {
+    std::string err;
+    bool ok = osyn::waitElevatedCliProcess(hProc, err, 25000);
+    auto* res = new SvcOpResult{ok, ok ? okMsg : (failPrefix + err)};
+    HWND mainHwnd = g_main.load(std::memory_order_acquire);
+    if (!mainHwnd || !PostMessageW(mainHwnd, kMsgSvcDone, reinterpret_cast<WPARAM>(res), 0)) {
+      g_svcOpBusy.store(false, std::memory_order_release);
+      delete res;
+    }
+  }).detach();
+}
+
+void refreshServiceStatus(bool force) {
   DWORD now = GetTickCount();
   bool queryScm = force || (now - g_lastSvcCheckTick >= 1500);
   osyn::ServiceState st = g_lastSvcState;
@@ -608,25 +1579,30 @@ void refreshServiceStatus(bool force = false) {
   }
   bool changed = (st != g_lastSvcState);
   g_lastSvcState = st;
-
   bool busy = g_svcOpBusy.load(std::memory_order_acquire);
-  if (g_cfgWin && IsWindow(g_cfgWin)) {
-    if (g_cfgSvcBtn) {
-      setTextUtf8(g_cfgSvcBtn, st == osyn::ServiceState::Running
-                                   ? tr("停止锁屏服务", "Stop Service")
-                                   : (st == osyn::ServiceState::Stopped ? tr("启动锁屏服务", "Start Service")
-                                                                        : tr("启用锁屏服务", "Enable Service")));
-      EnableWindow(g_cfgSvcBtn, busy ? FALSE : TRUE);
-    }
-    if (g_cfgSvcUninstBtn) {
-      EnableWindow(g_cfgSvcUninstBtn, (!busy && st != osyn::ServiceState::NotInstalled) ? TRUE : FALSE);
-    }
-    if (g_cfgSvcStatus) {
-      setTextUtf8(g_cfgSvcStatus, st == osyn::ServiceState::Running
-                                      ? tr("状态：● 运行中（支持锁屏 / 登录界面 / UAC 控制）", "Status: Running (Lock Screen / UAC enabled)")
-                                      : (st == osyn::ServiceState::Stopped ? tr("状态：○ 已安装但未运行", "Status: Installed (Stopped)")
-                                                                           : tr("状态：未安装", "Status: Not installed")));
-    }
+
+  std::string btnTxt = (st == osyn::ServiceState::Running)
+                           ? tr("停止服务", "Stop Service")
+                           : (st == osyn::ServiceState::Stopped ? tr("启动服务", "Start Service")
+                                                                : tr("启用服务", "Enable Service"));
+  if (g_cfgSvcBtn) { setTextUtf8(g_cfgSvcBtn, btnTxt); EnableWindow(g_cfgSvcBtn, busy ? FALSE : TRUE); }
+  if (g_ovSvcBtn) { setTextUtf8(g_ovSvcBtn, btnTxt); EnableWindow(g_ovSvcBtn, busy ? FALSE : TRUE); }
+  if (g_cfgSvcUninstBtn) EnableWindow(g_cfgSvcUninstBtn, (!busy && st != osyn::ServiceState::NotInstalled) ? TRUE : FALSE);
+
+  if (g_cfgSvcStatus) {
+    setTextUtf8(g_cfgSvcStatus, st == osyn::ServiceState::Running
+                                    ? tr("状态：● 运行中（支持 Win+L 锁屏 / 登录界面 / UAC 控制）",
+                                         "Status: ● Running (Lock Screen / Sign-In / UAC active)")
+                                    : (st == osyn::ServiceState::Stopped ? tr("状态：○ 已安装但未运行", "Status: ○ Installed (Stopped)")
+                                                                         : tr("状态：未安装", "Status: Not installed")));
+  }
+  if (g_ovSvcStatus) {
+    g_ovSvcColor = (st == osyn::ServiceState::Running) ? kColSuccess : kColTextSecondary;
+    setTextUtf8(g_ovSvcStatus, st == osyn::ServiceState::Running
+                                   ? tr("● 运行中", "● Running")
+                                   : (st == osyn::ServiceState::Stopped ? tr("○ 已停止", "○ Stopped")
+                                                                        : tr("未安装", "Off")));
+    InvalidateRect(g_ovSvcStatus, nullptr, TRUE);
   }
 
   if (!g_engine) {
@@ -657,44 +1633,47 @@ void refreshServiceStatus(bool force = false) {
         bool listChanged = (connSet != g_connectedNames) || (live.activeScreen != g_activeScreen);
         g_connectedNames = std::move(connSet);
         g_activeScreen = live.activeScreen;
+        std::string act = live.activeScreen.empty() ? tr("本机", "Host") : live.activeScreen;
         std::snprintf(buf, sizeof(buf),
-                      tr("● 主机运行中 · 端口 %d · 在线 %u 台 · 控制：%s（锁屏服务）",
-                         "● Host Running · Port %d · %u online · Active: %s (Service)"),
-                      live.boundPort, unsigned(live.clients.size()),
-                      live.activeScreen.empty() ? tr("本机", "Host") : live.activeScreen.c_str());
-        setStatusText(buf, RGB(22, 130, 62));
-        if (listChanged) { refreshMachinesList(); updateLayoutWindowState(); }
+                      tr("主机运行中 · 端口 %d · %u 台在线 · 控制：%s（锁屏服务）",
+                         "Host Running · Port %d · %u online · Active: %s (Service)"),
+                      live.boundPort, unsigned(live.clients.size()), act.c_str());
+        setLiveStatus(kColSuccess, buf, tr("锁屏服务·主机", "Service · Host"),
+                      std::to_string(live.clients.size()) + tr(" 在线 · ", " online · ") + act);
+        if (listChanged) updateScreensAndDevicesState();
       } else if (hasLive && live.role == "client") {
         if (live.connected) {
           std::string enc = live.encrypted ? " [E2E]" : "";
           std::snprintf(buf, sizeof(buf),
-                        tr("● 已连接主机 %s:%d%s（锁屏服务）", "● Connected to %s:%d%s (Service)"),
+                        tr("已连接主机 %s:%d%s（锁屏服务）", "Connected to %s:%d%s (Service)"),
                         live.serverHost.c_str(), live.serverPort, enc.c_str());
-          setStatusText(buf, RGB(22, 130, 62));
-          if (g_cfgWin && IsWindow(g_cfgWin) && g_cliConn) {
-            g_cliConnColor = RGB(22, 130, 62);
-            setTextUtf8(g_cliConn, buf);
-          }
+          setLiveStatus(kColSuccess, buf, tr("锁屏服务·已连接", "Service · Connected"),
+                        live.serverHost + ":" + std::to_string(live.serverPort));
+          g_cliConnColor = kColSuccess;
+          setTextUtf8(g_cliConn, std::string(tr("● 已连接 ", "● Connected ")) + live.serverHost + ":" + std::to_string(live.serverPort) + enc);
         } else {
           std::snprintf(buf, sizeof(buf),
-                        tr("● 正在连接 %s:%d（锁屏服务·断线自动重连）...",
-                           "● Connecting to %s:%d (Service)..."),
+                        tr("正在连接 %s:%d（锁屏服务·断线自动重连）...", "Connecting to %s:%d (Service)..."),
                         live.serverHost.c_str(), live.serverPort);
-          setStatusText(buf, RGB(196, 108, 12));
-          if (g_cfgWin && IsWindow(g_cfgWin) && g_cliConn) {
-            g_cliConnColor = RGB(196, 108, 12);
-            setTextUtf8(g_cliConn, buf);
-          }
+          setLiveStatus(kColWarn, buf, tr("锁屏服务·连接中", "Service · Connecting"),
+                        live.serverHost + ":" + std::to_string(live.serverPort));
+          g_cliConnColor = kColWarn;
+          setTextUtf8(g_cliConn, std::string(tr("● 连接中 ", "● Connecting ")) + live.serverHost + ":" + std::to_string(live.serverPort) + "...");
         }
+        if (g_cliConn) InvalidateRect(g_cliConn, nullptr, TRUE);
       } else {
-        setStatusText(tr("● 锁屏后台服务运行中（正在初始化工作进程...）",
-                         "● Lock-Screen Service Running (starting worker...)"),
-                      RGB(22, 130, 62));
+        setLiveStatus(kColSuccess,
+                      tr("锁屏后台服务运行中（正在初始化工作进程...）", "Lock-Screen Service Running (initializing worker...)"),
+                      tr("锁屏服务运行中", "Service Running"), tr("初始化中...", "Starting..."));
       }
-      if (hasLive && g_cfgWin && IsWindow(g_cfgWin) && g_fpLbl && !live.fingerprint.empty()) {
-        setTextUtf8(g_fpLbl, std::string(tr("本机指纹：", "Local FP: ")) + live.fingerprint);
+      if (hasLive && !live.fingerprint.empty()) {
+        setTextUtf8(g_fpValue, live.fingerprint);
+        std::string secSum = osyn::ui::formatSecuritySummary(g_cfg, live.fingerprint,
+                                                             (live.role == "server") ? live.pin : "");
+        setTextUtf8(g_ovHostSec, std::string(tr("安全：", "Security: ")) + secSum);
+        setTextUtf8(g_ovClientSec, std::string(tr("安全：", "Security: ")) + secSum);
       }
-      if (changed || force || statusChanged) { updateMainSummary(); syncMenuStates(); }
+      if (changed || force || statusChanged) { updateControlsFromModel(); syncMenuStates(); }
       return;
     }
 
@@ -702,39 +1681,41 @@ void refreshServiceStatus(bool force = false) {
     g_svcLogInitialized = false;
     g_svcLogOffset = 0;
     if (!g_startFailed) {
-      setStatusText(tr("● 未启动（点击「启动共享」开始）", "● Stopped (click Start Sharing)"), RGB(96, 96, 96));
+      std::string sub = g_primaryLanIp.empty() ? g_cfg.name : g_primaryLanIp;
+      setLiveStatus(kColMutedDot,
+                    tr("未启动 — 点击右上角「启动共享」开始", "Stopped — click Start Sharing to begin"),
+                    tr("未启动", "Stopped"), sub);
     }
-    if (changed && g_cfgWin && IsWindow(g_cfgWin) && g_cliConn) {
-      g_cliConnColor = RGB(96, 96, 96);
-      setTextUtf8(g_cliConn, tr("连接状态：未启动", "Status: Stopped"));
+    if (changed) {
+      g_cliConnColor = kColTextSecondary;
+      setTextUtf8(g_cliConn, tr("○ 未连接", "○ Disconnected"));
+      if (g_cliConn) InvalidateRect(g_cliConn, nullptr, TRUE);
     }
   }
-  if (changed || force) { updateMainSummary(); syncMenuStates(); }
+  if (changed || force) { updateControlsFromModel(); syncMenuStates(); }
 }
 
 void updateStatusDisplay() {
   if (!g_engine) return;
   bool needRelayout = false;
 
-  // Clipboard progress / lazy banner
+  // Clipboard progress / lazy offer banner
   auto prog = g_engine->clipboardProgress();
   auto offer = g_engine->pendingClipboardOffer();
   bool showClip = prog.active || offer.available;
   if (showClip != g_showClipBanner) { g_showClipBanner = showClip; needRelayout = true; }
   if (prog.active) {
-    int pct = prog.bytesTotal > 0 ? int((prog.bytesDone * 100) / prog.bytesTotal) : 0;
-    std::string txt = std::string(prog.sending ? tr("发送剪贴板 → ", "Sending clipboard → ")
-                                               : tr("接收剪贴板 ← ", "Receiving clipboard ← ")) +
-                      prog.peer + " (" + prog.summary + "): " + std::to_string(pct) + "% (" +
-                      osyn::formatBytes(prog.bytesDone) + " / " + osyn::formatBytes(prog.bytesTotal) + ")";
-    setTextUtf8(g_clipLbl, txt);
+    setTextUtf8(g_clipLbl, osyn::ui::formatClipboardProgressText(
+        prog.sending, prog.peer, prog.summary, prog.bytesDone, prog.bytesTotal));
     setTextUtf8(g_clipActBtn, tr("取消传输", "Cancel"));
   } else if (offer.available) {
-    std::string txt = std::string(tr("按需剪贴板可用 ← ", "Lazy clipboard available ← ")) +
-                      offer.from + ": " + offer.summary + " (" + osyn::formatBytes(offer.totalBytes) + ")";
-    setTextUtf8(g_clipLbl, txt);
+    setTextUtf8(g_clipLbl, osyn::ui::formatClipboardOfferText(offer.from, offer.summary, offer.totalBytes));
     setTextUtf8(g_clipActBtn, tr("立即拉取", "Pull Now"));
   }
+
+  std::string fp = g_engine->localFingerprint();
+  std::string pin = g_engine->activePairingPin();
+  if (!fp.empty()) setTextUtf8(g_fpValue, fp);
 
   char buf[256];
   if (g_cfg.role == osyn::Role::Server) {
@@ -752,151 +1733,55 @@ void updateStatusDisplay() {
       const auto& r = reqs.front();
       g_pendingApproveName = r.name;
       g_pendingApproveFp = r.fingerprint;
-      std::string msg = std::string(tr("新设备请求加入：", "Incoming client: ")) + r.name +
-                        " (" + r.ip + ", " + std::to_string(r.screenW) + "x" + std::to_string(r.screenH) +
-                        ", FP:" + r.fingerprint + ")";
-      setTextUtf8(g_approveLbl, msg);
+      setTextUtf8(g_approveLbl, osyn::ui::formatPendingClientPrompt(r.name, r.ip, r.screenW, r.screenH, r.fingerprint));
     }
 
+    if (g_ovReturnHostBtn) ShowWindow(g_ovReturnHostBtn, act.empty() ? SW_HIDE : SW_SHOW);
+    setTextUtf8(g_ovHostSec, std::string(tr("安全：", "Security: ")) + osyn::ui::formatSecuritySummary(g_cfg, fp, pin));
+
     if (!g_engine->captureActive() && g_cfg.backend == osyn::Backend::Real) {
-      std::snprintf(buf, sizeof(buf), tr("● 主机异常（端口 %d）：键鼠钩子失败，请以管理员身份运行",
-                                         "● Host error (port %d): hook failed, run as Administrator"),
+      std::snprintf(buf, sizeof(buf), tr("主机异常（端口 %d）：键鼠钩子失败，请以管理员身份运行",
+                                         "Host error (port %d): hook failed, run as Administrator"),
                     g_engine->boundPort());
-      setStatusText(buf, RGB(196, 36, 36));
+      setLiveStatus(kColError, buf, tr("钩子异常", "Hook Error"), tr("请管理员运行", "Run as Admin"));
     } else {
-      std::snprintf(buf, sizeof(buf), tr("● 主机运行中 · 端口 %d · 在线 %u 台 · 控制：%s",
-                                         "● Host Running · Port %d · %u online · Active: %s"),
-                    g_engine->boundPort(), unsigned(clients.size()),
-                    act.empty() ? tr("本机", "Host") : act.c_str());
-      setStatusText(buf, RGB(22, 130, 62));
+      std::string actDisp = act.empty() ? tr("本机", "Host") : act;
+      std::snprintf(buf, sizeof(buf), tr("主机运行中 · 端口 %d · %u 台在线 · 控制：%s",
+                                         "Host Running · Port %d · %u online · Active: %s"),
+                    g_engine->boundPort(), unsigned(clients.size()), actDisp.c_str());
+      setLiveStatus(kColSuccess, buf, tr("主机运行中", "Host Running"),
+                    std::to_string(clients.size()) + tr(" 在线 · ", " online · ") + actDisp);
     }
-    if (changed) refreshMachinesList();
-    updateLayoutWindowState();
+    if (changed) updateScreensAndDevicesState();
+    else if (g_layoutCanvas && g_activePage == NavPage::Screens) InvalidateRect(g_layoutCanvas, nullptr, FALSE);
     syncMenuStates();
   } else {
     auto [srvHost, srvPort] = g_engine->connectedServerEndpoint();
+    setTextUtf8(g_ovClientSec, std::string(tr("安全：", "Security: ")) + osyn::ui::formatSecuritySummary(g_cfg, fp, ""));
     if (g_engine->connected()) {
       std::string enc = g_engine->connectionEncrypted() ? " [E2E]" : "";
-      std::snprintf(buf, sizeof(buf), tr("● 已连接主机 %s:%d%s", "● Connected to %s:%d%s"),
+      std::snprintf(buf, sizeof(buf), tr("已连接主机 %s:%d%s", "Connected to %s:%d%s"),
                     srvHost.c_str(), srvPort, enc.c_str());
-      setStatusText(buf, RGB(22, 130, 62));
-      if (g_cfgWin && IsWindow(g_cfgWin) && g_cliConn) {
-        g_cliConnColor = RGB(22, 130, 62);
-        setTextUtf8(g_cliConn, buf);
-      }
+      setLiveStatus(kColSuccess, buf, tr("已连接主机", "Connected"), srvHost + ":" + std::to_string(srvPort));
+      g_cliConnColor = kColSuccess;
+      setTextUtf8(g_cliConn, std::string(tr("● 已连接 ", "● Connected ")) + srvHost + ":" + std::to_string(srvPort) + enc);
     } else {
-      std::snprintf(buf, sizeof(buf), tr("● 正在连接 %s:%d（断线自动重连）...", "● Connecting to %s:%d..."),
+      std::snprintf(buf, sizeof(buf), tr("正在连接 %s:%d（断线自动重连）...", "Connecting to %s:%d..."),
                     srvHost.c_str(), srvPort);
-      setStatusText(buf, RGB(196, 108, 12));
-      if (g_cfgWin && IsWindow(g_cfgWin) && g_cliConn) {
-        g_cliConnColor = RGB(196, 108, 12);
-        setTextUtf8(g_cliConn, buf);
-      }
+      setLiveStatus(kColWarn, buf, tr("连接中...", "Connecting..."), srvHost + ":" + std::to_string(srvPort));
+      g_cliConnColor = kColWarn;
+      setTextUtf8(g_cliConn, std::string(tr("● 连接中 ", "● Connecting ")) + srvHost + ":" + std::to_string(srvPort) + "...");
     }
-    updateMainSummary();
+    if (g_cliConn) InvalidateRect(g_cliConn, nullptr, TRUE);
     syncMenuStates();
   }
   HWND mainHwnd = g_main.load(std::memory_order_acquire);
   if (needRelayout && mainHwnd) relayoutMain(mainHwnd);
 }
 
-void applyConfigWindowToModel() {
-  if (!g_cfgWin || !IsWindow(g_cfgWin)) return;
-  if (!g_engine) {
-    g_cfg.role = (SendMessageW(g_roleClient, BM_GETCHECK, 0, 0) == BST_CHECKED) ? osyn::Role::Client : osyn::Role::Server;
-    std::string nm = getTextUtf8(g_name);
-    if (!nm.empty()) g_cfg.name = nm;
-    int p = std::atoi(getTextUtf8(g_port).c_str());
-    if (p > 0 && p <= 65535) { g_cfg.port = p; g_cfg.serverPort = p; }
-    std::string host = getTextUtf8(g_serverHost);
-    if (!host.empty()) g_cfg.serverHost = host;
-    g_cfg.backend = (SendMessageW(g_backend, CB_GETCURSEL, 0, 0) == 1) ? osyn::Backend::Null : osyn::Backend::Real;
-    g_cfg.encryptionEnabled = (SendMessageW(g_chkEncrypt, BM_GETCHECK, 0, 0) == BST_CHECKED);
-    g_cfg.requirePairing = (SendMessageW(g_chkReqPair, BM_GETCHECK, 0, 0) == BST_CHECKED);
-    g_cfg.pairingPin = getTextUtf8(g_pinEdit);
-    g_cfg.discoveryEnabled = (SendMessageW(g_chkDiscovery, BM_GETCHECK, 0, 0) == BST_CHECKED);
-  }
-  g_cfg.clipboardSync = (SendMessageW(g_clipSync, BM_GETCHECK, 0, 0) == BST_CHECKED);
-  int maxMB = std::atoi(getTextUtf8(g_clipMaxEdit).c_str());
-  if (maxMB >= 1 && maxMB <= 1024) g_cfg.clipboardMaxMB = maxMB;
-  g_cfg.clipSyncText = (SendMessageW(g_chkClipText, BM_GETCHECK, 0, 0) == BST_CHECKED);
-  g_cfg.clipSyncImage = (SendMessageW(g_chkClipImg, BM_GETCHECK, 0, 0) == BST_CHECKED);
-  g_cfg.clipSyncFiles = (SendMessageW(g_chkClipFile, BM_GETCHECK, 0, 0) == BST_CHECKED);
-  g_cfg.clipLazy = (SendMessageW(g_chkClipLazy, BM_GETCHECK, 0, 0) == BST_CHECKED);
-  g_cfg.deadCornerPx = std::clamp(std::atoi(getTextUtf8(g_dcEdit).c_str()), 0, 300);
-  g_cfg.switchDelayMs = std::clamp(std::atoi(getTextUtf8(g_delayEdit).c_str()), 0, 2000);
-  g_cfg.switchRequireMod = (SendMessageW(g_chkReqMod, BM_GETCHECK, 0, 0) == BST_CHECKED);
-  g_cfg.doubleTapEdge = (SendMessageW(g_chkDoubleTap, BM_GETCHECK, 0, 0) == BST_CHECKED);
-  g_cfg.hotkeysEnabled = (SendMessageW(g_chkHotkeys, BM_GETCHECK, 0, 0) == BST_CHECKED);
-  g_cfg.dragDropEnabled = (SendMessageW(g_chkDragDrop, BM_GETCHECK, 0, 0) == BST_CHECKED);
-  g_cfg.wakeOnEnter = (SendMessageW(g_chkWake, BM_GETCHECK, 0, 0) == BST_CHECKED);
-  g_cfg.visualSwitchCue = (SendMessageW(g_chkCue, BM_GETCHECK, 0, 0) == BST_CHECKED);
-  g_cfg.autoStartSharing = (SendMessageW(g_chkAutoStart, BM_GETCHECK, 0, 0) == BST_CHECKED);
-  g_cfg.launchAtLogin = (SendMessageW(g_chkLaunchLogin, BM_GETCHECK, 0, 0) == BST_CHECKED);
-  g_cfg.closeToTray = (SendMessageW(g_chkCloseTray, BM_GETCHECK, 0, 0) == BST_CHECKED);
-  if (g_chkUseWinSvc) {
-    g_cfg.useWindowsService = (SendMessageW(g_chkUseWinSvc, BM_GETCHECK, 0, 0) == BST_CHECKED);
-  }
-  if (osyn::ScreenRect* h = g_cfg.hostScreen()) h->name = g_cfg.name;
-
-  if (g_engine) {
-    g_engine->updateLiveOptions(osyn::liveOptionsFromConfig(g_cfg));
-  }
-}
-
-void sanitizeConfigBeforeSaveOrStart() {
-  osyn::ui::sanitizeAppConfig(g_cfg, "WinPC");
-  if (g_cfg.identityKeyPath.empty()) g_cfg.identityKeyPath = osyn::ui::defaultIdentityKeyPath(g_configPathUtf8);
-}
-
-void runElevatedServiceAsync(HWND owner, const std::string& cliUtf8, const std::string& argsUtf8,
-                             const std::string& okMsg, const std::string& failPrefix,
-                             bool fallbackForegroundOnCancel = false) {
-  if (g_svcOpBusy.exchange(true, std::memory_order_acq_rel)) {
-    appendLog(tr("已有后台服务操作正在执行，请稍候...", "A service operation is already in progress..."));
-    return;
-  }
-  refreshServiceStatus(true);
-
-  // Launch ShellExecuteExW("runas") / CreateProcessW on the STA UI thread to avoid
-  // Windows 7 shell32/COM crashes on non-STA worker threads, then wait on hProcess asynchronously.
-  void* hProc = nullptr;
-  std::string launchErr;
-  bool cancelled = false;
-  if (!osyn::launchElevatedCli(owner, cliUtf8, argsUtf8, hProc, launchErr, cancelled)) {
-    g_svcOpBusy.store(false, std::memory_order_release);
-    refreshServiceStatus(true);
-    if (cancelled && fallbackForegroundOnCancel) {
-      int ans = MessageBoxW(
-          owner,
-          wTr("已取消管理员授权，无法启动锁屏后台服务。\n是否改为普通前台模式启动？（注意：普通前台模式在 Windows 锁屏和 UAC 弹窗下无法控制）",
-              "UAC elevation was cancelled.\nStart in standard foreground mode instead? (Note: foreground mode cannot control the Windows Lock Screen or UAC prompts.)").c_str(),
-          L"OpenSynergy", MB_YESNO | MB_ICONQUESTION);
-      if (ans == IDYES) {
-        startForegroundEngine();
-      } else {
-        appendLog(tr("已取消启动锁屏后台服务。", "Cancelled starting lock-screen service."));
-      }
-    } else {
-      appendLog(failPrefix + launchErr);
-    }
-    return;
-  }
-
-  std::thread([hProc, okMsg, failPrefix]() {
-    std::string err;
-    bool ok = osyn::waitElevatedCliProcess(hProc, err, 25000);
-    auto* res = new SvcOpResult{ok, ok ? okMsg : (failPrefix + err)};
-    HWND mainHwnd = g_main.load(std::memory_order_acquire);
-    if (!mainHwnd || !PostMessageW(mainHwnd, kMsgSvcDone, reinterpret_cast<WPARAM>(res), 0)) {
-      g_svcOpBusy.store(false, std::memory_order_release);
-      delete res;
-    }
-  }).detach();
-}
-
+// ---- Actions ----
 void saveConfigWithLog() {
-  applyConfigWindowToModel();
+  applyFormToModel();
   sanitizeConfigBeforeSaveOrStart();
   if (g_engine) g_cfg.trustedPeers = g_engine->trustedPeersSnapshot();
   std::string loginErr;
@@ -906,6 +1791,7 @@ void saveConfigWithLog() {
 
   std::string err;
   if (osyn::saveConfig(g_configPathUtf8, g_cfg, err)) {
+    markConfigDirty(false);
     appendLog(std::string(tr("配置已保存到：", "Config saved to: ")) + g_configPathUtf8);
     if (osyn::queryWindowsServiceState() == osyn::ServiceState::Running && !g_svcOpBusy.load(std::memory_order_acquire)) {
       HWND mainHwnd = g_main.load(std::memory_order_acquire);
@@ -945,7 +1831,7 @@ void toggleLockScreenService(HWND hwnd) {
     return;
   }
 
-  applyConfigWindowToModel();
+  applyFormToModel();
   sanitizeConfigBeforeSaveOrStart();
   if (g_engine) g_cfg.trustedPeers = g_engine->trustedPeersSnapshot();
   std::string err;
@@ -953,6 +1839,7 @@ void toggleLockScreenService(HWND hwnd) {
     appendLog(std::string(tr("保存配置失败：", "Save failed: ")) + err);
     return;
   }
+  markConfigDirty(false);
   if (g_engine) startStop();
 
   std::string args = "--install-service --config " + osyn::quoteWindowsArgUtf8(g_configPathUtf8);
@@ -977,14 +1864,14 @@ void startForegroundEngine() {
   g_engine = new osyn::Engine(g_cfg);
   if (!g_engine->start()) {
     g_startFailed = true;
-    setStatusText(tr("● 启动失败（请查看运行日志）", "● Start failed (see logs)"), RGB(196, 36, 36));
+    setLiveStatus(kColError, tr("启动失败（请查看「运行日志」排查原因）", "Start failed (check Logs for details)"),
+                  tr("启动失败", "Start Failed"), tr("查看运行日志", "Check Logs"));
     delete g_engine;
     g_engine = nullptr;
     refreshAllViews();
     return;
   }
   g_cfg.screens = g_engine->screensSnapshot();
-  setTextUtf8(g_startBtn, tr("停止共享", "Stop Sharing"));
   refreshAllViews();
   updateStatusDisplay();
 }
@@ -1003,8 +1890,6 @@ void startStop() {
     g_pendingApproveFp.clear();
     g_showApproveBanner = false;
     g_showClipBanner = false;
-    setTextUtf8(g_startBtn, tr("启动共享", "Start Sharing"));
-    setStatusText(tr("● 未启动（点击「启动共享」开始）", "● Stopped (click Start Sharing)"), RGB(96, 96, 96));
     appendLog(tr("已停止键鼠共享服务。", "Sharing stopped."));
     refreshAllViews();
     if (mainHwnd) relayoutMain(mainHwnd);
@@ -1019,25 +1904,24 @@ void startStop() {
     return;
   }
 
-  applyConfigWindowToModel();
-  std::string rawServerHost = (g_cfgWin && IsWindow(g_cfgWin) && g_serverHost)
-                                  ? getTextUtf8(g_serverHost)
-                                  : g_cfg.serverHost;
+  applyFormToModel();
+  std::string rawServerHost = g_serverHost ? getTextUtf8(g_serverHost) : g_cfg.serverHost;
   if (g_cfg.role == osyn::Role::Client && (rawServerHost.empty() || rawServerHost == "0.0.0.0")) {
-    appendLog(tr("启动失败：请先填写或扫描选择主机 IP。", "Start failed: set or scan Host IP first."));
-    showConfigWindow(false, osyn::Role::Client);
+    appendLog(tr("启动失败：请先在「概览」页填写或扫描选择主机 IP。", "Start failed: enter or scan Host IP in Overview first."));
+    selectPage(NavPage::Overview);
+    if (g_serverHost) SetFocus(g_serverHost);
     return;
   }
   sanitizeConfigBeforeSaveOrStart();
   g_uiDiscovery.stop();
 
-  // Default Windows mode: launch via LocalSystem lock-screen background service so Win+L / UAC stay controllable.
   if (g_cfg.useWindowsService && g_cfg.backend == osyn::Backend::Real) {
     std::string saveErr;
     if (!osyn::saveConfig(g_configPathUtf8, g_cfg, saveErr)) {
       appendLog(std::string(tr("保存配置失败：", "Save failed: ")) + saveErr);
       return;
     }
+    markConfigDirty(false);
     std::string args = "--install-service --config " + osyn::quoteWindowsArgUtf8(g_configPathUtf8);
     appendLog(tr("正在以锁屏后台服务模式启动共享（请允许 UAC）...",
                  "Starting sharing via Lock-Screen Service (accept UAC)..."));
@@ -1051,366 +1935,146 @@ void startStop() {
   startForegroundEngine();
 }
 
-void refreshAllViews() {
-  updateMainSummary();
+// ---- Unified UI Sync Functions ----
+void selectPage(NavPage page) {
+  if (g_activePage == NavPage::Screens && page != NavPage::Screens && g_dragSession.active()) {
+    g_dragSession.cancel(g_cfg.screens);
+  }
+  g_activePage = page;
+  ShowWindow(g_pageOverview, page == NavPage::Overview ? SW_SHOW : SW_HIDE);
+  ShowWindow(g_pageScreens, page == NavPage::Screens ? SW_SHOW : SW_HIDE);
+  ShowWindow(g_pageSettings, page == NavPage::Settings ? SW_SHOW : SW_HIDE);
+  ShowWindow(g_pageLogs, page == NavPage::Logs ? SW_SHOW : SW_HIDE);
+  ShowWindow(g_pageHelp, page == NavPage::Help ? SW_SHOW : SW_HIDE);
+
+  setTextUtf8(g_pageTitle, osyn::ui::navPageTitle(page));
+  setTextUtf8(g_pageSubtitle, osyn::ui::navPageSubtitle(page));
+  if (g_sidebar) InvalidateRect(g_sidebar, nullptr, FALSE);
+
+  syncDiscoveryBrowserState();
   syncMenuStates();
-  updateConfigWindowFromModel();
-  refreshMachinesList();
-  updateLayoutWindowState();
+  HWND mainHwnd = g_main.load(std::memory_order_acquire);
+  if (mainHwnd) relayoutMain(mainHwnd);
 }
 
-// ============================================================================
-//  1. Interactive Screen Layout Canvas
-// ============================================================================
-osyn::ui::LayoutDragSession g_dragSession;
-
-int legendHeightPx() { return S(26); }
-
-osyn::ui::CanvasTransform currentWinTransform(HWND hwnd) {
-  RECT rc{};
-  GetClientRect(hwnd, &rc);
-  return osyn::ui::computeCanvasTransform(
-      g_cfg.screens, double(rc.right - rc.left),
-      std::max(20.0, double(rc.bottom - rc.top - legendHeightPx())), double(S(14)));
+void selectSettingsTab(SettingsTab tab) {
+  g_activeSettingsTab = tab;
+  if (g_settingsTabSeg) segSetSelected(g_settingsTabSeg, int(tab));
+  ShowWindow(g_setTabGeneral, tab == SettingsTab::General ? SW_SHOW : SW_HIDE);
+  ShowWindow(g_setTabInput, tab == SettingsTab::InputClipboard ? SW_SHOW : SW_HIDE);
+  ShowWindow(g_setTabSecurity, tab == SettingsTab::SecurityNetwork ? SW_SHOW : SW_HIDE);
+  HWND mainHwnd = g_main.load(std::memory_order_acquire);
+  if (mainHwnd && g_activePage == NavPage::Settings) relayoutMain(mainHwnd);
 }
 
-LRESULT CALLBACK layoutCanvasProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-  switch (msg) {
-    case WM_ERASEBKGND: return 1;
-    case WM_PAINT: {
-      PAINTSTRUCT ps{};
-      HDC screenDc = BeginPaint(hwnd, &ps);
-      RECT rc{};
-      GetClientRect(hwnd, &rc);
-      int cw = std::max(1, int(rc.right - rc.left));
-      int ch = std::max(1, int(rc.bottom - rc.top));
-      int legH = legendHeightPx();
-      int canvasH = std::max(1, ch - legH);
-      int pad = S(14);
-
-      HDC dc = CreateCompatibleDC(screenDc);
-      HBITMAP bmp = CreateCompatibleBitmap(screenDc, cw, ch);
-      HBITMAP oldBmp = reinterpret_cast<HBITMAP>(SelectObject(dc, bmp));
-
-      HBRUSH bg = CreateSolidBrush(RGB(31, 36, 44));
-      FillRect(dc, &rc, bg);
-      DeleteObject(bg);
-
-      int gridStep = S(24);
-      HPEN gridPen = CreatePen(PS_SOLID, 1, RGB(41, 47, 57));
-      HPEN oldGridPen = reinterpret_cast<HPEN>(SelectObject(dc, gridPen));
-      for (int gx = gridStep; gx < cw; gx += gridStep) { MoveToEx(dc, gx, 0, nullptr); LineTo(dc, gx, canvasH); }
-      for (int gy = gridStep; gy < canvasH; gy += gridStep) { MoveToEx(dc, 0, gy, nullptr); LineTo(dc, cw, gy); }
-      SelectObject(dc, oldGridPen); DeleteObject(gridPen);
-
-      auto tf = (g_dragSession.active() && g_dragSession.tf.scale > 0) ? g_dragSession.tf : currentWinTransform(hwnd);
-      double scale = tf.scale;
-      int ox = tf.ox, oy = tf.oy;
-
-      HFONT oldFont = g_uiFont ? reinterpret_cast<HFONT>(SelectObject(dc, g_uiFont)) : nullptr;
-      SetBkMode(dc, TRANSPARENT);
-
-      auto drawScreenCard = [&](size_t i) {
-        auto& s = g_cfg.screens[i];
-        bool online = !s.isHost && g_connectedNames.count(s.name) != 0;
-        bool isActive = g_engine && g_cfg.role == osyn::Role::Server &&
-                        ((s.isHost && g_activeScreen.empty()) || (!s.isHost && g_activeScreen == s.name));
-        bool isSelected = (int(i) == g_selectedIndex);
-        bool isDragging = (int(i) == g_dragSession.draggingIndex);
-
-        int x = pad + int((s.x - ox) * scale);
-        int y = pad + int((s.y - oy) * scale);
-        int w = std::max(S(28), int(s.w * scale));
-        int h = std::max(S(28), int(s.h * scale));
-        COLORREF fillCol = s.isHost ? RGB(43, 108, 176) : (online ? RGB(46, 143, 89) : RGB(84, 99, 112));
-        COLORREF borderCol = isActive ? RGB(250, 191, 61) : ((isDragging || isSelected) ? RGB(148, 214, 255) : RGB(215, 224, 232));
-        int penW = isActive ? 3 : ((isDragging || isSelected) ? 2 : 1);
-
-        HBRUSH br = CreateSolidBrush(fillCol);
-        HBRUSH oldBr = reinterpret_cast<HBRUSH>(SelectObject(dc, br));
-        HPEN pen = CreatePen(PS_SOLID, penW, borderCol);
-        HPEN oldPen = reinterpret_cast<HPEN>(SelectObject(dc, pen));
-        RoundRect(dc, x, y, x + w, y + h, S(6), S(6));
-        SelectObject(dc, oldPen); DeleteObject(pen);
-        SelectObject(dc, oldBr); DeleteObject(br);
-
-        // Multi-monitor sub-screen dividers (P2)
-        if (s.monitors.size() > 1) {
-          int minMx = s.monitors[0].x, minMy = s.monitors[0].y;
-          for (const auto& m : s.monitors) { minMx = std::min(minMx, m.x); minMy = std::min(minMy, m.y); }
-          HPEN mPen = CreatePen(PS_DOT, 1, RGB(210, 225, 240));
-          HBRUSH hollow = static_cast<HBRUSH>(GetStockObject(HOLLOW_BRUSH));
-          HPEN op = reinterpret_cast<HPEN>(SelectObject(dc, mPen));
-          HBRUSH ob = reinterpret_cast<HBRUSH>(SelectObject(dc, hollow));
-          for (const auto& m : s.monitors) {
-            int mx = x + int((m.x - minMx) * scale);
-            int my = y + int((m.y - minMy) * scale);
-            Rectangle(dc, mx + 1, my + 1, mx + int(m.w * scale) - 1, my + int(m.h * scale) - 1);
-          }
-          SelectObject(dc, ob); SelectObject(dc, op); DeleteObject(mPen);
-        }
-
-        int saved = SaveDC(dc);
-        IntersectClipRect(dc, x + 2, y + 2, x + w - 2, y + h - 2);
-        SetTextColor(dc, RGB(255, 255, 255));
-        if (g_boldFont) SelectObject(dc, g_boldFont);
-        std::wstring title = utf8ToWide((s.isHost ? u8"★ " : "") + s.name);
-        RECT trRect = {x + S(7), y + S(5), x + w - S(7), y + S(24)};
-        DrawTextW(dc, title.c_str(), int(title.size()), &trRect, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-
-        if (g_smallFont) SelectObject(dc, g_smallFont);
-        if (h >= S(38)) {
-          std::string st = s.isHost ? tr("主机", "Host") : (online ? tr("● 在线", "● Online") : tr("○ 离线", "○ Offline"));
-          char subBuf[96];
-          std::snprintf(subBuf, sizeof(subBuf), "%s  ·  %dx%d", st.c_str(), s.w, s.h);
-          std::wstring sub = utf8ToWide(subBuf);
-          SetTextColor(dc, RGB(232, 238, 244));
-          RECT sr = {x + S(7), y + S(23), x + w - S(7), y + S(40)};
-          DrawTextW(dc, sub.c_str(), int(sub.size()), &sr, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
-        }
-        if (isActive && w >= S(66) && h >= S(36)) {
-          RECT pr = {x + w - S(64), y + h - S(22), x + w - S(6), y + h - S(5)};
-          HBRUSH pb = CreateSolidBrush(RGB(250, 198, 70));
-          FillRect(dc, &pr, pb); DeleteObject(pb);
-          SetTextColor(dc, RGB(30, 24, 6));
-          std::wstring badge = wTr("▶ 控制中", "▶ Active");
-          DrawTextW(dc, badge.c_str(), int(badge.size()), &pr, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
-        }
-        RestoreDC(dc, saved);
-      };
-
-      for (size_t i = 0; i < g_cfg.screens.size(); ++i) {
-        if (int(i) == g_dragSession.draggingIndex) continue;
-        drawScreenCard(i);
-      }
-      if (g_dragSession.active() && size_t(g_dragSession.draggingIndex) < g_cfg.screens.size()) {
-        drawScreenCard(size_t(g_dragSession.draggingIndex));
-      }
-
-      auto edges = osyn::sharedEdges(g_cfg.screens);
-      if (!edges.empty()) {
-        HPEN edgePen = CreatePen(PS_SOLID, std::max(3, S(4)), RGB(71, 245, 122));
-        HPEN oldPen = reinterpret_cast<HPEN>(SelectObject(dc, edgePen));
-        for (auto& e : edges) {
-          int x1 = pad + int((e.x1 - ox) * scale), y1 = pad + int((e.y1 - oy) * scale);
-          int x2 = pad + int((e.x2 - ox) * scale), y2 = pad + int((e.y2 - oy) * scale);
-          MoveToEx(dc, x1, y1, nullptr); LineTo(dc, x2, y2);
-        }
-        SelectObject(dc, oldPen); DeleteObject(edgePen);
-      }
-
-      RECT legRc = {0, canvasH, cw, ch};
-      HBRUSH legBg = CreateSolidBrush(RGB(23, 26, 33));
-      FillRect(dc, &legRc, legBg); DeleteObject(legBg);
-      if (g_smallFont) SelectObject(dc, g_smallFont);
-      int lx = S(10), ly = canvasH + S(5);
-      auto drawSwatch = [&](COLORREF col, const char* txt, bool isLine) {
-        HBRUSH sb = CreateSolidBrush(col);
-        RECT sr = isLine ? RECT{lx, ly + S(5), lx + S(14), ly + S(8)} : RECT{lx, ly + S(2), lx + S(10), ly + S(12)};
-        FillRect(dc, &sr, sb); DeleteObject(sb);
-        lx += isLine ? S(18) : S(14);
-        std::wstring wt = utf8ToWide(txt);
-        SetTextColor(dc, RGB(212, 218, 226));
-        SIZE sz{};
-        GetTextExtentPoint32W(dc, wt.c_str(), int(wt.size()), &sz);
-        TextOutW(dc, lx, ly, wt.c_str(), int(wt.size()));
-        lx += sz.cx + S(14);
-      };
-      drawSwatch(RGB(43, 108, 176), tr("★ 主机", "★ Host"), false);
-      drawSwatch(RGB(46, 143, 89), tr("● 在线", "● Online"), false);
-      drawSwatch(RGB(84, 99, 112), tr("○ 离线", "○ Offline"), false);
-      drawSwatch(RGB(71, 245, 122), tr("可穿越边", "Shared Edge"), true);
-      drawSwatch(RGB(250, 191, 61), tr("▶ 控制中", "▶ Active"), false);
-
-      if (oldFont) SelectObject(dc, oldFont);
-      BitBlt(screenDc, 0, 0, cw, ch, dc, 0, 0, SRCCOPY);
-      SelectObject(dc, oldBmp); DeleteObject(bmp); DeleteDC(dc);
-      EndPaint(hwnd, &ps);
-      return 0;
-    }
-    case WM_LBUTTONDOWN: {
-      RECT rc{}; GetClientRect(hwnd, &rc);
-      if (GET_Y_LPARAM(lParam) > (rc.bottom - rc.top - legendHeightPx())) return 0;
-      auto tf = currentWinTransform(hwnd);
-      int hit = g_dragSession.begin(g_cfg.screens, tf, double(S(14)),
-                                    double(GET_X_LPARAM(lParam)), double(GET_Y_LPARAM(lParam)),
-                                    double(S(28)));
-      if (hit >= 0) {
-        g_selectedIndex = hit;
-        SetCapture(hwnd);
-      }
-      updateLayoutWindowState(); refreshMachinesList();
-      InvalidateRect(hwnd, nullptr, FALSE);
-      return 0;
-    }
-    case WM_MOUSEMOVE: {
-      if (g_dragSession.active() && (wParam & MK_LBUTTON)) {
-        if (g_dragSession.update(g_cfg.screens, double(GET_X_LPARAM(lParam)), double(GET_Y_LPARAM(lParam)))) {
-          InvalidateRect(hwnd, nullptr, FALSE);
-        }
-      }
-      return 0;
-    }
-    case WM_LBUTTONUP: {
-      bool wasActive = g_dragSession.active();
-      bool changed = g_dragSession.finish(g_cfg.screens);
-      if (wasActive && GetCapture() == hwnd) ReleaseCapture();
-      if (changed && g_engine && g_cfg.role == osyn::Role::Server) {
-        g_engine->updateScreens(g_cfg.screens);
-      }
-      if (wasActive) {
-        refreshMachinesList(); updateLayoutWindowState();
-      }
-      return 0;
-    }
-    case WM_CAPTURECHANGED:
-      if (g_dragSession.active()) {
-        g_dragSession.cancel(g_cfg.screens);
-        InvalidateRect(hwnd, nullptr, FALSE);
-      }
-      return 0;
-    default: break;
+void updateScreensAndDevicesState() {
+  bool runningHost = isSharingActive() && g_cfg.role == osyn::Role::Server;
+  bool isClientRole = (g_cfg.role == osyn::Role::Client);
+  if (g_clientNoticeLbl && g_switchHostQuickBtn) {
+    ShowWindow(g_clientNoticeLbl, isClientRole ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_switchHostQuickBtn, isClientRole ? SW_SHOW : SW_HIDE);
+    EnableWindow(g_switchHostQuickBtn, !isSharingActive());
   }
-  return DefWindowProcW(hwnd, msg, wParam, lParam);
+
+  std::string summary = osyn::ui::formatScreensSummary(
+      g_cfg.screens.size(), g_connectedNames.size(), g_activeScreen, runningHost, g_cfg.name);
+  setTextUtf8(g_layoutSummary, summary);
+  setTextUtf8(g_ovHostStats, summary);
+
+  bool validClient = g_selectedIndex >= 0 && g_selectedIndex < int(g_cfg.screens.size()) &&
+                     !g_cfg.screens[size_t(g_selectedIndex)].isHost;
+  EnableWindow(g_placeLeftBtn, validClient);
+  EnableWindow(g_placeRightBtn, validClient);
+  EnableWindow(g_placeTopBtn, validClient);
+  EnableWindow(g_placeBottomBtn, validClient);
+  EnableWindow(g_removeBtn, validClient);
+  EnableWindow(g_optSwap, validClient);
+  EnableWindow(g_optInvV, validClient);
+  EnableWindow(g_optInvH, validClient);
+  EnableWindow(g_optScaleCombo, validClient);
+
+  if (g_machList && IsWindow(g_machList)) {
+    g_syncingUI = true;
+    SendMessageW(g_machList, WM_SETREDRAW, FALSE, 0);
+    ListView_DeleteAllItems(g_machList);
+    for (size_t i = 0; i < g_cfg.screens.size(); ++i) {
+      const auto& s = g_cfg.screens[i];
+      bool online = !s.isHost && g_connectedNames.count(s.name) != 0;
+      bool isActive = runningHost && ((s.isHost && g_activeScreen.empty()) || (!s.isHost && g_activeScreen == s.name));
+      std::wstring colName = utf8ToWide((s.isHost ? u8"★ " : "") + s.name);
+      std::wstring colStatus = utf8ToWide(osyn::ui::formatScreenStatusText(s, online, isActive));
+      std::wstring colIp = utf8ToWide(s.ip.empty() ? (s.isHost && !g_primaryLanIp.empty() ? g_primaryLanIp : "-") : s.ip);
+      std::wstring colOpts = utf8ToWide(osyn::ui::formatClientOptionsSummary(s));
+      char szBuf[48]; std::snprintf(szBuf, sizeof(szBuf), "%d × %d", s.w, s.h);
+      std::wstring colSz = utf8ToWide(szBuf);
+
+      LVITEMW item{}; item.mask = LVIF_TEXT; item.iItem = int(i);
+      item.pszText = const_cast<LPWSTR>(colName.c_str());
+      ListView_InsertItem(g_machList, &item);
+      ListView_SetItemText(g_machList, int(i), 1, const_cast<LPWSTR>(colStatus.c_str()));
+      ListView_SetItemText(g_machList, int(i), 2, const_cast<LPWSTR>(colIp.c_str()));
+      ListView_SetItemText(g_machList, int(i), 3, const_cast<LPWSTR>(colOpts.c_str()));
+      ListView_SetItemText(g_machList, int(i), 4, const_cast<LPWSTR>(colSz.c_str()));
+    }
+    if (g_selectedIndex >= 0 && g_selectedIndex < int(g_cfg.screens.size())) {
+      ListView_SetItemState(g_machList, g_selectedIndex, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
+    }
+    SendMessageW(g_machList, WM_SETREDRAW, TRUE, 0);
+    InvalidateRect(g_machList, nullptr, TRUE);
+
+    if (validClient) {
+      const auto& s = g_cfg.screens[size_t(g_selectedIndex)];
+      setTextUtf8(g_machOptTitle, std::string(tr("单机选项 · ", "Per-Client · ")) + s.name);
+      SendMessageW(g_optSwap, BM_SETCHECK, s.swapCmdCtrl ? BST_CHECKED : BST_UNCHECKED, 0);
+      SendMessageW(g_optInvV, BM_SETCHECK, s.invertScrollV ? BST_CHECKED : BST_UNCHECKED, 0);
+      SendMessageW(g_optInvH, BM_SETCHECK, s.invertScrollH ? BST_CHECKED : BST_UNCHECKED, 0);
+      SendMessageW(g_optScaleCombo, CB_SETCURSEL, osyn::ui::mouseScaleToPresetIndex(s.mouseScale), 0);
+    } else {
+      setTextUtf8(g_machOptTitle, tr("单机选项（选中一台被控机进行调整）", "Per-Client Options (select a client row)"));
+      SendMessageW(g_optSwap, BM_SETCHECK, BST_UNCHECKED, 0);
+      SendMessageW(g_optInvV, BM_SETCHECK, BST_UNCHECKED, 0);
+      SendMessageW(g_optInvH, BM_SETCHECK, BST_UNCHECKED, 0);
+      SendMessageW(g_optScaleCombo, CB_SETCURSEL, 2, 0);
+    }
+    g_syncingUI = false;
+  }
+  if (g_layoutCanvas) InvalidateRect(g_layoutCanvas, nullptr, FALSE);
+  if (g_sidebar) InvalidateRect(g_sidebar, nullptr, FALSE);
 }
 
-// ============================================================================
-//  2. Config Sub-window
-// ============================================================================
-void relayoutConfigWin(HWND hwnd) {
-  RECT rc{}; GetClientRect(hwnd, &rc);
-  int W = std::max(S(710), int(rc.right - rc.left));
-  int H = std::max(S(636), int(rc.bottom - rc.top));
-  int pad = S(10), cw = W - pad * 2, y = pad;
-
-  int roleH = S(98);
-  MoveWindow(g_cfgRoleGrp, pad, y, cw, roleH, FALSE);
-  {
-    int half = (cw - S(36)) / 2;
-    MoveWindow(g_roleServer, pad + S(12), y + S(20), half, S(18), FALSE);
-    MoveWindow(g_roleClient, pad + S(20) + half, y + S(20), half, S(18), FALSE);
-    MoveWindow(g_roleDesc, pad + S(12), y + S(42), cw - S(24), S(16), FALSE);
-    int ry = y + S(64), x = pad + S(12);
-    int nLblW = S(58), pLblW = S(36), pW = S(64), bLblW = S(54), bW = S(130);
-    int nW = std::max(S(100), cw - S(24) - nLblW - pLblW - pW - bLblW - bW - S(28));
-    MoveWindow(g_nameLbl, x, ry + S(3), nLblW, S(18), FALSE); x += nLblW + S(2);
-    MoveWindow(g_name, x, ry, nW, S(22), FALSE); x += nW + S(8);
-    MoveWindow(g_portLbl, x, ry + S(3), pLblW, S(18), FALSE); x += pLblW + S(2);
-    MoveWindow(g_port, x, ry, pW, S(22), FALSE); x += pW + S(8);
-    MoveWindow(g_backendLbl, x, ry + S(3), bLblW, S(18), FALSE); x += bLblW + S(2);
-    MoveWindow(g_backend, x, ry - S(1), bW, S(100), FALSE);
-  }
-  y += roleH + S(8);
-
-  int midH = S(92);
-  MoveWindow(g_cfgSrvGrp, pad, y, cw, midH, FALSE);
-  {
-    int refW = S(62), cpW = S(76);
-    MoveWindow(g_cfgIpInfo, pad + S(12), y + S(24), cw - S(24) - refW - cpW - S(16), S(18), FALSE);
-    MoveWindow(g_cfgCopyIpBtn, pad + cw - S(12) - refW - S(6) - cpW, y + S(20), cpW, S(24), FALSE);
-    MoveWindow(g_cfgRefreshIpBtn, pad + cw - S(12) - refW, y + S(20), refW, S(24), FALSE);
-    MoveWindow(g_cfgOpenLayoutBtn, pad + S(12), y + S(54), S(156), S(26), FALSE);
-    MoveWindow(g_cfgOpenMachinesBtn, pad + S(176), y + S(54), S(172), S(26), FALSE);
-  }
-  MoveWindow(g_cfgCliGrp, pad, y, cw, midH, FALSE);
-  {
-    MoveWindow(g_serverLbl, pad + S(12), y + S(24), S(56), S(18), FALSE);
-    MoveWindow(g_serverHost, pad + S(70), y + S(21), S(170), S(22), FALSE);
-    MoveWindow(g_cliConn, pad + S(250), y + S(24), cw - S(262), S(18), FALSE);
-    MoveWindow(g_discLbl, pad + S(12), y + S(56), S(74), S(18), FALSE);
-    int btnW = S(56);
-    MoveWindow(g_discUseBtn, pad + cw - S(12) - btnW, y + S(52), btnW, S(24), FALSE);
-    MoveWindow(g_discScanBtn, pad + cw - S(12) - btnW * 2 - S(6), y + S(52), btnW, S(24), FALSE);
-    MoveWindow(g_discCombo, pad + S(88), y + S(52), std::max(S(140), cw - S(100) - btnW * 2 - S(14)), S(140), FALSE);
-  }
-  y += midH + S(8);
-
-  int secH = S(76);
-  MoveWindow(g_cfgSecGrp, pad, y, cw, secH, FALSE);
-  {
-    MoveWindow(g_chkEncrypt, pad + S(12), y + S(22), S(162), S(20), FALSE);
-    MoveWindow(g_chkReqPair, pad + S(178), y + S(22), S(176), S(20), FALSE);
-    MoveWindow(g_pinLbl, pad + S(360), y + S(24), S(56), S(18), FALSE);
-    MoveWindow(g_pinEdit, pad + S(418), y + S(21), std::max(S(100), cw - S(430)), S(22), FALSE);
-    MoveWindow(g_chkDiscovery, pad + S(12), y + S(48), S(186), S(20), FALSE);
-    MoveWindow(g_fpLbl, pad + S(204), y + S(50), cw - S(216), S(18), FALSE);
-  }
-  y += secH + S(8);
-
-  int behavH = S(206);
-  MoveWindow(g_cfgBehavGrp, pad, y, cw, behavH, FALSE);
-  {
-    // Row 1: Clipboard
-    MoveWindow(g_clipSync, pad + S(12), y + S(22), S(132), S(20), FALSE);
-    MoveWindow(g_clipMaxLbl, pad + S(148), y + S(24), S(58), S(18), FALSE);
-    MoveWindow(g_clipMaxEdit, pad + S(208), y + S(21), S(48), S(21), FALSE);
-    MoveWindow(g_chkClipText, pad + S(264), y + S(22), S(56), S(20), FALSE);
-    MoveWindow(g_chkClipImg, pad + S(324), y + S(22), S(62), S(20), FALSE);
-    MoveWindow(g_chkClipFile, pad + S(390), y + S(22), S(58), S(20), FALSE);
-    MoveWindow(g_chkClipLazy, pad + S(452), y + S(22), cw - S(464), S(20), FALSE);
-    // Row 2: Edge anti-accident
-    MoveWindow(g_dcLbl, pad + S(12), y + S(52), S(96), S(18), FALSE);
-    MoveWindow(g_dcEdit, pad + S(110), y + S(49), S(46), S(21), FALSE);
-    MoveWindow(g_delayLbl, pad + S(164), y + S(52), S(102), S(18), FALSE);
-    MoveWindow(g_delayEdit, pad + S(268), y + S(49), S(48), S(21), FALSE);
-    MoveWindow(g_chkReqMod, pad + S(324), y + S(50), S(144), S(20), FALSE);
-    MoveWindow(g_chkDoubleTap, pad + S(472), y + S(50), cw - S(484), S(20), FALSE);
-    // Row 3: Hotkeys + DragDrop
-    MoveWindow(g_chkHotkeys, pad + S(12), y + S(80), S(324), S(20), FALSE);
-    MoveWindow(g_chkDragDrop, pad + S(344), y + S(80), cw - S(356), S(20), FALSE);
-    // Row 4: Wake + Cue
-    MoveWindow(g_chkWake, pad + S(12), y + S(108), S(200), S(20), FALSE);
-    MoveWindow(g_chkCue, pad + S(220), y + S(108), S(220), S(20), FALSE);
-    // Row 5: Startup & Tray
-    MoveWindow(g_chkAutoStart, pad + S(12), y + S(136), S(190), S(20), FALSE);
-    MoveWindow(g_chkLaunchLogin, pad + S(208), y + S(136), S(160), S(20), FALSE);
-    MoveWindow(g_chkCloseTray, pad + S(374), y + S(136), cw - S(386), S(20), FALSE);
-    // Row 6: UI Language
-    MoveWindow(g_cfgLangLbl, pad + S(12), y + S(171), S(138), S(18), FALSE);
-    MoveWindow(g_cfgLangCombo, pad + S(154), y + S(167), S(178), S(120), FALSE);
-    MoveWindow(g_cfgLangHint, pad + S(340), y + S(171), std::max(S(100), cw - S(352)), S(18), FALSE);
-  }
-  y += behavH + S(8);
-
-  int svcH = S(80);
-  MoveWindow(g_cfgSvcGrp, pad, y, cw, svcH, FALSE);
-  {
-    MoveWindow(g_chkUseWinSvc, pad + S(12), y + S(20), cw - S(24), S(20), FALSE);
-    int unW = S(84), btnW = S(112);
-    MoveWindow(g_cfgSvcUninstBtn, pad + cw - S(12) - unW, y + S(44), unW, S(25), FALSE);
-    MoveWindow(g_cfgSvcBtn, pad + cw - S(12) - unW - S(6) - btnW, y + S(44), btnW, S(25), FALSE);
-    MoveWindow(g_cfgSvcStatus, pad + S(12), y + S(47), std::max(S(140), cw - S(38) - unW - btnW), S(18), FALSE);
-  }
-
-  int btnH = S(26), closeW = S(82), saveW = S(104);
-  int by = std::max(y + svcH + S(10), H - pad - btnH);
-  MoveWindow(g_cfgCloseBtn, pad + cw - closeW, by, closeW, btnH, FALSE);
-  MoveWindow(g_cfgSaveBtn, pad + cw - closeW - S(8) - saveW, by, saveW, btnH, FALSE);
-  RedrawWindow(hwnd, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN);
-}
-
-void updateConfigWindowFromModel() {
-  if (!g_cfgWin || !IsWindow(g_cfgWin)) return;
+void updateControlsFromModel() {
   bool isClient = (g_cfg.role == osyn::Role::Client);
-  bool running = (g_engine != nullptr);
+  bool running = isSharingActive();
+  bool busy = g_svcOpBusy.load(std::memory_order_acquire);
 
   g_syncingUI = true;
-  SendMessageW(g_roleServer, BM_SETCHECK, !isClient ? BST_CHECKED : BST_UNCHECKED, 0);
-  SendMessageW(g_roleClient, BM_SETCHECK, isClient ? BST_CHECKED : BST_UNCHECKED, 0);
+  if (g_roleSegment) segSetSelected(g_roleSegment, isClient ? 1 : 0);
   setTextUtf8(g_name, g_cfg.name);
   setTextUtf8(g_port, std::to_string(isClient ? g_cfg.serverPort : g_cfg.port));
   setTextUtf8(g_serverHost, g_cfg.serverHost);
-  SendMessageW(g_backend, CB_SETCURSEL, g_cfg.backend == osyn::Backend::Null ? 1 : 0, 0);
+  if (g_backend) SendMessageW(g_backend, CB_SETCURSEL, g_cfg.backend == osyn::Backend::Null ? 1 : 0, 0);
 
   SendMessageW(g_chkEncrypt, BM_SETCHECK, g_cfg.encryptionEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
   SendMessageW(g_chkReqPair, BM_SETCHECK, g_cfg.requirePairing ? BST_CHECKED : BST_UNCHECKED, 0);
-  setTextUtf8(g_pinEdit, (g_engine && !g_engine->activePairingPin().empty()) ? g_engine->activePairingPin() : g_cfg.pairingPin);
+  std::string fp, activePin = g_cfg.pairingPin;
+  if (g_engine) {
+    fp = g_engine->localFingerprint();
+    if (!g_engine->activePairingPin().empty()) activePin = g_engine->activePairingPin();
+  } else if (g_lastSvcState == osyn::ServiceState::Running && g_svcStatus.valid) {
+    fp = g_svcStatus.fingerprint;
+    if (!g_svcStatus.pin.empty()) activePin = g_svcStatus.pin;
+  }
+  setTextUtf8(g_pinEdit, activePin);
   SendMessageW(g_chkDiscovery, BM_SETCHECK, g_cfg.discoveryEnabled ? BST_CHECKED : BST_UNCHECKED, 0);
-  setTextUtf8(g_fpLbl, (g_engine && !g_engine->localFingerprint().empty())
-                           ? (std::string(tr("本机指纹：", "Local FP: ")) + g_engine->localFingerprint())
-                           : tr("本机指纹：启动共享后显示", "Local FP: shown when running"));
+  setTextUtf8(g_fpValue, fp.empty() ? tr("启动共享后生成并显示 256 位身份指纹", "Generated and shown when sharing starts") : fp);
 
+  std::string secSummary = osyn::ui::formatSecuritySummary(g_cfg, fp, isClient ? "" : activePin);
+  setTextUtf8(g_ovHostSec, std::string(tr("安全：", "Security: ")) + secSummary);
+  setTextUtf8(g_ovClientSec, std::string(tr("安全：", "Security: ")) + secSummary);
+
+  SendMessageW(g_ovClipCheck, BM_SETCHECK, g_cfg.clipboardSync ? BST_CHECKED : BST_UNCHECKED, 0);
   SendMessageW(g_clipSync, BM_SETCHECK, g_cfg.clipboardSync ? BST_CHECKED : BST_UNCHECKED, 0);
+  setTextUtf8(g_ovClipSummary, osyn::ui::formatClipboardSummary(g_cfg));
   setTextUtf8(g_clipMaxEdit, std::to_string(g_cfg.clipboardMaxMB));
   SendMessageW(g_chkClipText, BM_SETCHECK, g_cfg.clipSyncText ? BST_CHECKED : BST_UNCHECKED, 0);
   SendMessageW(g_chkClipImg, BM_SETCHECK, g_cfg.clipSyncImage ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -1427,700 +2091,113 @@ void updateConfigWindowFromModel() {
   SendMessageW(g_chkAutoStart, BM_SETCHECK, g_cfg.autoStartSharing ? BST_CHECKED : BST_UNCHECKED, 0);
   SendMessageW(g_chkLaunchLogin, BM_SETCHECK, g_cfg.launchAtLogin ? BST_CHECKED : BST_UNCHECKED, 0);
   SendMessageW(g_chkCloseTray, BM_SETCHECK, g_cfg.closeToTray ? BST_CHECKED : BST_UNCHECKED, 0);
-  if (g_chkUseWinSvc) {
-    SendMessageW(g_chkUseWinSvc, BM_SETCHECK, g_cfg.useWindowsService ? BST_CHECKED : BST_UNCHECKED, 0);
-  }
+  SendMessageW(g_chkUseWinSvc, BM_SETCHECK, g_cfg.useWindowsService ? BST_CHECKED : BST_UNCHECKED, 0);
   g_syncingUI = false;
 
-  EnableWindow(g_roleServer, !running); EnableWindow(g_roleClient, !running);
-  EnableWindow(g_name, !running); EnableWindow(g_port, !running); EnableWindow(g_backend, !running);
-  EnableWindow(g_chkEncrypt, !running); EnableWindow(g_chkReqPair, !running);
-  EnableWindow(g_pinEdit, !running); EnableWindow(g_chkDiscovery, !running);
+  if (g_roleSegment) segSetEnabled(g_roleSegment, !running);
+  EnableWindow(g_name, !running);
+  EnableWindow(g_port, !running);
   EnableWindow(g_serverHost, !running && isClient);
+  EnableWindow(g_backend, !running);
+  EnableWindow(g_chkEncrypt, !running);
+  EnableWindow(g_chkReqPair, !running && g_cfg.encryptionEnabled);
+  EnableWindow(g_pinEdit, !running && g_cfg.encryptionEnabled && g_cfg.requirePairing);
+  EnableWindow(g_chkDiscovery, !running);
+
+  bool clipOn = g_cfg.clipboardSync;
+  EnableWindow(g_clipMaxEdit, clipOn);
+  EnableWindow(g_chkClipText, clipOn);
+  EnableWindow(g_chkClipImg, clipOn);
+  EnableWindow(g_chkClipFile, clipOn);
+  EnableWindow(g_chkClipLazy, clipOn);
+
+  setTextUtf8(g_setSecLockHint, running
+                                    ? tr("共享运行中，停止共享后可修改加密与发现选项", "Stop sharing to modify encryption or discovery settings")
+                                    : tr("默认启用 OSE2（Noise_XX + ChaCha20-Poly1305）端到端加密与公钥钉扎",
+                                         "OSE2 (Noise_XX + ChaCha20-Poly1305) end-to-end encryption & key pinning"));
 
   setTextUtf8(g_roleDesc, running ? osyn::ui::roleRunningLockHint()
-                                  : (isClient ? osyn::ui::roleClientDesc()
-                                              : osyn::ui::roleServerDesc()));
+                                  : (isClient ? osyn::ui::roleClientDesc() : osyn::ui::roleServerDesc()));
 
-  HWND srvCtrls[] = {g_cfgSrvGrp, g_cfgIpInfo, g_cfgCopyIpBtn, g_cfgRefreshIpBtn, g_cfgOpenLayoutBtn, g_cfgOpenMachinesBtn};
-  HWND cliCtrls[] = {g_cfgCliGrp, g_serverLbl, g_serverHost, g_cliConn, g_discLbl, g_discCombo, g_discScanBtn, g_discUseBtn};
-  showGroup(srvCtrls, 6, !isClient);
-  showGroup(cliCtrls, 8, isClient);
+  HWND hostCtrls[] = {g_ovHostStats, g_ovHostSec, g_ovGoScreensBtn, g_ovGoSecBtn};
+  HWND cliCtrls[] = {g_serverLbl, g_serverHost, g_cliConn, g_discLbl, g_discCombo, g_discScanBtn, g_discUseBtn, g_ovClientSec};
+  showCtrls(hostCtrls, 4, !isClient);
+  showCtrls(cliCtrls, 8, isClient);
+  if (g_ovReturnHostBtn) ShowWindow(g_ovReturnHostBtn, (g_engine && !isClient && !g_activeScreen.empty()) ? SW_SHOW : SW_HIDE);
 
-  setTextUtf8(g_cfgIpInfo, std::string(tr("本机局域网 IP：", "Local LAN IP: ")) +
-                           (g_allLanIps.empty() ? tr("未检测到", "Not detected") : g_allLanIps));
-  EnableWindow(g_cfgCopyIpBtn, !g_primaryLanIp.empty());
-  if (g_cliConn) {
-    if (!g_engine || g_cfg.role != osyn::Role::Client) {
-      g_cliConnColor = RGB(96, 96, 96);
-      setTextUtf8(g_cliConn, tr("连接状态：未启动", "Status: Stopped"));
-    } else {
-      auto [srvHost, srvPort] = g_engine->connectedServerEndpoint();
-      char cbuf[256];
-      if (g_engine->connected()) {
-        g_cliConnColor = RGB(22, 130, 62);
-        std::snprintf(cbuf, sizeof(cbuf), tr("● 已连接主机 %s:%d", "● Connected to %s:%d"), srvHost.c_str(), srvPort);
-      } else {
-        g_cliConnColor = RGB(196, 108, 12);
-        std::snprintf(cbuf, sizeof(cbuf), tr("● 正在连接 %s:%d...", "● Connecting to %s:%d..."), srvHost.c_str(), srvPort);
-      }
-      setTextUtf8(g_cliConn, cbuf);
-    }
-  }
+  setTextUtf8(g_ipVal, g_allLanIps.empty() ? tr("未检测到", "Not detected") : g_allLanIps);
+  EnableWindow(g_copyIpBtn, !g_primaryLanIp.empty());
+
+  g_ctaState.dangerStyle = running;
+  g_ctaState.enabled = !busy;
+  setTextUtf8(g_startBtn, running ? tr("停止共享", "Stop Sharing") : tr("启动共享", "Start Sharing"));
+  if (g_startBtn) InvalidateRect(g_startBtn, nullptr, FALSE);
+  if (g_sidebar) InvalidateRect(g_sidebar, nullptr, FALSE);
+
   refreshDiscoveredCombo();
-  refreshServiceStatus(true);
-  RedrawWindow(g_cfgWin, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
-LRESULT CALLBACK configWinProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-  switch (msg) {
-    case WM_CREATE: {
-      g_cfgWin = hwnd;
-      g_cfgRoleGrp = mkGroup(hwnd, tr("角色与基础参数", "Role & Basic Network"));
-      g_roleServer = mkRadio(hwnd, kIdRoleServer, tr("主机 (Server) · 接物理键鼠", "Host (Server)"), true);
-      g_roleClient = mkRadio(hwnd, kIdRoleClient, tr("被控机 (Client) · 接收控制", "Client"), false);
-      g_roleDesc = mkLabel(hwnd, "", g_smallFont);
-      g_nameLbl = mkLabel(hwnd, tr("本机名称", "Name"));
-      g_name = mkEdit(hwnd, kIdName, ""); setCueBanner(g_name, "WinPC");
-      g_portLbl = mkLabel(hwnd, tr("端口", "Port"));
-      g_port = mkEdit(hwnd, kIdPort, "24800");
-      g_backendLbl = mkLabel(hwnd, tr("后端", "Backend"));
-      g_backend = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
-                                  0, 0, 120, 100, hwnd, reinterpret_cast<HMENU>(INT_PTR(kIdBackend)), nullptr, nullptr);
-      applyFont(g_backend, g_uiFont);
-      SendMessageW(g_backend, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(wTr("真实键鼠", "Real").c_str()));
-      SendMessageW(g_backend, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(wTr("虚拟测试 (Null)", "Null Test").c_str()));
-
-      g_cfgSrvGrp = mkGroup(hwnd, tr("服务端（主机）网络与管理", "Host Network & Management"));
-      g_cfgIpInfo = mkLabel(hwnd, "");
-      g_cfgCopyIpBtn = mkButton(hwnd, kIdCfgCopyIp, tr("复制 IP", "Copy IP"));
-      g_cfgRefreshIpBtn = mkButton(hwnd, kIdCfgRefreshIp, tr("刷新", "Refresh"));
-      g_cfgOpenLayoutBtn = mkButton(hwnd, kIdCfgOpenLayout, tr("屏幕布局...", "Screen Layout..."));
-      g_cfgOpenMachinesBtn = mkButton(hwnd, kIdCfgOpenMachines, tr("控制机器列表...", "Machines..."));
-
-      g_cfgCliGrp = mkGroup(hwnd, tr("客户端连接与局域网发现", "Client Target & LAN Discovery"));
-      g_serverLbl = mkLabel(hwnd, tr("主机 IP", "Host IP"));
-      g_serverHost = mkEdit(hwnd, kIdServerHost, "127.0.0.1"); setCueBanner(g_serverHost, "192.168.1.20");
-      g_cliConn = mkLabel(hwnd, "", g_smallFont);
-      g_discLbl = mkLabel(hwnd, tr("局域网主机", "LAN Hosts"));
-      g_discCombo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
-                                    0, 0, 200, 140, hwnd, reinterpret_cast<HMENU>(INT_PTR(kIdDiscCombo)), nullptr, nullptr);
-      applyFont(g_discCombo, g_uiFont);
-      g_discScanBtn = mkButton(hwnd, kIdDiscScan, tr("扫描", "Scan"));
-      g_discUseBtn = mkButton(hwnd, kIdDiscUse, tr("使用", "Use"));
-
-      g_cfgSecGrp = mkGroup(hwnd, tr("安全加密与配对 (Noise_XX)", "Security & Pairing (Noise_XX E2E)"));
-      g_chkEncrypt = mkCheck(hwnd, kIdEncrypt, tr("启用端到端加密", "E2E Encryption"));
-      g_chkReqPair = mkCheck(hwnd, kIdReqPair, tr("启用 PIN 配对/信任", "Require PIN / Trust"));
-      g_pinLbl = mkLabel(hwnd, tr("配对 PIN", "PIN"));
-      g_pinEdit = mkEdit(hwnd, kIdPin, ""); setCueBanner(g_pinEdit, tr("6位数字(留空自动)", "6 digits (auto)"));
-      g_chkDiscovery = mkCheck(hwnd, kIdDiscovery, tr("启用局域网自动发现", "LAN Auto-Discovery"));
-      g_fpLbl = mkLabel(hwnd, "", g_smallFont);
-
-      g_cfgBehavGrp = mkGroup(hwnd, tr("剪贴板、防误触切屏与行为设置", "Clipboard, Edge Switching & Behavior"));
-      g_clipSync = mkCheck(hwnd, kIdClipSync, tr("启用剪贴板同步", "Clipboard Sync"));
-      g_clipMaxLbl = mkLabel(hwnd, tr("上限(MB)", "Max(MB)"), g_smallFont);
-      g_clipMaxEdit = mkEdit(hwnd, kIdClipMax, "100");
-      g_chkClipText = mkCheck(hwnd, kIdClipText, tr("文字", "Text"));
-      g_chkClipImg = mkCheck(hwnd, kIdClipImg, tr("图片", "Image"));
-      g_chkClipFile = mkCheck(hwnd, kIdClipFile, tr("文件", "Files"));
-      g_chkClipLazy = mkCheck(hwnd, kIdClipLazy, tr("大文件按需拉取(Lazy)", "Lazy Transfer"));
-      g_dcLbl = mkLabel(hwnd, tr("死角保护(px)", "Dead Corner"), g_smallFont);
-      g_dcEdit = mkEdit(hwnd, kIdDeadCorner, "32");
-      g_delayLbl = mkLabel(hwnd, tr("切屏延迟(ms)", "Switch Delay"), g_smallFont);
-      g_delayEdit = mkEdit(hwnd, kIdDelay, "0");
-      g_chkReqMod = mkCheck(hwnd, kIdReqMod, tr("需按 Alt/Ctrl 切屏", "Require Alt/Ctrl"));
-      g_chkDoubleTap = mkCheck(hwnd, kIdDoubleTap, tr("双击边缘切屏", "Double-Tap Edge"));
-      g_chkHotkeys = mkCheck(hwnd, kIdHotkeys, tr("全局快捷键 (Ctrl+Alt+Esc/数字/方向键)", "Hotkeys (Ctrl+Alt+Esc / 1..9 / Arrows)"));
-      g_chkDragDrop = mkCheck(hwnd, kIdDragDrop, tr("跨机文件拖拽", "Cross-Machine Drag & Drop"));
-      g_chkWake = mkCheck(hwnd, kIdWake, tr("切入自动唤醒屏幕", "Wake Display on Enter"));
-      g_chkCue = mkCheck(hwnd, kIdCue, tr("切屏光环视觉提示", "Visual Switch Cue"));
-      g_chkAutoStart = mkCheck(hwnd, kIdAutoStart, tr("打开软件自动共享", "Auto-Start Sharing"));
-      g_chkLaunchLogin = mkCheck(hwnd, kIdLaunchLogin, tr("开机自启动", "Launch at Login"));
-      g_chkCloseTray = mkCheck(hwnd, kIdCloseTray, tr("关闭最小化到托盘", "Close to Tray"));
-      g_cfgLangLbl = mkLabel(hwnd, tr("界面语言 / Language", "Language / 界面语言"));
-      g_cfgLangCombo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
-                                       0, 0, 178, 120, hwnd, reinterpret_cast<HMENU>(INT_PTR(kIdCfgLang)), nullptr, nullptr);
-      applyFont(g_cfgLangCombo, g_uiFont);
-      SendMessageW(g_cfgLangCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(wTr("跟随系统 (Auto)", "System Auto").c_str()));
-      SendMessageW(g_cfgLangCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"\u7B80\u4F53\u4E2D\u6587"));
-      SendMessageW(g_cfgLangCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"English"));
-      SendMessageW(g_cfgLangCombo, CB_SETCURSEL, osyn::i18n::langPrefToIndex(g_cfg.language), 0);
-      addTooltip(hwnd, g_cfgLangCombo, osyn::ui::tooltipLanguage());
-      g_cfgLangHint = mkLabel(hwnd, tr("切换后实时生效并自动保存", "Applies immediately & saves automatically"), g_smallFont);
-
-      g_cfgSvcGrp = mkGroup(hwnd, tr("Windows 锁屏与 UAC 后台服务", "Windows Lock-Screen & UAC Service"));
-      g_chkUseWinSvc = mkCheck(hwnd, kIdUseWinSvc, tr("启动共享时默认使用锁屏/UAC 后台服务（推荐，支持 Win+L 锁屏控制）",
-                                                      "Use Lock-Screen & UAC Service on Start Sharing (recommended)"));
-      g_cfgSvcStatus = mkLabel(hwnd, "", g_smallFont);
-      g_cfgSvcBtn = mkButton(hwnd, kIdCfgSvc, tr("启用锁屏服务", "Enable Service"), osyn::ui::tooltipLockScreenService());
-      g_cfgSvcUninstBtn = mkButton(hwnd, kIdCfgSvcUninst, tr("卸载服务", "Uninstall"));
-
-      g_cfgSaveBtn = mkButton(hwnd, kIdCfgSave, tr("保存配置", "Save Config"), osyn::ui::tooltipSaveConfig());
-      g_cfgCloseBtn = mkButton(hwnd, kIdCfgClose, tr("关闭", "Close"));
-
-      updateConfigWindowFromModel();
-      relayoutConfigWin(hwnd);
-      return 0;
-    }
-    case WM_GETMINMAXINFO: {
-      auto* mm = reinterpret_cast<MINMAXINFO*>(lParam);
-      mm->ptMinTrackSize.x = S(720); mm->ptMinTrackSize.y = S(676);
-      return 0;
-    }
-    case WM_SIZE: if (wParam != SIZE_MINIMIZED) relayoutConfigWin(hwnd); return 0;
-    case WM_CTLCOLORSTATIC: {
-      HDC hdc = reinterpret_cast<HDC>(wParam);
-      HWND ctrl = reinterpret_cast<HWND>(lParam);
-      SetBkMode(hdc, OPAQUE); SetBkColor(hdc, GetSysColor(COLOR_BTNFACE));
-      if (ctrl == g_cliConn) SetTextColor(hdc, g_cliConnColor);
-      else if (ctrl == g_roleDesc || ctrl == g_fpLbl || ctrl == g_cfgSvcStatus || ctrl == g_cfgLangHint) SetTextColor(hdc, RGB(88, 96, 106));
-      else SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
-      return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE));
-    }
-    case WM_COMMAND: {
-      int id = LOWORD(wParam), code = HIWORD(wParam);
-      if (g_syncingUI) return 0;
-      if (code == BN_CLICKED && (id == kIdRoleServer || id == kIdRoleClient || id == kIdEncrypt || id == kIdReqPair ||
-                                 id == kIdDiscovery || id == kIdClipSync || id == kIdClipText || id == kIdClipImg ||
-                                 id == kIdClipFile || id == kIdClipLazy || id == kIdReqMod || id == kIdDoubleTap ||
-                                 id == kIdHotkeys || id == kIdDragDrop || id == kIdWake || id == kIdCue ||
-                                 id == kIdAutoStart || id == kIdLaunchLogin || id == kIdCloseTray || id == kIdUseWinSvc)) {
-        applyConfigWindowToModel(); refreshAllViews();
-      } else if (code == EN_CHANGE && (id == kIdName || id == kIdPort || id == kIdServerHost || id == kIdPin ||
-                                       id == kIdClipMax || id == kIdDeadCorner || id == kIdDelay)) {
-        applyConfigWindowToModel(); updateMainSummary();
-      } else if (id == kIdBackend && code == CBN_SELCHANGE) {
-        applyConfigWindowToModel(); updateMainSummary();
-      } else if (id == kIdCfgLang && code == CBN_SELCHANGE) {
-        int sel = int(SendMessageW(g_cfgLangCombo, CB_GETCURSEL, 0, 0));
-        setLanguagePreference(osyn::i18n::langPrefFromIndex(sel));
-      } else if (id == kIdCfgCopyIp && code == BN_CLICKED) {
-        if (!g_primaryLanIp.empty()) copyTextToClipboard(hwnd, utf8ToWide(g_primaryLanIp));
-      } else if (id == kIdCfgRefreshIp && code == BN_CLICKED) {
-        refreshLanIps(true);
-      } else if (id == kIdDiscScan && code == BN_CLICKED) {
-        if (g_engine) g_engine->refreshDiscovery();
-        else { g_uiDiscovery.startClientBrowser(g_cfg.discoveryPort); g_uiDiscovery.sendProbeNow(); }
-        refreshDiscoveredCombo();
-      } else if (id == kIdDiscUse && code == BN_CLICKED && !g_engine) {
-        int sel = int(SendMessageW(g_discCombo, CB_GETCURSEL, 0, 0));
-        if (sel >= 0 && sel < int(g_cachedDiscovered.size())) {
-          const auto& s = g_cachedDiscovered[size_t(sel)];
-          g_cfg.serverHost = s.ip; g_cfg.serverPort = s.tcpPort; g_cfg.port = s.tcpPort;
-          g_cfg.encryptionEnabled = s.encrypted;
-          refreshAllViews();
-        }
-      } else if (id == kIdCfgOpenLayout && code == BN_CLICKED) showLayoutWindow();
-      else if (id == kIdCfgOpenMachines && code == BN_CLICKED) showMachinesWindow();
-      else if (id == kIdCfgSvc && code == BN_CLICKED) toggleLockScreenService(hwnd);
-      else if (id == kIdCfgSvcUninst && code == BN_CLICKED) uninstallLockScreenService(hwnd);
-      else if (id == kIdCfgSave && code == BN_CLICKED) saveConfigWithLog();
-      else if (id == kIdCfgClose && code == BN_CLICKED) DestroyWindow(hwnd);
-      return 0;
-    }
-    case WM_CLOSE: DestroyWindow(hwnd); return 0;
-    case WM_DESTROY:
-      g_uiDiscovery.stop();
-      g_cfgWin = g_cfgRoleGrp = g_roleServer = g_roleClient = g_roleDesc = nullptr;
-      g_nameLbl = g_name = g_portLbl = g_port = g_backendLbl = g_backend = nullptr;
-      g_cfgSrvGrp = g_cfgIpInfo = g_cfgCopyIpBtn = g_cfgRefreshIpBtn = nullptr;
-      g_cfgOpenLayoutBtn = g_cfgOpenMachinesBtn = nullptr;
-      g_cfgCliGrp = g_serverLbl = g_serverHost = g_cliConn = nullptr;
-      g_discLbl = g_discCombo = g_discScanBtn = g_discUseBtn = nullptr;
-      g_cfgSecGrp = g_chkEncrypt = g_chkReqPair = g_pinLbl = g_pinEdit = nullptr;
-      g_chkDiscovery = g_fpLbl = nullptr;
-      g_cfgBehavGrp = g_clipSync = g_clipMaxLbl = g_clipMaxEdit = nullptr;
-      g_chkClipText = g_chkClipImg = g_chkClipFile = g_chkClipLazy = nullptr;
-      g_dcLbl = g_dcEdit = g_delayLbl = g_delayEdit = nullptr;
-      g_chkReqMod = g_chkDoubleTap = g_chkHotkeys = g_chkDragDrop = nullptr;
-      g_chkWake = g_chkCue = g_chkAutoStart = g_chkLaunchLogin = g_chkCloseTray = nullptr;
-      g_cfgLangLbl = g_cfgLangCombo = g_cfgLangHint = nullptr;
-      g_cfgSvcGrp = g_chkUseWinSvc = g_cfgSvcStatus = g_cfgSvcBtn = g_cfgSvcUninstBtn = nullptr;
-      g_cfgSaveBtn = g_cfgCloseBtn = nullptr;
-      return 0;
-    default: break;
+void refreshAllViews() {
+  updateControlsFromModel();
+  updateScreensAndDevicesState();
+  syncMenuStates();
+  if (!isSharingActive() && !g_startFailed) {
+    std::string sub = g_primaryLanIp.empty() ? g_cfg.name : g_primaryLanIp;
+    setLiveStatus(kColMutedDot,
+                  tr("未启动 — 点击右上角「启动共享」开始", "Stopped — click Start Sharing to begin"),
+                  tr("未启动", "Stopped"), sub);
   }
-  return DefWindowProcW(hwnd, msg, wParam, lParam);
+  syncDiscoveryBrowserState();
 }
 
-void showConfigWindow(bool switchRole, osyn::Role targetRole) {
-  if (switchRole && !g_engine) { g_cfg.role = targetRole; refreshAllViews(); }
-  if (!g_engine && g_cfg.discoveryEnabled) g_uiDiscovery.startClientBrowser(g_cfg.discoveryPort);
-  if (g_cfgWin && IsWindow(g_cfgWin)) {
-    updateConfigWindowFromModel();
-    ShowWindow(g_cfgWin, SW_RESTORE); SetForegroundWindow(g_cfgWin);
-    return;
-  }
-  static bool reg = false;
-  if (!reg) {
-    WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc); wc.style = CS_HREDRAW | CS_VREDRAW;
-    wc.lpfnWndProc = configWinProc; wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = L"OpenSynergyCfgWin"; wc.hIcon = g_appIcon;
-    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
-    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    RegisterClassExW(&wc); reg = true;
-  }
-  g_cfgWin = CreateWindowExW(0, L"OpenSynergyCfgWin", wTr("连接与高级配置 — OpenSynergy", "Connection & Advanced Settings — OpenSynergy").c_str(),
-                             WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, S(740), S(690),
-                             g_main, nullptr, GetModuleHandleW(nullptr), nullptr);
-}
-
-// ============================================================================
-//  3. Screen Layout Sub-window
-// ============================================================================
-void relayoutLayoutWin(HWND hwnd) {
-  RECT rc{}; GetClientRect(hwnd, &rc);
-  int W = std::max(S(640), int(rc.right - rc.left)), H = std::max(S(380), int(rc.bottom - rc.top));
-  int pad = S(12), cw = W - pad * 2, y = pad;
-  MoveWindow(g_layoutSummary, pad, y, cw, S(20), FALSE); y += S(22);
-  MoveWindow(g_layoutHint, pad, y, cw, S(18), FALSE); y += S(24);
-  int bottomH = S(30), canvasH = std::max(S(160), H - y - pad - bottomH - S(10));
-  MoveWindow(g_layout, pad, y, cw, canvasH, FALSE); y += canvasH + S(10);
-  int x = pad, qbW = S(82);
-  MoveWindow(g_quickLbl, x, y + S(5), S(86), S(18), FALSE); x += S(90);
-  MoveWindow(g_placeLeftBtn, x, y + S(1), qbW, S(26), FALSE); x += qbW + S(6);
-  MoveWindow(g_placeRightBtn, x, y + S(1), qbW, S(26), FALSE); x += qbW + S(6);
-  MoveWindow(g_placeTopBtn, x, y + S(1), qbW, S(26), FALSE); x += qbW + S(6);
-  MoveWindow(g_placeBottomBtn, x, y + S(1), qbW, S(26), FALSE);
-  int saveW = S(84), machW = S(118);
-  MoveWindow(g_layoutSaveBtn, pad + cw - saveW, y + S(1), saveW, S(26), FALSE);
-  MoveWindow(g_layoutMachinesBtn, pad + cw - saveW - S(8) - machW, y + S(1), machW, S(26), FALSE);
-  RedrawWindow(hwnd, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN);
-}
-
-void updateLayoutWindowState() {
-  if (!g_layoutWin || !IsWindow(g_layoutWin)) return;
-  std::string focus = tr("未启动", "Stopped");
-  if (g_engine && g_cfg.role == osyn::Role::Server) focus = g_activeScreen.empty() ? g_cfg.name : g_activeScreen;
-  char buf[256];
-  std::snprintf(buf, sizeof(buf), tr("共 %u 台屏幕 · 在线 %u 台 · 焦点：%s", "%u screens · %u online · Active: %s"),
-                unsigned(g_cfg.screens.size()), unsigned(g_connectedNames.size()), focus.c_str());
-  setTextUtf8(g_layoutSummary, buf);
-  bool validClient = g_selectedIndex >= 0 && g_selectedIndex < int(g_cfg.screens.size()) && !g_cfg.screens[size_t(g_selectedIndex)].isHost;
-  EnableWindow(g_placeLeftBtn, validClient); EnableWindow(g_placeRightBtn, validClient);
-  EnableWindow(g_placeTopBtn, validClient); EnableWindow(g_placeBottomBtn, validClient);
-  if (g_layout) InvalidateRect(g_layout, nullptr, FALSE);
-}
-
-void placeSelected(osyn::Direction d) {
-  if (osyn::ui::placeClientRelativeToHost(g_cfg.screens, g_selectedIndex, d)) {
-    if (g_engine && g_cfg.role == osyn::Role::Server) g_engine->updateScreens(g_cfg.screens);
-    refreshMachinesList(); updateLayoutWindowState();
-  }
-}
-
-LRESULT CALLBACK layoutWinProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-  switch (msg) {
-    case WM_CREATE: {
-      g_layoutWin = hwnd;
-      g_layoutSummary = mkLabel(hwnd, "", g_boldFont);
-      g_layoutHint = mkLabel(hwnd, osyn::ui::serverLayoutHint(), g_smallFont);
-      static bool regC = false;
-      if (!regC) {
-        WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc); wc.style = CS_HREDRAW | CS_VREDRAW;
-        wc.lpfnWndProc = layoutCanvasProc; wc.hInstance = GetModuleHandleW(nullptr);
-        wc.lpszClassName = L"OpenSynergyLayout"; wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-        RegisterClassExW(&wc); regC = true;
-      }
-      g_layout = CreateWindowExW(WS_EX_CLIENTEDGE, L"OpenSynergyLayout", L"", WS_CHILD | WS_VISIBLE,
-                                 0, 0, 400, 260, hwnd, nullptr, nullptr, nullptr);
-      g_quickLbl = mkLabel(hwnd, tr("快捷定位：", "Quick Place:"), g_smallFont);
-      g_placeLeftBtn = mkButton(hwnd, kIdPlaceLeft, tr("← 放左", "← Left"));
-      g_placeRightBtn = mkButton(hwnd, kIdPlaceRight, tr("→ 放右", "→ Right"));
-      g_placeTopBtn = mkButton(hwnd, kIdPlaceTop, tr("↑ 放上", "↑ Above"));
-      g_placeBottomBtn = mkButton(hwnd, kIdPlaceBottom, tr("↓ 放下", "↓ Below"));
-      g_layoutMachinesBtn = mkButton(hwnd, kIdLayoutOpenMachines, tr("控制机器列表...", "Machines..."));
-      g_layoutSaveBtn = mkButton(hwnd, kIdLayoutSave, tr("保存配置", "Save"));
-      updateLayoutWindowState(); relayoutLayoutWin(hwnd);
-      return 0;
-    }
-    case WM_GETMINMAXINFO: { auto* mm = reinterpret_cast<MINMAXINFO*>(lParam); mm->ptMinTrackSize.x = S(720); mm->ptMinTrackSize.y = S(420); return 0; }
-    case WM_SIZE: if (wParam != SIZE_MINIMIZED) relayoutLayoutWin(hwnd); return 0;
-    case WM_CTLCOLORSTATIC: {
-      HDC hdc = reinterpret_cast<HDC>(wParam);
-      SetBkMode(hdc, OPAQUE); SetBkColor(hdc, GetSysColor(COLOR_BTNFACE));
-      SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
-      return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE));
-    }
-    case WM_COMMAND:
-      if (HIWORD(wParam) == BN_CLICKED) {
-        int id = LOWORD(wParam);
-        if (id == kIdPlaceLeft) placeSelected(osyn::Direction::Left);
-        else if (id == kIdPlaceRight) placeSelected(osyn::Direction::Right);
-        else if (id == kIdPlaceTop) placeSelected(osyn::Direction::Up);
-        else if (id == kIdPlaceBottom) placeSelected(osyn::Direction::Down);
-        else if (id == kIdLayoutOpenMachines) showMachinesWindow();
-        else if (id == kIdLayoutSave) saveConfigWithLog();
-      }
-      return 0;
-    case WM_CLOSE: DestroyWindow(hwnd); return 0;
-    case WM_DESTROY:
-      g_dragSession.cancel(g_cfg.screens);
-      g_layoutWin = g_layoutSummary = g_layoutHint = g_layout = nullptr;
-      g_quickLbl = g_placeLeftBtn = g_placeRightBtn = g_placeTopBtn = g_placeBottomBtn = nullptr;
-      g_layoutMachinesBtn = g_layoutSaveBtn = nullptr;
-      return 0;
-    default: break;
-  }
-  return DefWindowProcW(hwnd, msg, wParam, lParam);
-}
-
-void showLayoutWindow() {
-  if (g_layoutWin && IsWindow(g_layoutWin)) {
-    updateLayoutWindowState(); ShowWindow(g_layoutWin, SW_RESTORE); SetForegroundWindow(g_layoutWin); return;
-  }
-  static bool reg = false;
-  if (!reg) {
-    WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc); wc.style = CS_HREDRAW | CS_VREDRAW;
-    wc.lpfnWndProc = layoutWinProc; wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = L"OpenSynergyLayoutWin"; wc.hIcon = g_appIcon;
-    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1); wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    RegisterClassExW(&wc); reg = true;
-  }
-  g_layoutWin = CreateWindowExW(0, L"OpenSynergyLayoutWin", wTr("屏幕布局 — 主机管理", "Screen Layout").c_str(),
-                                WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, S(840), S(540),
-                                g_main, nullptr, GetModuleHandleW(nullptr), nullptr);
-}
-
-// ============================================================================
-//  4. Controlled Machines List Sub-window (with Per-Client Options)
-// ============================================================================
-void syncClientOptionsUI() {
-  if (!g_machinesWin || !IsWindow(g_machinesWin)) return;
-  bool valid = g_selectedIndex >= 0 && g_selectedIndex < int(g_cfg.screens.size()) && !g_cfg.screens[size_t(g_selectedIndex)].isHost;
-  EnableWindow(g_removeBtn, valid);
-  EnableWindow(g_optSwap, valid); EnableWindow(g_optInvV, valid);
-  EnableWindow(g_optInvH, valid); EnableWindow(g_optScaleCombo, valid);
-  if (valid) {
-    const auto& s = g_cfg.screens[size_t(g_selectedIndex)];
-    g_syncingUI = true;
-    SendMessageW(g_optSwap, BM_SETCHECK, s.swapCmdCtrl ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(g_optInvV, BM_SETCHECK, s.invertScrollV ? BST_CHECKED : BST_UNCHECKED, 0);
-    SendMessageW(g_optInvH, BM_SETCHECK, s.invertScrollH ? BST_CHECKED : BST_UNCHECKED, 0);
-    static const double kScales[] = {0.5, 0.75, 1.0, 1.25, 1.5, 2.0};
-    int best = 2;
-    for (int i = 0; i < 6; ++i) if (std::abs(s.mouseScale - kScales[i]) < std::abs(s.mouseScale - kScales[best])) best = i;
-    SendMessageW(g_optScaleCombo, CB_SETCURSEL, best, 0);
-    g_syncingUI = false;
-  }
-}
-
-void refreshMachinesList() {
-  if (!g_machList || !IsWindow(g_machList)) return;
-  SendMessageW(g_machList, WM_SETREDRAW, FALSE, 0);
-  ListView_DeleteAllItems(g_machList);
-  for (size_t i = 0; i < g_cfg.screens.size(); ++i) {
-    const auto& s = g_cfg.screens[i];
-    bool online = !s.isHost && g_connectedNames.count(s.name) != 0;
-    bool isActive = g_engine && g_cfg.role == osyn::Role::Server &&
-                    ((s.isHost && g_activeScreen.empty()) || (!s.isHost && g_activeScreen == s.name));
-    std::wstring colName = utf8ToWide((s.isHost ? u8"★ " : "") + s.name);
-    std::string st = s.isHost ? (isActive ? tr("主机 · ▶ 控制中", "Host · Active") : tr("主机", "Host"))
-                              : (online ? (isActive ? tr("● 在线 · ▶ 控制中", "● Online · Active") : tr("● 在线", "● Online"))
-                                        : tr("○ 离线", "○ Offline"));
-    std::wstring colStatus = utf8ToWide(st);
-    std::wstring colIp = utf8ToWide(s.ip.empty() ? (s.isHost ? g_primaryLanIp : "-") : s.ip);
-    std::string opts = "-";
-    if (!s.isHost) {
-      opts.clear();
-      if (s.swapCmdCtrl) opts += "Ctrl<>Cmd ";
-      if (s.invertScrollV) opts += "InvV ";
-      if (s.invertScrollH) opts += "InvH ";
-      if (std::abs(s.mouseScale - 1.0) > 0.05) {
-        char mb[16]; std::snprintf(mb, sizeof(mb), "%.2fx", s.mouseScale); opts += mb;
-      }
-      if (opts.empty()) opts = tr("默认", "Default");
-    }
-    char szBuf[48]; std::snprintf(szBuf, sizeof(szBuf), "%d x %d", s.w, s.h);
-    std::wstring colOpts = utf8ToWide(opts), colSz = utf8ToWide(szBuf);
-
-    LVITEMW item{}; item.mask = LVIF_TEXT; item.iItem = int(i);
-    item.pszText = const_cast<LPWSTR>(colName.c_str());
-    ListView_InsertItem(g_machList, &item);
-    ListView_SetItemText(g_machList, int(i), 1, const_cast<LPWSTR>(colStatus.c_str()));
-    ListView_SetItemText(g_machList, int(i), 2, const_cast<LPWSTR>(colIp.c_str()));
-    ListView_SetItemText(g_machList, int(i), 3, const_cast<LPWSTR>(colOpts.c_str()));
-    ListView_SetItemText(g_machList, int(i), 4, const_cast<LPWSTR>(colSz.c_str()));
-  }
-  if (g_selectedIndex >= 0 && g_selectedIndex < int(g_cfg.screens.size())) {
-    ListView_SetItemState(g_machList, g_selectedIndex, LVIS_SELECTED | LVIS_FOCUSED, LVIS_SELECTED | LVIS_FOCUSED);
-  }
-  SendMessageW(g_machList, WM_SETREDRAW, TRUE, 0);
-  InvalidateRect(g_machList, nullptr, TRUE);
-  syncClientOptionsUI();
-}
-
-void relayoutMachinesWin(HWND hwnd) {
-  RECT rc{}; GetClientRect(hwnd, &rc);
-  int W = std::max(S(640), int(rc.right - rc.left)), H = std::max(S(420), int(rc.bottom - rc.top));
-  int pad = S(12), cw = W - pad * 2, y = pad;
-
-  int addH = S(58);
-  MoveWindow(g_machAddGrp, pad, y, cw, addH, FALSE);
-  {
-    int ry = y + S(22), nameLblW = S(78), ipLblW = S(86), addW = S(88);
-    int fieldsW = std::max(S(140), cw - S(28) - nameLblW - ipLblW - addW - S(24));
-    int nw = int(fieldsW * 0.54), iw = fieldsW - nw, ax = pad + S(12);
-    MoveWindow(g_addLbl, ax, ry + S(3), nameLblW, S(18), FALSE); ax += nameLblW + S(2);
-    MoveWindow(g_newName, ax, ry, nw, S(22), FALSE); ax += nw + S(8);
-    MoveWindow(g_newIpLbl, ax, ry + S(3), ipLblW, S(18), FALSE); ax += ipLblW + S(2);
-    MoveWindow(g_newIp, ax, ry, iw, S(22), FALSE);
-    MoveWindow(g_addBtn, pad + cw - S(12) - addW, ry - S(1), addW, S(24), FALSE);
-  }
-  y += addH + S(8);
-
-  int optH = S(58), bottomH = S(28);
-  int listH = std::max(S(130), H - y - pad - optH - bottomH - S(18));
-  MoveWindow(g_machList, pad, y, cw, listH, FALSE); y += listH + S(8);
-
-  MoveWindow(g_machOptGrp, pad, y, cw, optH, FALSE);
-  {
-    int oy = y + S(24);
-    MoveWindow(g_optSwap, pad + S(12), oy, S(185), S(20), FALSE);
-    MoveWindow(g_optInvV, pad + S(202), oy, S(112), S(20), FALSE);
-    MoveWindow(g_optInvH, pad + S(318), oy, S(112), S(20), FALSE);
-    MoveWindow(g_optScaleLbl, pad + S(438), oy + S(2), S(54), S(18), FALSE);
-    MoveWindow(g_optScaleCombo, pad + S(494), oy - S(2), S(78), S(120), FALSE);
-  }
-  y += optH + S(10);
-
-  MoveWindow(g_removeBtn, pad, y, S(116), S(27), FALSE);
-  MoveWindow(g_machLayoutBtn, pad + S(124), y, S(118), S(27), FALSE);
-  MoveWindow(g_machCloseBtn, pad + cw - S(76), y, S(76), S(27), FALSE);
-  MoveWindow(g_machSaveBtn, pad + cw - S(76) - S(8) - S(88), y, S(88), S(27), FALSE);
-  RedrawWindow(hwnd, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN);
-}
-
-LRESULT CALLBACK machinesWinProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-  switch (msg) {
-    case WM_CREATE: {
-      g_machinesWin = hwnd;
-      g_machAddGrp = mkGroup(hwnd, tr("添加 / 更新被控机", "Add / Update Client"));
-      g_addLbl = mkLabel(hwnd, tr("被控机名称：", "Name:"));
-      g_newName = mkEdit(hwnd, kIdNewName, ""); setCueBanner(g_newName, "MacPC");
-      g_newIpLbl = mkLabel(hwnd, tr("备注/IP(可选)：", "Note / IP:"));
-      g_newIp = mkEdit(hwnd, kIdNewIp, "");
-      g_addBtn = mkButton(hwnd, kIdAdd, tr("添加 / 更新", "Add / Update"));
-
-      g_machList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
-                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
-                                   0, 0, 500, 200, hwnd, reinterpret_cast<HMENU>(INT_PTR(kIdMachList)), nullptr, nullptr);
-      applyFont(g_machList, g_uiFont);
-      ListView_SetExtendedListViewStyle(g_machList, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
-      auto addCol = [&](int idx, const char* title, int w) {
-        std::wstring wt = utf8ToWide(title);
-        LVCOLUMNW col{}; col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
-        col.pszText = const_cast<LPWSTR>(wt.c_str()); col.cx = S(w); col.iSubItem = idx;
-        ListView_InsertColumn(g_machList, idx, &col);
-      };
-      addCol(0, tr("屏幕名称", "Screen"), 145);
-      addCol(1, tr("状态", "Status"), 145);
-      addCol(2, tr("备注 / IP", "Note / IP"), 135);
-      addCol(3, tr("映射选项", "Options"), 140);
-      addCol(4, tr("分辨率", "Size"), 105);
-
-      g_machOptGrp = mkGroup(hwnd, tr("选中被控机独立选项（实时生效）", "Per-Client Options (Live)"));
-      g_optSwap = mkCheck(hwnd, kIdOptSwap, tr("互换 Ctrl ↔ Cmd (Mac↔Win)", "Swap Ctrl ↔ Cmd"));
-      g_optInvV = mkCheck(hwnd, kIdOptInvV, tr("翻转垂直滚轮", "Invert V-Scroll"));
-      g_optInvH = mkCheck(hwnd, kIdOptInvH, tr("翻转水平滚轮", "Invert H-Scroll"));
-      g_optScaleLbl = mkLabel(hwnd, tr("指针倍率", "Speed"));
-      g_optScaleCombo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
-                                        0, 0, 80, 140, hwnd, reinterpret_cast<HMENU>(INT_PTR(kIdOptScale)), nullptr, nullptr);
-      applyFont(g_optScaleCombo, g_uiFont);
-      const wchar_t* scales[] = {L"0.50x", L"0.75x", L"1.00x", L"1.25x", L"1.50x", L"2.00x"};
-      for (auto* sc : scales) SendMessageW(g_optScaleCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(sc));
-
-      g_removeBtn = mkButton(hwnd, kIdRemove, tr("删除选中被控机", "Remove Client"));
-      g_machLayoutBtn = mkButton(hwnd, kIdMachOpenLayout, tr("屏幕布局...", "Screen Layout..."));
-      g_machSaveBtn = mkButton(hwnd, kIdMachSave, tr("保存配置", "Save"));
-      g_machCloseBtn = mkButton(hwnd, kIdMachClose, tr("关闭", "Close"));
-
-      refreshMachinesList(); relayoutMachinesWin(hwnd);
-      return 0;
-    }
-    case WM_GETMINMAXINFO: { auto* mm = reinterpret_cast<MINMAXINFO*>(lParam); mm->ptMinTrackSize.x = S(640); mm->ptMinTrackSize.y = S(420); return 0; }
-    case WM_SIZE: if (wParam != SIZE_MINIMIZED) relayoutMachinesWin(hwnd); return 0;
-    case WM_CTLCOLORSTATIC: {
-      HDC hdc = reinterpret_cast<HDC>(wParam);
-      SetBkMode(hdc, OPAQUE); SetBkColor(hdc, GetSysColor(COLOR_BTNFACE));
-      SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
-      return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE));
-    }
-    case WM_NOTIFY: {
-      auto* hdr = reinterpret_cast<NMHDR*>(lParam);
-      if (hdr && hdr->idFrom == kIdMachList && hdr->code == LVN_ITEMCHANGED) {
-        auto* lv = reinterpret_cast<NMLISTVIEW*>(lParam);
-        if (lv->uChanged & LVIF_STATE) {
-          if (lv->uNewState & LVIS_SELECTED) {
-            g_selectedIndex = lv->iItem;
-            syncClientOptionsUI(); updateLayoutWindowState();
-          } else if ((lv->uOldState & LVIS_SELECTED) &&
-                     ListView_GetNextItem(g_machList, -1, LVNI_SELECTED) < 0) {
-            g_selectedIndex = -1;
-            syncClientOptionsUI(); updateLayoutWindowState();
-          }
-        }
-      }
-      return 0;
-    }
-    case WM_COMMAND: {
-      int id = LOWORD(wParam), code = HIWORD(wParam);
-      if (g_syncingUI) return 0;
-      if (id == kIdAdd && code == BN_CLICKED) {
-        sanitizeConfigBeforeSaveOrStart();
-        bool updated = false; std::string err;
-        int idx = osyn::ui::addOrUpdateClientScreen(g_cfg, getTextUtf8(g_newName), getTextUtf8(g_newIp), updated, err);
-        if (idx < 0) { appendLog(err); return 0; }
-        g_dragSession.reset();
-        g_selectedIndex = idx;
-        if (!updated) { setTextW(g_newName, L""); setTextW(g_newIp, L""); }
-        if (g_engine && g_cfg.role == osyn::Role::Server) g_engine->updateScreens(g_cfg.screens);
-        refreshMachinesList(); updateLayoutWindowState();
-      } else if (id == kIdRemove && code == BN_CLICKED) {
-        int sel = ListView_GetNextItem(g_machList, -1, LVNI_SELECTED);
-        if (sel < 0) sel = g_selectedIndex;
-        std::string removed, err;
-        if (!osyn::ui::removeClientScreen(g_cfg, sel, removed, err)) { appendLog(err); return 0; }
-        g_dragSession.reset();
-        g_selectedIndex = -1;
-        if (g_engine && g_cfg.role == osyn::Role::Server) g_engine->updateScreens(g_cfg.screens);
-        refreshMachinesList(); updateLayoutWindowState();
-      } else if ((id == kIdOptSwap || id == kIdOptInvV || id == kIdOptInvH) && code == BN_CLICKED) {
-        if (g_selectedIndex >= 0 && g_selectedIndex < int(g_cfg.screens.size()) && !g_cfg.screens[size_t(g_selectedIndex)].isHost) {
-          auto& s = g_cfg.screens[size_t(g_selectedIndex)];
-          s.swapCmdCtrl = (SendMessageW(g_optSwap, BM_GETCHECK, 0, 0) == BST_CHECKED);
-          s.invertScrollV = (SendMessageW(g_optInvV, BM_GETCHECK, 0, 0) == BST_CHECKED);
-          s.invertScrollH = (SendMessageW(g_optInvH, BM_GETCHECK, 0, 0) == BST_CHECKED);
-          if (g_engine && g_cfg.role == osyn::Role::Server) g_engine->updateScreens(g_cfg.screens);
-          refreshMachinesList(); updateLayoutWindowState();
-        }
-      } else if (id == kIdOptScale && code == CBN_SELCHANGE) {
-        if (g_selectedIndex >= 0 && g_selectedIndex < int(g_cfg.screens.size()) && !g_cfg.screens[size_t(g_selectedIndex)].isHost) {
-          static const double kScales[] = {0.5, 0.75, 1.0, 1.25, 1.5, 2.0};
-          int idx = int(SendMessageW(g_optScaleCombo, CB_GETCURSEL, 0, 0));
-          if (idx >= 0 && idx < 6) g_cfg.screens[size_t(g_selectedIndex)].mouseScale = kScales[idx];
-          if (g_engine && g_cfg.role == osyn::Role::Server) g_engine->updateScreens(g_cfg.screens);
-          refreshMachinesList(); updateLayoutWindowState();
-        }
-      } else if (id == kIdMachOpenLayout && code == BN_CLICKED) showLayoutWindow();
-      else if (id == kIdMachSave && code == BN_CLICKED) saveConfigWithLog();
-      else if (id == kIdMachClose && code == BN_CLICKED) DestroyWindow(hwnd);
-      return 0;
-    }
-    case WM_CLOSE: DestroyWindow(hwnd); return 0;
-    case WM_DESTROY:
-      g_machinesWin = g_machAddGrp = g_addLbl = g_newName = g_newIpLbl = g_newIp = g_addBtn = nullptr;
-      g_machList = g_machOptGrp = g_optSwap = g_optInvV = g_optInvH = nullptr;
-      g_optScaleLbl = g_optScaleCombo = nullptr;
-      g_removeBtn = g_machLayoutBtn = g_machSaveBtn = g_machCloseBtn = nullptr;
-      return 0;
-    default: break;
-  }
-  return DefWindowProcW(hwnd, msg, wParam, lParam);
-}
-
-void showMachinesWindow() {
-  if (g_machinesWin && IsWindow(g_machinesWin)) {
-    refreshMachinesList(); ShowWindow(g_machinesWin, SW_RESTORE); SetForegroundWindow(g_machinesWin); return;
-  }
-  static bool reg = false;
-  if (!reg) {
-    WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc); wc.style = CS_HREDRAW | CS_VREDRAW;
-    wc.lpfnWndProc = machinesWinProc; wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = L"OpenSynergyMachinesWin"; wc.hIcon = g_appIcon;
-    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1); wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    RegisterClassExW(&wc); reg = true;
-  }
-  g_machinesWin = CreateWindowExW(0, L"OpenSynergyMachinesWin", wTr("控制机器列表与单机选项", "Controlled Machines").c_str(),
-                                  WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, S(760), S(500),
-                                  g_main, nullptr, GetModuleHandleW(nullptr), nullptr);
-}
-
-// ============================================================================
-//  5. Help Sub-window
-// ============================================================================
-LRESULT CALLBACK helpProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
-  switch (msg) {
-    case WM_CREATE: {
-      std::wstring full = toCrLf(utf8ToWide(osyn::ui::localizedFullHelpBody())) +
-                          L"\r\n\r\n" + wTr("配置文件：", "Config: ") + utf8ToWide(g_configPathUtf8);
-      g_helpEdit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", full.c_str(),
-                                   WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | WS_VSCROLL | ES_AUTOVSCROLL,
-                                   0, 0, 620, 440, hwnd, nullptr, nullptr, nullptr);
-      applyFont(g_helpEdit, g_uiFont);
-      g_helpCloseBtn = mkButton(hwnd, kIdHelpClose, tr("我知道了", "Got It"));
-      return 0;
-    }
-    case WM_GETMINMAXINFO: { auto* mm = reinterpret_cast<MINMAXINFO*>(lParam); mm->ptMinTrackSize.x = S(500); mm->ptMinTrackSize.y = S(380); return 0; }
-    case WM_SIZE: {
-      int cw = LOWORD(lParam), ch = HIWORD(lParam), pad = S(12), btnW = S(92), btnH = S(28);
-      if (g_helpEdit) MoveWindow(g_helpEdit, pad, pad, std::max(S(100), cw - pad * 2), std::max(S(80), ch - pad * 3 - btnH), FALSE);
-      if (g_helpCloseBtn) MoveWindow(g_helpCloseBtn, std::max(pad, cw - pad - btnW), std::max(pad, ch - pad - btnH), btnW, btnH, FALSE);
-      RedrawWindow(hwnd, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN);
-      return 0;
-    }
-    case WM_COMMAND: if (LOWORD(wParam) == kIdHelpClose) { DestroyWindow(hwnd); return 0; } break;
-    case WM_CLOSE: DestroyWindow(hwnd); return 0;
-    case WM_DESTROY: g_helpWin = g_helpEdit = g_helpCloseBtn = nullptr; return 0;
-    default: break;
-  }
-  return DefWindowProcW(hwnd, msg, wParam, lParam);
-}
-
-void showHelpWindow() {
-  if (g_helpWin && IsWindow(g_helpWin)) { DestroyWindow(g_helpWin); }
-  static bool reg = false;
-  if (!reg) {
-    WNDCLASSEXW wc{}; wc.cbSize = sizeof(wc); wc.style = CS_HREDRAW | CS_VREDRAW;
-    wc.lpfnWndProc = helpProc; wc.hInstance = GetModuleHandleW(nullptr);
-    wc.lpszClassName = L"OpenSynergyHelpWin"; wc.hIcon = g_appIcon;
-    wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1); wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-    RegisterClassExW(&wc); reg = true;
-  }
-  g_helpWin = CreateWindowExW(0, L"OpenSynergyHelpWin", utf8ToWide(osyn::ui::fullHelpTitle()).c_str(),
-                              WS_OVERLAPPEDWINDOW | WS_VISIBLE, CW_USEDEFAULT, CW_USEDEFAULT, S(680), S(560),
-                              g_main, nullptr, GetModuleHandleW(nullptr), nullptr);
-}
-
-// ============================================================================
-//  6. Main Window
-// ============================================================================
+// ---- Unified Top Menu Bar ----
 HMENU buildMainMenu() {
   HMENU bar = CreateMenu();
+
+  // 1. Service Menu (matches macOS)
   HMENU mService = CreatePopupMenu();
-  AppendMenuW(mService, MF_STRING, kIdStart, wTr("启动共享(&R)", "Start Sharing(&R)").c_str());
+  AppendMenuW(mService, MF_STRING, kIdStart, wTr("启动共享\tCtrl+R", "Start Sharing\tCtrl+R").c_str());
+  AppendMenuW(mService, MF_STRING, kIdReturnHost, wTr("切回主机\tCtrl+Shift+H", "Return to Host\tCtrl+Shift+H").c_str());
+  AppendMenuW(mService, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(mService, MF_STRING, kIdSave, wTr("保存配置\tCtrl+S", "Save Config\tCtrl+S").c_str());
+  AppendMenuW(mService, MF_STRING, kIdExportLog, wTr("导出运行日志...\tCtrl+E", "Export Logs...\tCtrl+E").c_str());
   AppendMenuW(mService, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(mService, MF_STRING, kIdSvc, wTr("启用锁屏后台服务(&L)", "Enable Lock-Screen Service(&L)").c_str());
   AppendMenuW(mService, MF_STRING, kIdSvcUninst, wTr("卸载锁屏后台服务(&U)", "Uninstall Service(&U)").c_str());
   AppendMenuW(mService, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(mService, MF_STRING, kIdSave, wTr("保存配置(&S)", "Save Config(&S)").c_str());
-  AppendMenuW(mService, MF_STRING, kIdExit, wTr("退出(&X)", "Exit(&X)").c_str());
+  AppendMenuW(mService, MF_STRING, kIdExit, wTr("退出(&X)\tAlt+F4", "Exit(&X)\tAlt+F4").c_str());
   AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(mService), wTr("服务(&S)", "Service(&S)").c_str());
 
-  HMENU mConfig = CreatePopupMenu();
-  AppendMenuW(mConfig, MF_STRING, kIdMenuServerCfg, wTr("服务端配置 (主机模式)...", "Server Config (Host)...").c_str());
-  AppendMenuW(mConfig, MF_STRING, kIdMenuClientCfg, wTr("客户端配置 (被控机模式)...", "Client Config...").c_str());
-  AppendMenuW(mConfig, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(mConfig, MF_STRING, kIdMenuClipSync, wTr("同步剪贴板 (实时生效)", "Clipboard Sync (Live)").c_str());
-  AppendMenuW(mConfig, MF_SEPARATOR, 0, nullptr);
-  AppendMenuW(mConfig, MF_STRING, kIdCopyIp, wTr("复制本机局域网 IP", "Copy Local LAN IP").c_str());
-  AppendMenuW(mConfig, MF_STRING, kIdRefreshIp, wTr("刷新本机局域网 IP", "Refresh LAN IP").c_str());
-  AppendMenuW(mConfig, MF_SEPARATOR, 0, nullptr);
+  // 2. View Menu (matches macOS)
+  HMENU mView = CreatePopupMenu();
+  AppendMenuW(mView, MF_STRING, kIdNavOverview, (utf8ToWide(osyn::ui::navPageLabel(NavPage::Overview)) + L"\tCtrl+1").c_str());
+  AppendMenuW(mView, MF_STRING, kIdNavScreens, (utf8ToWide(osyn::ui::navPageLabel(NavPage::Screens)) + L"\tCtrl+2").c_str());
+  AppendMenuW(mView, MF_STRING, kIdNavSettings, (utf8ToWide(osyn::ui::navPageLabel(NavPage::Settings)) + L"\tCtrl+3").c_str());
+  AppendMenuW(mView, MF_STRING, kIdNavLogs, (utf8ToWide(osyn::ui::navPageLabel(NavPage::Logs)) + L"\tCtrl+4").c_str());
+  AppendMenuW(mView, MF_STRING, kIdNavHelp, (utf8ToWide(osyn::ui::navPageLabel(NavPage::Help)) + L"\tCtrl+5").c_str());
+  AppendMenuW(mView, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(mView, MF_STRING, kIdRoleHost, wTr("主机模式 (Server)", "Host Mode (Server)").c_str());
+  AppendMenuW(mView, MF_STRING, kIdRoleClient, wTr("被控机模式 (Client)", "Client Mode (Client)").c_str());
+  AppendMenuW(mView, MF_SEPARATOR, 0, nullptr);
   HMENU mLang = CreatePopupMenu();
   AppendMenuW(mLang, MF_STRING, kIdLangAuto, wTr("跟随系统 (Auto)", "System Auto").c_str());
   AppendMenuW(mLang, MF_STRING, kIdLangZh, L"\u7B80\u4F53\u4E2D\u6587");
   AppendMenuW(mLang, MF_STRING, kIdLangEn, L"English");
-  AppendMenuW(mConfig, MF_POPUP, reinterpret_cast<UINT_PTR>(mLang), wTr("语言 / Language", "Language / 语言").c_str());
-  AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(mConfig), wTr("连接配置(&C)", "Config(&C)").c_str());
+  AppendMenuW(mView, MF_POPUP, reinterpret_cast<UINT_PTR>(mLang), wTr("界面语言 / Language", "Language / 语言").c_str());
+  AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(mView), wTr("视图(&V)", "View(&V)").c_str());
 
-  HMENU mHost = CreatePopupMenu();
-  AppendMenuW(mHost, MF_STRING, kIdMenuLayout, wTr("屏幕布局...", "Screen Layout...").c_str());
-  AppendMenuW(mHost, MF_STRING, kIdMenuMachines, wTr("控制机器列表...", "Controlled Machines...").c_str());
-  AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(mHost), wTr("主机管理(&M)", "Host(&M)").c_str());
+  // 3. Tools Menu (matches macOS)
+  HMENU mTools = CreatePopupMenu();
+  AppendMenuW(mTools, MF_STRING, kIdMenuClipSync, wTr("同步剪贴板 (实时生效)", "Clipboard Sync (Live)").c_str());
+  AppendMenuW(mTools, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(mTools, MF_STRING, kIdCopyIp, wTr("复制本机局域网 IP", "Copy Local LAN IP").c_str());
+  AppendMenuW(mTools, MF_STRING, kIdRefreshIp, wTr("刷新本机局域网 IP", "Refresh LAN IP").c_str());
+  AppendMenuW(mTools, MF_STRING, kIdMenuScanLan, wTr("扫描局域网主机", "Scan LAN Hosts").c_str());
+  AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(mTools), wTr("工具(&T)", "Tools(&T)").c_str());
 
+  // 4. Help Menu (matches macOS)
   HMENU mHelp = CreatePopupMenu();
-  AppendMenuW(mHelp, MF_STRING, kIdHelp, wTr("使用说明与快速上手...", "User Guide...").c_str());
+  AppendMenuW(mHelp, MF_STRING, kIdHelp, wTr("使用说明与快捷键\tF1", "User Guide & Shortcuts\tF1").c_str());
   AppendMenuW(mHelp, MF_SEPARATOR, 0, nullptr);
   AppendMenuW(mHelp, MF_STRING, kIdAbout, wTr("关于 OpenSynergy", "About OpenSynergy").c_str());
   AppendMenuW(bar, MF_POPUP, reinterpret_cast<UINT_PTR>(mHelp), wTr("帮助(&H)", "Help(&H)").c_str());
@@ -2137,22 +2214,61 @@ void rebuildMainMenu(HWND hwnd) {
   DrawMenuBar(hwnd);
 }
 
+void syncMenuStates() {
+  if (!g_menuBar) return;
+  bool svcRunning = (g_lastSvcState == osyn::ServiceState::Running);
+  bool running = isSharingActive();
+  bool isHost = (g_cfg.role == osyn::Role::Server);
+  bool busy = g_svcOpBusy.load(std::memory_order_acquire);
+
+  ModifyMenuW(g_menuBar, kIdStart, MF_BYCOMMAND | MF_STRING, kIdStart,
+              running ? wTr("停止共享\tCtrl+R", "Stop Sharing\tCtrl+R").c_str()
+                      : wTr("启动共享\tCtrl+R", "Start Sharing\tCtrl+R").c_str());
+  EnableMenuItem(g_menuBar, kIdStart, MF_BYCOMMAND | (busy ? MF_GRAYED : MF_ENABLED));
+  EnableMenuItem(g_menuBar, kIdReturnHost, MF_BYCOMMAND | ((g_engine && isHost) ? MF_ENABLED : MF_GRAYED));
+
+  std::wstring svcLabel = svcRunning
+                              ? wTr("停止锁屏后台服务(&L)", "Stop Lock-Screen Service(&L)")
+                              : ((g_lastSvcState == osyn::ServiceState::Stopped)
+                                     ? wTr("启动锁屏后台服务(&L)", "Start Lock-Screen Service(&L)")
+                                     : wTr("启用锁屏后台服务(&L)", "Enable Lock-Screen Service(&L)"));
+  ModifyMenuW(g_menuBar, kIdSvc, MF_BYCOMMAND | MF_STRING, kIdSvc, svcLabel.c_str());
+  EnableMenuItem(g_menuBar, kIdSvc, MF_BYCOMMAND | (busy ? MF_GRAYED : MF_ENABLED));
+  EnableMenuItem(g_menuBar, kIdSvcUninst, MF_BYCOMMAND | ((!busy && g_lastSvcState != osyn::ServiceState::NotInstalled) ? MF_ENABLED : MF_GRAYED));
+
+  const int navIds[osyn::ui::kNavPageCount] = {kIdNavOverview, kIdNavScreens, kIdNavSettings, kIdNavLogs, kIdNavHelp};
+  for (int i = 0; i < osyn::ui::kNavPageCount; ++i) {
+    CheckMenuItem(g_menuBar, navIds[i], MF_BYCOMMAND | (int(g_activePage) == i ? MF_CHECKED : MF_UNCHECKED));
+  }
+  CheckMenuItem(g_menuBar, kIdRoleHost, MF_BYCOMMAND | (isHost ? MF_CHECKED : MF_UNCHECKED));
+  CheckMenuItem(g_menuBar, kIdRoleClient, MF_BYCOMMAND | (!isHost ? MF_CHECKED : MF_UNCHECKED));
+  EnableMenuItem(g_menuBar, kIdRoleHost, MF_BYCOMMAND | (running ? MF_GRAYED : MF_ENABLED));
+  EnableMenuItem(g_menuBar, kIdRoleClient, MF_BYCOMMAND | (running ? MF_GRAYED : MF_ENABLED));
+
+  CheckMenuItem(g_menuBar, kIdMenuClipSync, MF_BYCOMMAND | (g_cfg.clipboardSync ? MF_CHECKED : MF_UNCHECKED));
+  EnableMenuItem(g_menuBar, kIdCopyIp, MF_BYCOMMAND | (g_primaryLanIp.empty() ? MF_GRAYED : MF_ENABLED));
+  CheckMenuItem(g_menuBar, kIdLangAuto, MF_BYCOMMAND | (g_cfg.language == "auto" ? MF_CHECKED : MF_UNCHECKED));
+  CheckMenuItem(g_menuBar, kIdLangZh, MF_BYCOMMAND | (g_cfg.language == "zh" ? MF_CHECKED : MF_UNCHECKED));
+  CheckMenuItem(g_menuBar, kIdLangEn, MF_BYCOMMAND | (g_cfg.language == "en" ? MF_CHECKED : MF_UNCHECKED));
+  HWND mainHwnd = g_main.load(std::memory_order_acquire);
+  if (mainHwnd) {
+    DrawMenuBar(mainHwnd);
+    updateTrayIcon(mainHwnd);
+  }
+  syncLangComboSelection();
+}
+
 void rebuildLangCombos() {
   g_syncingUI = true;
   int idx = osyn::i18n::langPrefToIndex(g_cfg.language);
-  if (g_mainLangCombo && IsWindow(g_mainLangCombo)) {
-    SendMessageW(g_mainLangCombo, CB_RESETCONTENT, 0, 0);
-    SendMessageW(g_mainLangCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(wTr("跟随系统", "Auto").c_str()));
-    SendMessageW(g_mainLangCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"\u7B80\u4F53\u4E2D\u6587"));
-    SendMessageW(g_mainLangCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"English"));
-    SendMessageW(g_mainLangCombo, CB_SETCURSEL, idx, 0);
-  }
-  if (g_cfgLangCombo && IsWindow(g_cfgLangCombo)) {
-    SendMessageW(g_cfgLangCombo, CB_RESETCONTENT, 0, 0);
-    SendMessageW(g_cfgLangCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(wTr("跟随系统 (Auto)", "System Auto").c_str()));
-    SendMessageW(g_cfgLangCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"\u7B80\u4F53\u4E2D\u6587"));
-    SendMessageW(g_cfgLangCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"English"));
-    SendMessageW(g_cfgLangCombo, CB_SETCURSEL, idx, 0);
+  HWND combos[] = {g_ovLangCombo, g_cfgLangCombo};
+  for (HWND c : combos) {
+    if (!c || !IsWindow(c)) continue;
+    SendMessageW(c, CB_RESETCONTENT, 0, 0);
+    SendMessageW(c, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(wTr("跟随系统 (Auto)", "System Auto").c_str()));
+    SendMessageW(c, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"\u7B80\u4F53\u4E2D\u6587"));
+    SendMessageW(c, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"English"));
+    SendMessageW(c, CB_SETCURSEL, idx, 0);
   }
   g_syncingUI = false;
 }
@@ -2160,129 +2276,73 @@ void rebuildLangCombos() {
 void syncLangComboSelection() {
   g_syncingUI = true;
   int idx = osyn::i18n::langPrefToIndex(g_cfg.language);
-  if (g_mainLangCombo && IsWindow(g_mainLangCombo)) {
-    if (SendMessageW(g_mainLangCombo, CB_GETCURSEL, 0, 0) != idx) {
-      SendMessageW(g_mainLangCombo, CB_SETCURSEL, idx, 0);
-    }
-  }
-  if (g_cfgLangCombo && IsWindow(g_cfgLangCombo)) {
-    if (SendMessageW(g_cfgLangCombo, CB_GETCURSEL, 0, 0) != idx) {
-      SendMessageW(g_cfgLangCombo, CB_SETCURSEL, idx, 0);
+  HWND combos[] = {g_ovLangCombo, g_cfgLangCombo};
+  for (HWND c : combos) {
+    if (c && IsWindow(c) && SendMessageW(c, CB_GETCURSEL, 0, 0) != idx) {
+      SendMessageW(c, CB_SETCURSEL, idx, 0);
     }
   }
   g_syncingUI = false;
 }
 
 void applyLocalizedTexts() {
-  if (g_main && IsWindow(g_main)) {
-    rebuildMainMenu(g_main);
-    SetWindowTextW(g_main, wTr("OpenSynergy — 跨系统键鼠共享", "OpenSynergy — Cross-Platform Software KVM").c_str());
-    setTextUtf8(g_statusGrp, tr("连接状态", "Connection Status"));
-    setTextUtf8(g_startBtn, (g_engine || g_lastSvcState == osyn::ServiceState::Running) ? tr("停止共享", "Stop Sharing") : tr("启动共享", "Start Sharing"));
-    setTextUtf8(g_copyIpBtn, tr("复制 IP", "Copy IP"));
-    addTooltip(g_main, g_copyIpBtn, osyn::ui::tooltipCopyIp());
-    addTooltip(g_main, g_mainLangCombo, osyn::ui::tooltipLanguage());
-    setTextUtf8(g_approveGrp, tr("新设备接入请求", "Incoming Client Request"));
-    setTextUtf8(g_approveAllowBtn, tr("允许并加入", "Approve & Add"));
-    setTextUtf8(g_approveRejectBtn, tr("拒绝", "Reject"));
-    setTextUtf8(g_clipGrp, tr("剪贴板传输", "Clipboard Transfer"));
-    if (!g_engine) setTextUtf8(g_clipActBtn, tr("取消", "Cancel"));
-    setTextUtf8(g_logGrp, tr("运行日志", "Runtime Logs"));
-    setTextUtf8(g_logHint, tr("连接握手、加密指纹、跨屏切换与剪贴板日志", "Connection, encryption, switching & clipboard logs"));
-    setTextUtf8(g_exportLogBtn, tr("导出日志", "Export"));
-    setTextUtf8(g_copyLogBtn, tr("复制", "Copy"));
-    setTextUtf8(g_clearLogBtn, tr("清空", "Clear"));
+  HWND mainHwnd = g_main.load(std::memory_order_acquire);
+  if (mainHwnd) {
+    rebuildMainMenu(mainHwnd);
+    SetWindowTextW(mainHwnd, L"OpenSynergy");
   }
-
   rebuildLangCombos();
 
-  if (g_cfgWin && IsWindow(g_cfgWin)) {
-    SetWindowTextW(g_cfgWin, wTr("连接与高级配置 — OpenSynergy", "Connection & Advanced Settings — OpenSynergy").c_str());
-    setTextUtf8(g_cfgRoleGrp, tr("角色与基础参数", "Role & Basic Network"));
-    setTextUtf8(g_roleServer, tr("主机 (Server) · 接物理键鼠", "Host (Server)"));
-    setTextUtf8(g_roleClient, tr("被控机 (Client) · 接收控制", "Client"));
-    setTextUtf8(g_nameLbl, tr("本机名称", "Name"));
-    setTextUtf8(g_portLbl, tr("端口", "Port"));
-    setTextUtf8(g_backendLbl, tr("后端", "Backend"));
-    g_syncingUI = true;
-    SendMessageW(g_backend, CB_RESETCONTENT, 0, 0);
-    SendMessageW(g_backend, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(wTr("真实键鼠", "Real").c_str()));
-    SendMessageW(g_backend, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(wTr("虚拟测试 (Null)", "Null Test").c_str()));
-    SendMessageW(g_backend, CB_SETCURSEL, g_cfg.backend == osyn::Backend::Null ? 1 : 0, 0);
-    g_syncingUI = false;
+  setTextUtf8(g_pageTitle, osyn::ui::navPageTitle(g_activePage));
+  setTextUtf8(g_pageSubtitle, osyn::ui::navPageSubtitle(g_activePage));
+  setTextUtf8(g_saveBtn, tr("保存配置", "Save Config"));
+  addTooltip(mainHwnd, g_saveBtn, osyn::ui::tooltipSaveConfig());
+  markConfigDirty(g_configDirty);
 
-    setTextUtf8(g_cfgSrvGrp, tr("服务端（主机）网络与管理", "Host Network & Management"));
-    setTextUtf8(g_cfgCopyIpBtn, tr("复制 IP", "Copy IP"));
-    addTooltip(g_cfgWin, g_cfgCopyIpBtn, osyn::ui::tooltipCopyIp());
-    setTextUtf8(g_cfgRefreshIpBtn, tr("刷新", "Refresh"));
-    setTextUtf8(g_cfgOpenLayoutBtn, tr("屏幕布局...", "Screen Layout..."));
-    setTextUtf8(g_cfgOpenMachinesBtn, tr("控制机器列表...", "Controlled Machines..."));
+  // Banners
+  setTextUtf8(g_approveAllowBtn, tr("允许并加入", "Approve & Add"));
+  setTextUtf8(g_approveRejectBtn, tr("拒绝", "Reject"));
+  if (!g_engine) setTextUtf8(g_clipActBtn, tr("取消", "Cancel"));
 
-    setTextUtf8(g_cfgCliGrp, tr("客户端连接与局域网发现", "Client Target & LAN Discovery"));
-    setTextUtf8(g_serverLbl, tr("主机 IP", "Host IP"));
-    setTextUtf8(g_discLbl, tr("局域网主机", "LAN Hosts"));
-    setTextUtf8(g_discScanBtn, tr("扫描", "Scan"));
-    setTextUtf8(g_discUseBtn, tr("使用", "Use"));
+  // Overview
+  setTextUtf8(g_ovReturnHostBtn, tr("切回主机", "Return to Host"));
+  setTextUtf8(g_ovRoleCaption, tr("本机角色", "Role"));
+  segSetLabels(g_roleSegment, {wTr("主机 (Server)", "Host (Server)"), wTr("被控机 (Client)", "Client")});
+  setTextUtf8(g_ovNetTitle, tr("网络与连接", "Network & Connection"));
+  setTextUtf8(g_nameLbl, tr("本机名称", "Name"));
+  setTextUtf8(g_portLbl, tr("端口", "Port"));
+  setTextUtf8(g_ipLbl, tr("本机 IP", "LAN IP"));
+  setTextUtf8(g_copyIpBtn, tr("复制", "Copy"));
+  addTooltip(g_pageOverview, g_copyIpBtn, osyn::ui::tooltipCopyIp());
+  setTextUtf8(g_refreshIpBtn, tr("刷新", "Refresh"));
+  setTextUtf8(g_ovGoScreensBtn, tr("排列屏幕与设备 →", "Arrange Screens & Devices →"));
+  setTextUtf8(g_ovGoSecBtn, tr("安全与配对设置 →", "Security & Pairing →"));
+  setTextUtf8(g_serverLbl, tr("主机 IP", "Host IP"));
+  setTextUtf8(g_discLbl, tr("局域网发现", "LAN Hosts"));
+  setTextUtf8(g_discScanBtn, tr("扫描", "Scan"));
+  setTextUtf8(g_discUseBtn, tr("填入", "Use"));
+  setTextUtf8(g_ovQuickTitle, tr("快捷控制与系统状态", "Quick Controls & System"));
+  setTextUtf8(g_ovClipCheck, tr("启用剪贴板同步（实时生效）", "Clipboard Sync (Live)"));
+  setTextUtf8(g_ovClipMoreBtn, tr("更多设置...", "Options..."));
+  setTextUtf8(g_ovLangLbl, tr("界面语言 / Language", "Language / 界面语言"));
+  setTextUtf8(g_ovSvcCaption, tr("锁屏服务", "Lock Service"));
 
-    setTextUtf8(g_cfgSecGrp, tr("安全加密与配对 (Noise_XX)", "Security & Pairing (Noise_XX E2E)"));
-    setTextUtf8(g_chkEncrypt, tr("启用端到端加密", "E2E Encryption"));
-    setTextUtf8(g_chkReqPair, tr("启用 PIN 配对/信任", "Require PIN / Trust"));
-    setTextUtf8(g_pinLbl, tr("配对 PIN", "PIN"));
-    setCueBanner(g_pinEdit, tr("6位数字(留空自动)", "6 digits (auto)"));
-    setTextUtf8(g_chkDiscovery, tr("启用局域网自动发现", "LAN Auto-Discovery"));
-
-    setTextUtf8(g_cfgBehavGrp, tr("剪贴板、防误触切屏与行为设置", "Clipboard, Edge Switching & Behavior"));
-    setTextUtf8(g_clipSync, tr("启用剪贴板同步", "Clipboard Sync"));
-    setTextUtf8(g_clipMaxLbl, tr("上限(MB)", "Max(MB)"));
-    setTextUtf8(g_chkClipText, tr("文字", "Text"));
-    setTextUtf8(g_chkClipImg, tr("图片", "Image"));
-    setTextUtf8(g_chkClipFile, tr("文件", "Files"));
-    setTextUtf8(g_chkClipLazy, tr("大文件按需拉取(Lazy)", "Lazy Transfer"));
-    setTextUtf8(g_dcLbl, tr("死角保护(px)", "Dead Corner(px)"));
-    setTextUtf8(g_delayLbl, tr("切屏延迟(ms)", "Switch Delay(ms)"));
-    setTextUtf8(g_chkReqMod, tr("需按 Alt/Ctrl 切屏", "Require Alt/Ctrl"));
-    setTextUtf8(g_chkDoubleTap, tr("双击边缘切屏", "Double-Tap Edge"));
-    setTextUtf8(g_chkHotkeys, tr("全局快捷键 (Ctrl+Alt+Esc/数字/方向键)", "Hotkeys (Ctrl+Alt+Esc / 1..9 / Arrows)"));
-    setTextUtf8(g_chkDragDrop, tr("跨机文件拖拽", "Cross-Machine Drag & Drop"));
-    setTextUtf8(g_chkWake, tr("切入自动唤醒屏幕", "Wake Display on Enter"));
-    setTextUtf8(g_chkCue, tr("切屏光环视觉提示", "Visual Switch Cue"));
-    setTextUtf8(g_chkAutoStart, tr("打开软件自动共享", "Auto-Start Sharing"));
-    setTextUtf8(g_chkLaunchLogin, tr("开机自启动", "Launch at Login"));
-    setTextUtf8(g_chkCloseTray, tr("关闭最小化到托盘", "Close to Tray"));
-    setTextUtf8(g_cfgLangLbl, tr("界面语言 / Language", "Language / 界面语言"));
-    addTooltip(g_cfgWin, g_cfgLangCombo, osyn::ui::tooltipLanguage());
-    setTextUtf8(g_cfgLangHint, tr("切换后实时生效并自动保存", "Applies immediately & saves automatically"));
-
-    setTextUtf8(g_cfgSvcGrp, tr("Windows 锁屏与 UAC 后台服务", "Windows Lock-Screen & UAC Service"));
-    if (g_chkUseWinSvc) {
-      setTextUtf8(g_chkUseWinSvc, tr("启动共享时默认使用锁屏/UAC 后台服务（推荐，支持 Win+L 锁屏控制）",
-                                     "Use Lock-Screen & UAC Service on Start Sharing (recommended)"));
-    }
-    addTooltip(g_cfgWin, g_cfgSvcBtn, osyn::ui::tooltipLockScreenService());
-    setTextUtf8(g_cfgSvcUninstBtn, tr("卸载服务", "Uninstall"));
-    setTextUtf8(g_cfgSaveBtn, tr("保存配置", "Save Config"));
-    addTooltip(g_cfgWin, g_cfgSaveBtn, osyn::ui::tooltipSaveConfig());
-    setTextUtf8(g_cfgCloseBtn, tr("关闭", "Close"));
-  }
-
-  if (g_layoutWin && IsWindow(g_layoutWin)) {
-    SetWindowTextW(g_layoutWin, wTr("屏幕布局 — 主机管理", "Screen Layout — Host").c_str());
-    setTextUtf8(g_layoutHint, osyn::ui::serverLayoutHint());
-    setTextUtf8(g_quickLbl, tr("快捷定位：", "Quick Place:"));
-    setTextUtf8(g_placeLeftBtn, tr("← 放左", "← Left"));
-    setTextUtf8(g_placeRightBtn, tr("→ 放右", "→ Right"));
-    setTextUtf8(g_placeTopBtn, tr("↑ 放上", "↑ Above"));
-    setTextUtf8(g_placeBottomBtn, tr("↓ 放下", "↓ Below"));
-    setTextUtf8(g_layoutMachinesBtn, tr("控制机器列表...", "Machines..."));
-    setTextUtf8(g_layoutSaveBtn, tr("保存配置", "Save"));
-  }
-
-  if (g_machinesWin && IsWindow(g_machinesWin)) {
-    SetWindowTextW(g_machinesWin, wTr("控制机器列表与单机选项", "Controlled Machines & Per-Client Options").c_str());
-    setTextUtf8(g_machAddGrp, tr("添加 / 更新被控机", "Add / Update Client"));
-    setTextUtf8(g_addLbl, tr("被控机名称：", "Name:"));
-    setTextUtf8(g_newIpLbl, tr("备注/IP(可选)：", "Note / IP:"));
-    setTextUtf8(g_addBtn, tr("添加 / 更新", "Add / Update"));
+  // Screens & Devices
+  setTextUtf8(g_clientNoticeLbl, tr("当前为被控机模式；屏幕布局与受控设备列表仅在主机模式下生效。",
+                                    "Client mode is active; screen layout and managed devices apply in Host mode."));
+  setTextUtf8(g_switchHostQuickBtn, tr("切换为主机模式", "Switch to Host"));
+  setTextUtf8(g_quickLbl, tr("快捷贴边：", "Quick Place:"));
+  setTextUtf8(g_placeLeftBtn, tr("← 左", "← Left"));
+  setTextUtf8(g_placeRightBtn, tr("→ 右", "→ Right"));
+  setTextUtf8(g_placeTopBtn, tr("↑ 上", "↑ Above"));
+  setTextUtf8(g_placeBottomBtn, tr("↓ 下", "↓ Below"));
+  setTextUtf8(g_layoutHint, osyn::ui::serverLayoutHint());
+  setTextUtf8(g_devicesTitle, tr("受控设备管理", "Managed Devices"));
+  setCueBanner(g_newName, tr("被控机名称（如 MacPC）", "Client name (e.g. MacPC)"));
+  setCueBanner(g_newIp, tr("备注 / IP（可选）", "Note / IP (optional)"));
+  setTextUtf8(g_addBtn, tr("添加 / 更新", "Add / Update"));
+  setTextUtf8(g_removeBtn, tr("删除选中", "Remove"));
+  if (g_machList) {
     auto setColTitle = [&](int idx, const char* title) {
       std::wstring wt = utf8ToWide(title);
       LVCOLUMNW col{}; col.mask = LVCF_TEXT; col.pszText = const_cast<LPWSTR>(wt.c_str());
@@ -2291,36 +2351,93 @@ void applyLocalizedTexts() {
     setColTitle(0, tr("屏幕名称", "Screen"));
     setColTitle(1, tr("状态", "Status"));
     setColTitle(2, tr("备注 / IP", "Note / IP"));
-    setColTitle(3, tr("映射选项", "Options"));
-    setColTitle(4, tr("分辨率", "Size"));
-    setTextUtf8(g_machOptGrp, tr("选中被控机独立选项（实时生效）", "Per-Client Options (Live)"));
-    setTextUtf8(g_optSwap, tr("互换 Ctrl ↔ Cmd (Mac↔Win)", "Swap Ctrl ↔ Cmd"));
-    setTextUtf8(g_optInvV, tr("翻转垂直滚轮", "Invert V-Scroll"));
-    setTextUtf8(g_optInvH, tr("翻转水平滚轮", "Invert H-Scroll"));
-    setTextUtf8(g_optScaleLbl, tr("指针倍率", "Speed"));
-    setTextUtf8(g_removeBtn, tr("删除选中被控机", "Remove Client"));
-    setTextUtf8(g_machLayoutBtn, tr("屏幕布局...", "Screen Layout..."));
-    setTextUtf8(g_machSaveBtn, tr("保存配置", "Save"));
-    setTextUtf8(g_machCloseBtn, tr("关闭", "Close"));
+    setColTitle(3, tr("独立选项", "Options"));
+    setColTitle(4, tr("分辨率", "Resolution"));
   }
+  setTextUtf8(g_optSwap, tr("互换 Ctrl ↔ Cmd", "Swap Ctrl ↔ Cmd"));
+  setTextUtf8(g_optInvV, tr("翻转垂直滚轮", "Invert V-Scroll"));
+  setTextUtf8(g_optInvH, tr("翻转水平滚轮", "Invert H-Scroll"));
+  setTextUtf8(g_optScaleLbl, tr("指针倍率", "Speed"));
 
-  if (g_helpWin && IsWindow(g_helpWin)) {
-    SetWindowTextW(g_helpWin, utf8ToWide(osyn::ui::fullHelpTitle()).c_str());
-    if (g_helpEdit) {
-      std::wstring full = toCrLf(utf8ToWide(osyn::ui::localizedFullHelpBody())) +
-                          L"\r\n\r\n" + wTr("配置文件：", "Config: ") + utf8ToWide(g_configPathUtf8);
-      SetWindowTextW(g_helpEdit, full.c_str());
-    }
-    if (g_helpCloseBtn) setTextUtf8(g_helpCloseBtn, tr("我知道了", "Got It"));
+  // Settings
+  segSetLabels(g_settingsTabSeg, {
+      utf8ToWide(osyn::ui::settingsTabLabel(SettingsTab::General)),
+      utf8ToWide(osyn::ui::settingsTabLabel(SettingsTab::InputClipboard)),
+      utf8ToWide(osyn::ui::settingsTabLabel(SettingsTab::SecurityNetwork))
+  });
+  setTextUtf8(g_setStartupTitle, tr("启动与系统托盘", "Startup & System Tray"));
+  setTextUtf8(g_chkAutoStart, tr("打开软件时自动启动共享", "Auto-start sharing when app launches"));
+  setTextUtf8(g_chkLaunchLogin, tr("登录系统时开机自启动", "Launch OpenSynergy at login"));
+  setTextUtf8(g_chkCloseTray, tr("关闭主窗口时最小化到系统托盘", "Minimize to System Tray when closing window"));
+  setTextUtf8(g_setLangTitle, tr("界面语言", "Display Language"));
+  setTextUtf8(g_cfgLangLbl, tr("语言偏好 / Language", "Language / 语言"));
+  setTextUtf8(g_cfgLangHint, tr("切换后所有页面与菜单实时刷新并自动保存", "Updates all pages & menus immediately and saves automatically"));
+  setTextUtf8(g_setSvcTitle, tr("Windows 锁屏与 UAC 后台服务", "Windows Lock-Screen & UAC Service"));
+  setTextUtf8(g_chkUseWinSvc, tr("启动共享时默认使用锁屏/UAC 后台服务（推荐，支持 Win+L 锁屏与 UAC 控制）",
+                                 "Use Lock-Screen & UAC Service on Start Sharing (recommended, supports Win+L & UAC)"));
+  setTextUtf8(g_cfgSvcUninstBtn, tr("卸载服务", "Uninstall"));
+
+  setTextUtf8(g_setClipTitle, tr("剪贴板同步与跨机拖拽", "Clipboard Sync & Drag-and-Drop"));
+  setTextUtf8(g_clipSync, tr("启用剪贴板同步（实时生效）", "Enable Clipboard Sync (Live)"));
+  setTextUtf8(g_clipMaxLbl, tr("单次上限 (MB)", "Max Size (MB)"));
+  setTextUtf8(g_clipTypesLbl, tr("同步类型：", "Content Types:"));
+  setTextUtf8(g_chkClipText, tr("文字", "Text"));
+  setTextUtf8(g_chkClipImg, tr("图片", "Image"));
+  setTextUtf8(g_chkClipFile, tr("文件", "Files"));
+  setTextUtf8(g_chkClipLazy, tr("大文件按需拉取 (Lazy)", "Lazy Transfer (metadata first)"));
+  setTextUtf8(g_chkDragDrop, tr("启用跨机文件拖拽（按住左键将文件拖过绿色共享边）",
+                                "Enable cross-machine file drag-and-drop across green edges"));
+  setTextUtf8(g_setEdgeTitle, tr("边缘切屏与防误触", "Edge Switching & Anti-Accident"));
+  setTextUtf8(g_dcLbl, tr("死角保护 (px)", "Dead Corner (px)"));
+  setTextUtf8(g_delayLbl, tr("切屏延迟 (ms)", "Switch Delay (ms)"));
+  setTextUtf8(g_chkReqMod, tr("切屏时需按住 Alt / Ctrl 键", "Require holding Alt / Ctrl to cross edge"));
+  setTextUtf8(g_chkDoubleTap, tr("双击屏幕边缘触发切屏", "Double-tap screen edge to switch"));
+  setTextUtf8(g_setErgoTitle, tr("快捷键与视觉反馈", "Hotkeys & Feedback"));
+  setTextUtf8(g_chkHotkeys, tr("启用全局快捷键（Ctrl+Alt+Esc 返回主机，Ctrl+Alt+1..9 / 方向键切屏）",
+                               "Enable global hotkeys (Ctrl+Alt+Esc return, Ctrl+Alt+1..9 / Arrows switch)"));
+  setTextUtf8(g_chkWake, tr("光标切入时自动唤醒目标屏幕", "Wake display automatically on enter"));
+  setTextUtf8(g_chkCue, tr("切屏时显示边缘光环视觉提示", "Show visual switch cue halo"));
+
+  setTextUtf8(g_setSecTitle, tr("端到端加密与设备配对 (OSE2 / Noise_XX)", "End-to-End Encryption & Pairing (OSE2 / Noise_XX)"));
+  setTextUtf8(g_chkEncrypt, tr("启用端到端加密（Noise_XX + ChaCha20-Poly1305）", "Enable E2E Encryption (Noise_XX + ChaCha20-Poly1305)"));
+  setTextUtf8(g_chkReqPair, tr("启用 PIN 配对与新设备信任验证", "Require PIN Pairing / Trusted Peer Verification"));
+  setTextUtf8(g_pinLbl, tr("配对 PIN 码", "Pairing PIN"));
+  setCueBanner(g_pinEdit, tr("6 位数字（留空启动时自动生成）", "6 digits (auto-generated if empty)"));
+  setTextUtf8(g_fpCaption, tr("本机身份指纹", "Local Identity FP"));
+  setTextUtf8(g_setAdvTitle, tr("局域网发现与高级参数", "LAN Discovery & Advanced"));
+  setTextUtf8(g_chkDiscovery, tr("启用局域网 UDP 自动发现（自动扫描主机并追踪 DHCP IP 变化）",
+                                 "Enable LAN UDP Auto-Discovery (discover hosts & track DHCP IP changes)"));
+  setTextUtf8(g_backendLbl, tr("输入捕获后端", "Input Backend"));
+  g_syncingUI = true;
+  SendMessageW(g_backend, CB_RESETCONTENT, 0, 0);
+  SendMessageW(g_backend, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(wTr("真实键鼠 (默认)", "Real Keyboard & Mouse (Default)").c_str()));
+  SendMessageW(g_backend, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(wTr("虚拟测试 (Null)", "Null Test (No Real Input)").c_str()));
+  SendMessageW(g_backend, CB_SETCURSEL, g_cfg.backend == osyn::Backend::Null ? 1 : 0, 0);
+  g_syncingUI = false;
+  setTextUtf8(g_cfgPathCaption, tr("配置文件路径", "Config File"));
+  setTextUtf8(g_cfgPathValue, g_configPathUtf8);
+
+  // Logs
+  setTextUtf8(g_logLevelLbl, tr("日志级别", "Log Level"));
+  setTextUtf8(g_exportLogBtn, tr("导出日志...", "Export..."));
+  setTextUtf8(g_copyLogBtn, tr("复制全部", "Copy All"));
+  setTextUtf8(g_clearLogBtn, tr("清空", "Clear"));
+
+  // Help
+  setTextUtf8(g_helpVerLbl, "OpenSynergy 0.0.5");
+  setTextUtf8(g_helpSubLbl, osyn::ui::appSubtitle());
+  setTextUtf8(g_helpShortTitle, tr("主机端全局快捷键", "Host Global Hotkeys"));
+  setTextUtf8(g_helpShortLbl, osyn::ui::localizedShortcutsGuide());
+  if (g_helpEdit) {
+    std::wstring full = toCrLf(utf8ToWide(osyn::ui::localizedFullHelpBody())) +
+                        L"\r\n\r\n" + wTr("配置文件：", "Config: ") + utf8ToWide(g_configPathUtf8);
+    SetWindowTextW(g_helpEdit, full.c_str());
   }
 
   refreshAllViews();
   if (g_engine) updateStatusDisplay();
   else refreshServiceStatus(true);
-  if (g_main && IsWindow(g_main)) relayoutMain(g_main);
-  if (g_cfgWin && IsWindow(g_cfgWin)) relayoutConfigWin(g_cfgWin);
-  if (g_layoutWin && IsWindow(g_layoutWin)) relayoutLayoutWin(g_layoutWin);
-  if (g_machinesWin && IsWindow(g_machinesWin)) relayoutMachinesWin(g_machinesWin);
+  if (mainHwnd) relayoutMain(mainHwnd);
 }
 
 void setLanguagePreference(const std::string& pref) {
@@ -2329,71 +2446,13 @@ void setLanguagePreference(const std::string& pref) {
   osyn::i18n::setLangFromConfig(norm);
   applyLocalizedTexts();
 
-  applyConfigWindowToModel();
+  applyFormToModel();
   sanitizeConfigBeforeSaveOrStart();
   if (g_engine) g_cfg.trustedPeers = g_engine->trustedPeersSnapshot();
   std::string err;
-  osyn::saveConfig(g_configPathUtf8, g_cfg, err);
-
+  if (osyn::saveConfig(g_configPathUtf8, g_cfg, err)) markConfigDirty(false);
   appendLog(std::string(tr("界面语言已切换为：", "UI language switched to: ")) +
             osyn::i18n::langPrefDisplayName(norm));
-}
-
-void relayoutMain(HWND hwnd) {
-  RECT rc{}; GetClientRect(hwnd, &rc);
-  int W = std::max(S(640), int(rc.right - rc.left)), H = std::max(S(420), int(rc.bottom - rc.top));
-  int pad = S(12), cw = W - pad * 2, y = pad;
-
-  int statusH = S(106);
-  MoveWindow(g_statusGrp, pad, y, cw, statusH, FALSE);
-  {
-    int startW = S(104), rightColW = S(104);
-    int rightBtnX = pad + cw - S(14) - startW;
-    MoveWindow(g_startBtn, rightBtnX, y + S(18), startW, S(26), FALSE);
-    MoveWindow(g_copyIpBtn, pad + cw - S(14) - rightColW, y + S(48), rightColW, S(22), FALSE);
-    MoveWindow(g_mainLangCombo, pad + cw - S(14) - rightColW, y + S(74), rightColW, S(110), FALSE);
-    MoveWindow(g_status, pad + S(14), y + S(22), std::max(S(160), rightBtnX - (pad + S(22))), S(20), FALSE);
-    MoveWindow(g_infoLine, pad + S(14), y + S(50), std::max(S(180), cw - S(36) - rightColW), S(18), FALSE);
-    MoveWindow(g_subInfoLine, pad + S(14), y + S(76), std::max(S(180), cw - S(36) - rightColW), S(18), FALSE);
-  }
-  y += statusH + S(8);
-
-  HWND apprCtrls[] = {g_approveGrp, g_approveLbl, g_approveAllowBtn, g_approveRejectBtn};
-  showGroup(apprCtrls, 4, g_showApproveBanner);
-  if (g_showApproveBanner) {
-    int bh = S(50);
-    MoveWindow(g_approveGrp, pad, y, cw, bh, FALSE);
-    int rejW = S(64), allowW = S(104);
-    MoveWindow(g_approveRejectBtn, pad + cw - S(12) - rejW, y + S(18), rejW, S(24), FALSE);
-    MoveWindow(g_approveAllowBtn, pad + cw - S(12) - rejW - S(6) - allowW, y + S(18), allowW, S(24), FALSE);
-    MoveWindow(g_approveLbl, pad + S(12), y + S(21), std::max(S(120), cw - S(36) - rejW - allowW), S(18), FALSE);
-    y += bh + S(8);
-  }
-
-  HWND clipCtrls[] = {g_clipGrp, g_clipLbl, g_clipActBtn};
-  showGroup(clipCtrls, 3, g_showClipBanner);
-  if (g_showClipBanner) {
-    int bh = S(48);
-    MoveWindow(g_clipGrp, pad, y, cw, bh, FALSE);
-    int actW = S(86);
-    MoveWindow(g_clipActBtn, pad + cw - S(12) - actW, y + S(17), actW, S(24), FALSE);
-    MoveWindow(g_clipLbl, pad + S(12), y + S(20), std::max(S(120), cw - S(30) - actW), S(18), FALSE);
-    y += bh + S(8);
-  }
-
-  int logH = std::max(S(140), H - y - pad);
-  MoveWindow(g_logGrp, pad, y, cw, logH, FALSE);
-  {
-    int clrW = S(64), cpW = S(64), expW = S(70), lvlW = S(72), btnH = S(23);
-    int rx = pad + cw - S(12);
-    rx -= clrW; MoveWindow(g_clearLogBtn, rx, y + S(18), clrW, btnH, FALSE);
-    rx -= (S(6) + cpW); MoveWindow(g_copyLogBtn, rx, y + S(18), cpW, btnH, FALSE);
-    rx -= (S(6) + expW); MoveWindow(g_exportLogBtn, rx, y + S(18), expW, btnH, FALSE);
-    rx -= (S(6) + lvlW); MoveWindow(g_logLevel, rx, y + S(17), lvlW, S(90), FALSE);
-    MoveWindow(g_logHint, pad + S(14), y + S(21), std::max(S(80), rx - (pad + S(22))), S(18), FALSE);
-    MoveWindow(g_log, pad + S(12), y + S(46), cw - S(24), std::max(S(60), logH - S(58)), FALSE);
-  }
-  RedrawWindow(hwnd, nullptr, nullptr, RDW_ERASE | RDW_INVALIDATE | RDW_ALLCHILDREN);
 }
 
 void exportLogsDialog(HWND hwnd) {
@@ -2417,86 +2476,623 @@ void exportLogsDialog(HWND hwnd) {
   }
 }
 
+void placeSelected(osyn::Direction d) {
+  if (osyn::ui::placeClientRelativeToHost(g_cfg.screens, g_selectedIndex, d)) {
+    if (g_engine && g_cfg.role == osyn::Role::Server) g_engine->updateScreens(g_cfg.screens);
+    markConfigDirty(true);
+    updateScreensAndDevicesState();
+  }
+}
+
+// ============================================================================
+//  Responsive Cross-Platform Layout Engine (mirrors macos_gui.mm geometry!)
+// ============================================================================
+void relayoutMain(HWND hwnd) {
+  RECT rc{}; GetClientRect(hwnd, &rc);
+  int W = std::max(S(820), int(rc.right - rc.left));
+  int H = std::max(S(540), int(rc.bottom - rc.top));
+  int sideW = S(208);
+
+  MoveWindow(g_sidebar, 0, 0, sideW, H, TRUE);
+
+  int cx = sideW;
+  int cW = std::max(S(540), W - cx);
+  int headerH = S(64);
+  int pad = S(20);
+
+  // Header bar controls
+  int startW = S(112), saveW = S(92), dirtyW = g_configDirty ? S(76) : 0;
+  MoveWindow(g_startBtn, cx + cW - pad - startW, S(17), startW, S(30), TRUE);
+  MoveWindow(g_saveBtn, cx + cW - pad - startW - S(8) - saveW, S(18), saveW, S(28), TRUE);
+  ShowWindow(g_dirtyLbl, g_configDirty ? SW_SHOW : SW_HIDE);
+  MoveWindow(g_dirtyLbl, cx + cW - pad - startW - S(8) - saveW - S(6) - dirtyW, S(24), dirtyW, S(18), TRUE);
+  int titleW = std::max(S(180), cW - pad * 2 - startW - saveW - (g_configDirty ? dirtyW + S(10) : 0) - S(20));
+  MoveWindow(g_pageTitle, cx + pad, S(12), titleW, S(24), TRUE);
+  MoveWindow(g_pageSubtitle, cx + pad, S(37), titleW, S(18), TRUE);
+
+  // Banners
+  int y = headerH + S(12);
+  int innerW = cW - pad * 2;
+
+  ShowWindow(g_approveBanner, g_showApproveBanner ? SW_SHOW : SW_HIDE);
+  if (g_showApproveBanner) {
+    int bh = S(42);
+    MoveWindow(g_approveBanner, cx + pad, y, innerW, bh, TRUE);
+    int rejW = S(68), allowW = S(106);
+    MoveWindow(g_approveRejectBtn, innerW - S(10) - rejW, S(8), rejW, S(26), TRUE);
+    MoveWindow(g_approveAllowBtn, innerW - S(10) - rejW - S(8) - allowW, S(8), allowW, S(26), TRUE);
+    MoveWindow(g_approveLbl, S(12), S(12), std::max(S(120), innerW - S(34) - rejW - allowW), S(18), TRUE);
+    y += bh + S(10);
+  }
+
+  ShowWindow(g_clipBanner, g_showClipBanner ? SW_SHOW : SW_HIDE);
+  if (g_showClipBanner) {
+    int bh = S(38);
+    MoveWindow(g_clipBanner, cx + pad, y, innerW, bh, TRUE);
+    int actW = S(88);
+    MoveWindow(g_clipActBtn, innerW - S(10) - actW, S(7), actW, S(24), TRUE);
+    MoveWindow(g_clipLbl, S(12), S(10), std::max(S(120), innerW - S(30) - actW), S(18), TRUE);
+    y += bh + S(10);
+  }
+
+  int stageX = cx + pad, stageY = y;
+  int sW = innerW, sH = std::max(S(240), H - y - S(14));
+
+  // ---- Page 0: Overview ----
+  MoveWindow(g_pageOverview, stageX, stageY, sW, sH, TRUE);
+  {
+    g_visOverview.cards.clear();
+    g_visOverview.lines.clear();
+    int py = 0;
+
+    // Card 1: Status & Mode
+    int c1H = S(116);
+    g_visOverview.cards.push_back({{0, py, sW, py + c1H}, kColCardBg, kColCardBorder, true});
+    g_visOverview.hasStatusDot = true;
+    g_visOverview.statusDotRect = {S(18), py + S(19), S(28), py + S(29)};
+    int retW = S(92);
+    bool showRet = (g_engine && g_cfg.role == osyn::Role::Server && !g_activeScreen.empty());
+    MoveWindow(g_ovReturnHostBtn, sW - S(16) - retW, py + S(12), retW, S(26), TRUE);
+    MoveWindow(g_ovStatusLbl, S(36), py + S(15), std::max(S(180), sW - S(52) - (showRet ? retW + S(10) : 0)), S(20), TRUE);
+    MoveWindow(g_ovRoleCaption, S(16), py + S(52), S(74), S(18), TRUE);
+    MoveWindow(g_roleSegment, S(94), py + S(46), S(276), S(28), TRUE);
+    MoveWindow(g_roleDesc, S(16), py + S(84), sW - S(32), S(20), TRUE);
+    py += c1H + S(12);
+
+    // Card 2: Network & Connection
+    bool isCli = (g_cfg.role == osyn::Role::Client);
+    int c2H = isCli ? S(186) : S(168);
+    g_visOverview.cards.push_back({{0, py, sW, py + c2H}, kColCardBg, kColCardBorder, true});
+    MoveWindow(g_ovNetTitle, S(16), py + S(12), sW - S(32), S(20), TRUE);
+    int ry = py + S(40);
+    MoveWindow(g_nameLbl, S(16), ry + S(3), S(62), S(18), TRUE);
+    int nameW = std::min(S(180), std::max(S(110), int(sW * 0.24)));
+    MoveWindow(g_name, S(80), ry, nameW, S(24), TRUE);
+    int px = S(80) + nameW + S(14);
+    MoveWindow(g_portLbl, px, ry + S(3), S(38), S(18), TRUE);
+    MoveWindow(g_port, px + S(40), ry, S(66), S(24), TRUE);
+    int ipx = px + S(40) + S(66) + S(16);
+    int refW = S(54), cpW = S(54);
+    MoveWindow(g_refreshIpBtn, sW - S(16) - refW, ry, refW, S(24), TRUE);
+    MoveWindow(g_copyIpBtn, sW - S(16) - refW - S(6) - cpW, ry, cpW, S(24), TRUE);
+    MoveWindow(g_ipLbl, ipx, ry + S(3), S(52), S(18), TRUE);
+    MoveWindow(g_ipVal, ipx + S(54), ry + S(3), std::max(S(70), sW - S(16) - refW - S(6) - cpW - S(8) - (ipx + S(54))), S(18), TRUE);
+
+    g_visOverview.lines.push_back({S(16), py + S(76), sW - S(16), py + S(76), kColDivider, true});
+    int sy = py + S(86);
+    if (!isCli) {
+      MoveWindow(g_ovHostStats, S(16), sy, sW - S(32), S(18), TRUE);
+      MoveWindow(g_ovHostSec, S(16), sy + S(22), sW - S(32), S(18), TRUE);
+      MoveWindow(g_ovGoScreensBtn, S(16), sy + S(46), S(206), S(26), TRUE);
+      MoveWindow(g_ovGoSecBtn, S(230), sy + S(46), S(174), S(26), TRUE);
+    } else {
+      MoveWindow(g_serverLbl, S(16), sy + S(3), S(62), S(18), TRUE);
+      MoveWindow(g_serverHost, S(80), sy, S(186), S(24), TRUE);
+      MoveWindow(g_cliConn, S(278), sy + S(3), std::max(S(120), sW - S(294)), S(18), TRUE);
+      int dy = sy + S(34);
+      int uW = S(58), scW = S(58);
+      MoveWindow(g_discLbl, S(16), dy + S(3), S(74), S(18), TRUE);
+      MoveWindow(g_discUseBtn, sW - S(16) - uW, dy, uW, S(24), TRUE);
+      MoveWindow(g_discScanBtn, sW - S(16) - uW - S(6) - scW, dy, scW, S(24), TRUE);
+      MoveWindow(g_discCombo, S(92), dy, std::max(S(140), sW - S(92) - S(16) - uW - scW - S(14)), S(140), TRUE);
+      MoveWindow(g_ovClientSec, S(16), dy + S(34), sW - S(32), S(18), TRUE);
+    }
+    py += c2H + S(12);
+
+    // Card 3: Quick Controls & System
+    int c3H = S(120);
+    g_visOverview.cards.push_back({{0, py, sW, py + c3H}, kColCardBg, kColCardBorder, true});
+    MoveWindow(g_ovQuickTitle, S(16), py + S(12), sW - S(32), S(20), TRUE);
+    int moreW = S(86);
+    MoveWindow(g_ovClipMoreBtn, sW - S(16) - moreW, py + S(36), moreW, S(24), TRUE);
+    MoveWindow(g_ovClipCheck, S(16), py + S(39), S(200), S(20), TRUE);
+    MoveWindow(g_ovClipSummary, S(220), py + S(41), std::max(S(90), sW - S(220) - S(16) - moreW - S(10)), S(18), TRUE);
+    g_visOverview.lines.push_back({S(16), py + S(70), sW - S(16), py + S(70), kColDivider, true});
+    MoveWindow(g_ovLangLbl, S(16), py + S(85), S(132), S(18), TRUE);
+    MoveWindow(g_ovLangCombo, S(152), py + S(81), S(166), S(120), TRUE);
+    int svcBtnW = S(88);
+    MoveWindow(g_ovSvcBtn, sW - S(16) - svcBtnW, py + S(82), svcBtnW, S(24), TRUE);
+    int svcAreaX = std::max(S(338), sW - S(16) - svcBtnW - S(176));
+    MoveWindow(g_ovSvcCaption, svcAreaX, py + S(85), S(74), S(18), TRUE);
+    MoveWindow(g_ovSvcStatus, svcAreaX + S(76), py + S(85), std::max(S(60), sW - S(16) - svcBtnW - S(8) - (svcAreaX + S(76))), S(18), TRUE);
+  }
+
+  // ---- Page 1: Screens & Devices ----
+  MoveWindow(g_pageScreens, stageX, stageY, sW, sH, TRUE);
+  {
+    g_visScreens.cards.clear();
+    g_visScreens.lines.clear();
+    int py = 0;
+    if (g_cfg.role == osyn::Role::Client) {
+      int nh = S(38);
+      g_visScreens.cards.push_back({{0, py, sW, py + nh}, kColBannerBlueBg, kColBannerBlueBd, true});
+      int btnW = S(124);
+      MoveWindow(g_switchHostQuickBtn, sW - S(10) - btnW, py + S(6), btnW, S(25), TRUE);
+      MoveWindow(g_clientNoticeLbl, S(12), py + S(10), std::max(S(120), sW - S(150)), S(18), TRUE);
+      py += nh + S(10);
+    }
+
+    int remH = std::max(S(360), sH - py);
+    int canvasCardH = std::max(S(210), int(remH * 0.54));
+    int devCardH = std::max(S(170), remH - canvasCardH - S(10));
+
+    g_visScreens.cards.push_back({{0, py, sW, py + canvasCardH}, kColCardBg, kColCardBorder, true});
+    {
+      int qW = S(62), qGap = S(5);
+      int qTotal = qW * 4 + qGap * 3;
+      int qx = sW - S(12) - qTotal;
+      MoveWindow(g_placeLeftBtn, qx, py + S(8), qW, S(24), TRUE);
+      MoveWindow(g_placeRightBtn, qx + (qW + qGap), py + S(8), qW, S(24), TRUE);
+      MoveWindow(g_placeTopBtn, qx + (qW + qGap) * 2, py + S(8), qW, S(24), TRUE);
+      MoveWindow(g_placeBottomBtn, qx + (qW + qGap) * 3, py + S(8), qW, S(24), TRUE);
+      MoveWindow(g_quickLbl, qx - S(76), py + S(11), S(74), S(18), TRUE);
+      MoveWindow(g_layoutSummary, S(14), py + S(11), std::max(S(140), qx - S(92)), S(18), TRUE);
+
+      int cvY = py + S(38), hintH = S(18);
+      int cvH = std::max(S(130), canvasCardH - S(38) - hintH - S(14));
+      MoveWindow(g_layoutCanvas, S(12), cvY, sW - S(24), cvH, TRUE);
+      MoveWindow(g_layoutHint, S(14), cvY + cvH + S(5), sW - S(28), hintH, TRUE);
+    }
+    py += canvasCardH + S(10);
+
+    g_visScreens.cards.push_back({{0, py, sW, py + devCardH}, kColCardBg, kColCardBorder, true});
+    {
+      MoveWindow(g_devicesTitle, S(14), py + S(12), S(124), S(18), TRUE);
+      int remW = S(78), addW = S(94);
+      MoveWindow(g_removeBtn, sW - S(12) - remW, py + S(9), remW, S(24), TRUE);
+      MoveWindow(g_addBtn, sW - S(12) - remW - S(6) - addW, py + S(9), addW, S(24), TRUE);
+      int availF = std::max(S(140), sW - S(12) - remW - S(6) - addW - S(10) - S(142));
+      int nW = int(availF * 0.52), iW = availF - nW - S(6);
+      MoveWindow(g_newName, S(142), py + S(10), nW, S(22), TRUE);
+      MoveWindow(g_newIp, S(142) + nW + S(6), py + S(10), iW, S(22), TRUE);
+
+      int optBarH = S(54), tblY = py + S(40);
+      int tblH = std::max(S(64), devCardH - S(40) - optBarH - S(8));
+      MoveWindow(g_machList, S(12), tblY, sW - S(24), tblH, TRUE);
+
+      int oy = tblY + tblH + S(6);
+      g_visScreens.lines.push_back({S(12), oy, sW - S(12), oy, kColDivider, true});
+      MoveWindow(g_machOptTitle, S(14), oy + S(6), sW - S(28), S(16), TRUE);
+      int cy = oy + S(26);
+      MoveWindow(g_optSwap, S(14), cy, S(150), S(20), TRUE);
+      MoveWindow(g_optInvV, S(170), cy, S(116), S(20), TRUE);
+      MoveWindow(g_optInvH, S(292), cy, S(116), S(20), TRUE);
+      MoveWindow(g_optScaleLbl, S(418), cy + S(2), S(56), S(18), TRUE);
+      MoveWindow(g_optScaleCombo, S(478), cy - S(2), S(82), S(120), TRUE);
+    }
+  }
+
+  // ---- Page 2: Settings ----
+  MoveWindow(g_pageSettings, stageX, stageY, sW, sH, TRUE);
+  {
+    int tabH = S(30);
+    int segW = std::min(sW, S(460));
+    MoveWindow(g_settingsTabSeg, 0, 0, segW, tabH, TRUE);
+    int ty0 = tabH + S(14);
+    int tabAreaH = std::max(S(260), sH - ty0);
+    MoveWindow(g_setTabGeneral, 0, ty0, sW, tabAreaH, TRUE);
+    MoveWindow(g_setTabInput, 0, ty0, sW, tabAreaH, TRUE);
+    MoveWindow(g_setTabSecurity, 0, ty0, sW, tabAreaH, TRUE);
+
+    // Tab 0: General & System
+    {
+      g_visSetGen.cards.clear();
+      int ty = 0;
+      int c1H = S(118);
+      g_visSetGen.cards.push_back({{0, ty, sW, ty + c1H}, kColCardBg, kColCardBorder, true});
+      MoveWindow(g_setStartupTitle, S(16), ty + S(12), sW - S(32), S(20), TRUE);
+      MoveWindow(g_chkAutoStart, S(16), ty + S(38), sW - S(32), S(20), TRUE);
+      MoveWindow(g_chkLaunchLogin, S(16), ty + S(63), sW - S(32), S(20), TRUE);
+      MoveWindow(g_chkCloseTray, S(16), ty + S(88), sW - S(32), S(20), TRUE);
+      ty += c1H + S(12);
+
+      int c2H = S(80);
+      g_visSetGen.cards.push_back({{0, ty, sW, ty + c2H}, kColCardBg, kColCardBorder, true});
+      MoveWindow(g_setLangTitle, S(16), ty + S(12), sW - S(32), S(20), TRUE);
+      MoveWindow(g_cfgLangLbl, S(16), ty + S(43), S(132), S(18), TRUE);
+      MoveWindow(g_cfgLangCombo, S(152), ty + S(39), S(184), S(120), TRUE);
+      MoveWindow(g_cfgLangHint, S(346), ty + S(43), std::max(S(120), sW - S(362)), S(18), TRUE);
+      ty += c2H + S(12);
+
+      int c3H = S(116);
+      g_visSetGen.cards.push_back({{0, ty, sW, ty + c3H}, kColCardBg, kColCardBorder, true});
+      MoveWindow(g_setSvcTitle, S(16), ty + S(12), sW - S(32), S(20), TRUE);
+      MoveWindow(g_chkUseWinSvc, S(16), ty + S(38), sW - S(32), S(20), TRUE);
+      int unW = S(86), svcW = S(116);
+      MoveWindow(g_cfgSvcUninstBtn, sW - S(16) - unW, ty + S(72), unW, S(26), TRUE);
+      MoveWindow(g_cfgSvcBtn, sW - S(16) - unW - S(8) - svcW, ty + S(72), svcW, S(26), TRUE);
+      MoveWindow(g_cfgSvcStatus, S(16), ty + S(76), std::max(S(140), sW - S(42) - unW - svcW), S(18), TRUE);
+    }
+
+    // Tab 1: Input & Clipboard
+    {
+      g_visSetInp.cards.clear();
+      int ty = 0;
+      int c1H = S(142);
+      g_visSetInp.cards.push_back({{0, ty, sW, ty + c1H}, kColCardBg, kColCardBorder, true});
+      MoveWindow(g_setClipTitle, S(16), ty + S(12), sW - S(32), S(20), TRUE);
+      MoveWindow(g_clipSync, S(16), ty + S(38), S(224), S(20), TRUE);
+      MoveWindow(g_clipMaxLbl, S(254), ty + S(40), S(98), S(18), TRUE);
+      MoveWindow(g_clipMaxEdit, S(356), ty + S(37), S(64), S(23), TRUE);
+      MoveWindow(g_clipTypesLbl, S(16), ty + S(70), S(92), S(18), TRUE);
+      MoveWindow(g_chkClipText, S(112), ty + S(69), S(68), S(20), TRUE);
+      MoveWindow(g_chkClipImg, S(184), ty + S(69), S(70), S(20), TRUE);
+      MoveWindow(g_chkClipFile, S(258), ty + S(69), S(70), S(20), TRUE);
+      MoveWindow(g_chkClipLazy, S(338), ty + S(69), std::max(S(160), sW - S(354)), S(20), TRUE);
+      MoveWindow(g_chkDragDrop, S(16), ty + S(102), sW - S(32), S(20), TRUE);
+      ty += c1H + S(12);
+
+      int c2H = S(108);
+      g_visSetInp.cards.push_back({{0, ty, sW, ty + c2H}, kColCardBg, kColCardBorder, true});
+      MoveWindow(g_setEdgeTitle, S(16), ty + S(12), sW - S(32), S(20), TRUE);
+      MoveWindow(g_dcLbl, S(16), ty + S(42), S(106), S(18), TRUE);
+      MoveWindow(g_dcEdit, S(126), ty + S(39), S(62), S(23), TRUE);
+      MoveWindow(g_delayLbl, S(212), ty + S(42), S(112), S(18), TRUE);
+      MoveWindow(g_delayEdit, S(328), ty + S(39), S(66), S(23), TRUE);
+      MoveWindow(g_chkReqMod, S(16), ty + S(74), S(250), S(20), TRUE);
+      MoveWindow(g_chkDoubleTap, S(274), ty + S(74), std::max(S(180), sW - S(290)), S(20), TRUE);
+      ty += c2H + S(12);
+
+      int c3H = S(100);
+      g_visSetInp.cards.push_back({{0, ty, sW, ty + c3H}, kColCardBg, kColCardBorder, true});
+      MoveWindow(g_setErgoTitle, S(16), ty + S(12), sW - S(32), S(20), TRUE);
+      MoveWindow(g_chkHotkeys, S(16), ty + S(38), sW - S(32), S(20), TRUE);
+      MoveWindow(g_chkWake, S(16), ty + S(65), S(250), S(20), TRUE);
+      MoveWindow(g_chkCue, S(274), ty + S(65), std::max(S(180), sW - S(290)), S(20), TRUE);
+    }
+
+    // Tab 2: Security & Advanced
+    {
+      g_visSetSec.cards.clear();
+      int ty = 0;
+      int c1H = S(172);
+      g_visSetSec.cards.push_back({{0, ty, sW, ty + c1H}, kColCardBg, kColCardBorder, true});
+      MoveWindow(g_setSecTitle, S(16), ty + S(12), sW - S(32), S(20), TRUE);
+      MoveWindow(g_setSecLockHint, S(16), ty + S(33), sW - S(32), S(16), TRUE);
+      MoveWindow(g_chkEncrypt, S(16), ty + S(55), sW - S(32), S(20), TRUE);
+      MoveWindow(g_chkReqPair, S(16), ty + S(80), sW - S(32), S(20), TRUE);
+      MoveWindow(g_pinLbl, S(16), ty + S(110), S(92), S(18), TRUE);
+      MoveWindow(g_pinEdit, S(112), ty + S(107), S(240), S(23), TRUE);
+      MoveWindow(g_fpCaption, S(16), ty + S(142), S(92), S(18), TRUE);
+      MoveWindow(g_fpValue, S(112), ty + S(142), std::max(S(160), sW - S(128)), S(18), TRUE);
+      ty += c1H + S(12);
+
+      int c2H = S(128);
+      g_visSetSec.cards.push_back({{0, ty, sW, ty + c2H}, kColCardBg, kColCardBorder, true});
+      MoveWindow(g_setAdvTitle, S(16), ty + S(12), sW - S(32), S(20), TRUE);
+      MoveWindow(g_chkDiscovery, S(16), ty + S(38), sW - S(32), S(20), TRUE);
+      MoveWindow(g_backendLbl, S(16), ty + S(68), S(96), S(18), TRUE);
+      MoveWindow(g_backend, S(116), ty + S(64), S(246), S(110), TRUE);
+      MoveWindow(g_cfgPathCaption, S(16), ty + S(98), S(96), S(18), TRUE);
+      MoveWindow(g_cfgPathValue, S(116), ty + S(98), std::max(S(160), sW - S(132)), S(18), TRUE);
+    }
+  }
+
+  // ---- Page 3: Logs ----
+  MoveWindow(g_pageLogs, stageX, stageY, sW, sH, TRUE);
+  {
+    g_visLogs.cards.clear();
+    g_visLogs.cards.push_back({{0, 0, sW, sH}, kColCardBg, kColCardBorder, true});
+    int clrW = S(64), cpW = S(78), expW = S(86);
+    MoveWindow(g_clearLogBtn, sW - S(12) - clrW, S(10), clrW, S(24), TRUE);
+    MoveWindow(g_copyLogBtn, sW - S(12) - clrW - S(6) - cpW, S(10), cpW, S(24), TRUE);
+    MoveWindow(g_exportLogBtn, sW - S(12) - clrW - S(6) - cpW - S(6) - expW, S(10), expW, S(24), TRUE);
+    MoveWindow(g_logLevelLbl, S(14), S(13), S(64), S(18), TRUE);
+    MoveWindow(g_logLevel, S(82), S(10), S(86), S(90), TRUE);
+    MoveWindow(g_log, S(12), S(42), sW - S(24), std::max(S(100), sH - S(54)), TRUE);
+  }
+
+  // ---- Page 4: Help & Guide ----
+  MoveWindow(g_pageHelp, stageX, stageY, sW, sH, TRUE);
+  {
+    g_visHelp.cards.clear();
+    int topH = S(96);
+    g_visHelp.cards.push_back({{0, 0, sW, topH}, kColCardBg, kColCardBorder, true});
+    MoveWindow(g_helpVerLbl, S(16), S(12), S(200), S(20), TRUE);
+    MoveWindow(g_helpSubLbl, S(16), S(34), sW - S(32), S(18), TRUE);
+    MoveWindow(g_helpShortTitle, S(16), S(56), S(140), S(16), TRUE);
+    MoveWindow(g_helpShortLbl, S(16), S(73), sW - S(32), S(18), TRUE);
+
+    int bodyY = topH + S(12);
+    int bodyH = std::max(S(160), sH - bodyY);
+    g_visHelp.cards.push_back({{0, bodyY, sW, bodyY + bodyH}, kColCardBg, kColCardBorder, true});
+    MoveWindow(g_helpEdit, S(12), bodyY + S(12), sW - S(24), std::max(S(100), bodyH - S(24)), TRUE);
+  }
+
+  RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+}
+
+// ---- Main Window Procedure ----
+HWND mkPageContainer(HWND parent, PageVisualSpec* spec, bool visible) {
+  HWND h = CreateWindowExW(0, L"OpenSynergyPage", L"",
+                           WS_CHILD | WS_CLIPCHILDREN | (visible ? WS_VISIBLE : 0),
+                           0, 0, 100, 100, parent, nullptr, GetModuleHandleW(nullptr), nullptr);
+  SetWindowLongPtrW(h, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(spec));
+  return h;
+}
+
 LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
   switch (msg) {
     case WM_CREATE: {
       g_main.store(hwnd, std::memory_order_release);
       g_msgTaskbarCreated = RegisterWindowMessageW(L"TaskbarCreated");
+      HINSTANCE hInst = GetModuleHandleW(nullptr);
+
       g_tooltip = CreateWindowExW(WS_EX_TOPMOST, TOOLTIPS_CLASSW, nullptr, WS_POPUP | TTS_ALWAYSTIP | TTS_NOPREFIX,
-                                  CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, hwnd, nullptr, GetModuleHandleW(nullptr), nullptr);
+                                  CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, CW_USEDEFAULT, hwnd, nullptr, hInst, nullptr);
       if (g_tooltip) {
         SendMessageW(g_tooltip, TTM_SETMAXTIPWIDTH, 0, S(360));
         SendMessageW(g_tooltip, TTM_SETDELAYTIME, TTDT_AUTOPOP, 15000);
       }
 
-      g_statusGrp = mkGroup(hwnd, tr("连接状态", "Connection Status"));
-      g_status = mkLabel(hwnd, tr("● 未启动（点击「启动共享」开始）", "● Stopped (click Start Sharing)"), g_boldFont);
-      g_infoLine = mkLabel(hwnd, "");
-      g_subInfoLine = mkLabel(hwnd, "", g_smallFont);
-      g_startBtn = mkButton(hwnd, kIdStart, tr("启动共享", "Start Sharing"));
-      g_copyIpBtn = mkButton(hwnd, kIdCopyIp, tr("复制 IP", "Copy IP"), osyn::ui::tooltipCopyIp());
-      g_mainLangCombo = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP | CBS_DROPDOWNLIST,
-                                        0, 0, 104, 110, hwnd, reinterpret_cast<HMENU>(INT_PTR(kIdMainLang)), nullptr, nullptr);
-      applyFont(g_mainLangCombo, g_smallFont);
-      SendMessageW(g_mainLangCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(wTr("跟随系统", "Auto").c_str()));
-      SendMessageW(g_mainLangCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"\u7B80\u4F53\u4E2D\u6587"));
-      SendMessageW(g_mainLangCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"English"));
-      SendMessageW(g_mainLangCombo, CB_SETCURSEL, osyn::i18n::langPrefToIndex(g_cfg.language), 0);
-      addTooltip(hwnd, g_mainLangCombo, osyn::ui::tooltipLanguage());
+      // Sidebar & Header Chrome
+      g_sidebar = CreateWindowExW(0, L"OpenSynergySidebar", L"", WS_CHILD | WS_VISIBLE,
+                                  0, 0, S(208), S(600), hwnd, nullptr, hInst, nullptr);
+      g_pageTitle = mkLabel(hwnd, "", g_titleFont);
+      g_pageSubtitle = mkLabel(hwnd, "", g_smallFont);
+      g_dirtyLbl = mkLabel(hwnd, "", g_smallFont, SS_RIGHT);
+      g_saveBtn = mkButton(hwnd, kIdSave, "");
+      g_startBtn = CreateWindowExW(0, L"OpenSynergyAccentBtn", L"", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                                   0, 0, S(112), S(30), hwnd, reinterpret_cast<HMENU>(INT_PTR(kIdStart)), hInst, nullptr);
 
-      g_approveGrp = mkGroup(hwnd, tr("新设备接入请求", "Incoming Client Request"));
-      g_approveLbl = mkLabel(hwnd, "", g_boldFont);
-      g_approveAllowBtn = mkButton(hwnd, kIdApproveAllow, tr("允许并加入", "Approve & Add"));
-      g_approveRejectBtn = mkButton(hwnd, kIdApproveReject, tr("拒绝", "Reject"));
+      // Contextual Banners
+      g_approveBanner = CreateWindowExW(0, L"OpenSynergyBanner", L"", WS_CHILD | WS_CLIPCHILDREN,
+                                        0, 0, 400, 42, hwnd, nullptr, hInst, nullptr);
+      g_approveLbl = mkLabel(g_approveBanner, "", g_boldFont);
+      g_approveAllowBtn = mkButton(g_approveBanner, kIdApproveAllow, "");
+      g_approveRejectBtn = mkButton(g_approveBanner, kIdApproveReject, "");
 
-      g_clipGrp = mkGroup(hwnd, tr("剪贴板传输", "Clipboard Transfer"));
-      g_clipLbl = mkLabel(hwnd, "", g_smallFont);
-      g_clipActBtn = mkButton(hwnd, kIdClipAct, tr("取消", "Cancel"));
+      g_clipBanner = CreateWindowExW(0, L"OpenSynergyBanner", L"", WS_CHILD | WS_CLIPCHILDREN,
+                                     0, 0, 400, 38, hwnd, nullptr, hInst, nullptr);
+      g_clipLbl = mkLabel(g_clipBanner, "", g_smallFont);
+      g_clipActBtn = mkButton(g_clipBanner, kIdClipAct, "");
 
-      g_logGrp = mkGroup(hwnd, tr("运行日志", "Runtime Logs"));
-      g_logHint = mkLabel(hwnd, tr("连接握手、加密指纹、跨屏切换与剪贴板日志", "Connection, encryption, switching & clipboard logs"), g_smallFont);
-      g_logLevel = CreateWindowExW(0, L"COMBOBOX", L"", WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST,
-                                   0, 0, 72, 90, hwnd, reinterpret_cast<HMENU>(INT_PTR(kIdLogLevel)), nullptr, nullptr);
-      applyFont(g_logLevel, g_smallFont);
+      // Page 0: Overview
+      g_pageOverview = mkPageContainer(hwnd, &g_visOverview, true);
+      g_ovStatusLbl = mkLabel(g_pageOverview, "", g_headingFont);
+      g_ovReturnHostBtn = mkButton(g_pageOverview, kIdReturnHost, "");
+      ShowWindow(g_ovReturnHostBtn, SW_HIDE);
+      g_ovRoleCaption = mkLabel(g_pageOverview, "");
+      g_roleSegment = CreateWindowExW(0, L"OpenSynergySegment", L"", WS_CHILD | WS_VISIBLE,
+                                      0, 0, S(276), S(28), g_pageOverview, reinterpret_cast<HMENU>(INT_PTR(kIdRoleSegment)), hInst, nullptr);
+      g_roleDesc = mkLabel(g_pageOverview, "", g_smallFont);
+
+      g_ovNetTitle = mkLabel(g_pageOverview, "", g_boldFont);
+      g_nameLbl = mkLabel(g_pageOverview, "");
+      g_name = mkEdit(g_pageOverview, kIdName, ""); setCueBanner(g_name, "WinPC");
+      g_portLbl = mkLabel(g_pageOverview, "");
+      g_port = mkEdit(g_pageOverview, kIdPort, "24800");
+      g_ipLbl = mkLabel(g_pageOverview, "");
+      g_ipVal = mkLabel(g_pageOverview, "", g_monoFont);
+      g_copyIpBtn = mkButton(g_pageOverview, kIdCopyIp, "");
+      g_refreshIpBtn = mkButton(g_pageOverview, kIdRefreshIp, "");
+
+      g_ovHostStats = mkLabel(g_pageOverview, "");
+      g_ovHostSec = mkLabel(g_pageOverview, "", g_smallFont);
+      g_ovGoScreensBtn = mkButton(g_pageOverview, kIdOvGoScreens, "");
+      g_ovGoSecBtn = mkButton(g_pageOverview, kIdOvGoSec, "");
+
+      g_serverLbl = mkLabel(g_pageOverview, "");
+      g_serverHost = mkEdit(g_pageOverview, kIdServerHost, "127.0.0.1"); setCueBanner(g_serverHost, "192.168.1.20");
+      g_cliConn = mkLabel(g_pageOverview, "", g_smallFont);
+      g_discLbl = mkLabel(g_pageOverview, "");
+      g_discCombo = mkCombo(g_pageOverview, kIdDiscCombo);
+      g_discScanBtn = mkButton(g_pageOverview, kIdDiscScan, "");
+      g_discUseBtn = mkButton(g_pageOverview, kIdDiscUse, "");
+      g_ovClientSec = mkLabel(g_pageOverview, "", g_smallFont);
+
+      g_ovQuickTitle = mkLabel(g_pageOverview, "", g_boldFont);
+      g_ovClipCheck = mkCheck(g_pageOverview, kIdOvClipCheck, "");
+      g_ovClipSummary = mkLabel(g_pageOverview, "", g_smallFont);
+      g_ovClipMoreBtn = mkButton(g_pageOverview, kIdOvClipMore, "");
+      g_ovLangLbl = mkLabel(g_pageOverview, "");
+      g_ovLangCombo = mkCombo(g_pageOverview, kIdOvLang);
+      g_ovSvcCaption = mkLabel(g_pageOverview, "");
+      g_ovSvcStatus = mkLabel(g_pageOverview, "", g_boldFont);
+      g_ovSvcBtn = mkButton(g_pageOverview, kIdOvSvcBtn, "");
+
+      // Page 1: Screens & Devices
+      g_pageScreens = mkPageContainer(hwnd, &g_visScreens, false);
+      g_clientNoticeLbl = mkLabel(g_pageScreens, "", g_smallFont);
+      g_switchHostQuickBtn = mkButton(g_pageScreens, kIdSwitchHostQuick, "");
+      g_layoutSummary = mkLabel(g_pageScreens, "", g_boldFont);
+      g_quickLbl = mkLabel(g_pageScreens, "", g_smallFont, SS_RIGHT);
+      g_placeLeftBtn = mkButton(g_pageScreens, kIdPlaceLeft, "");
+      g_placeRightBtn = mkButton(g_pageScreens, kIdPlaceRight, "");
+      g_placeTopBtn = mkButton(g_pageScreens, kIdPlaceTop, "");
+      g_placeBottomBtn = mkButton(g_pageScreens, kIdPlaceBottom, "");
+      g_layoutCanvas = CreateWindowExW(0, L"OpenSynergyLayout", L"", WS_CHILD | WS_VISIBLE,
+                                       0, 0, 400, 220, g_pageScreens, nullptr, hInst, nullptr);
+      g_layoutHint = mkLabel(g_pageScreens, "", g_smallFont);
+
+      g_devicesTitle = mkLabel(g_pageScreens, "", g_boldFont);
+      g_newName = mkEdit(g_pageScreens, kIdNewName, "");
+      g_newIp = mkEdit(g_pageScreens, kIdNewIp, "");
+      g_addBtn = mkButton(g_pageScreens, kIdAdd, "");
+      g_removeBtn = mkButton(g_pageScreens, kIdRemove, "");
+
+      g_machList = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
+                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | LVS_REPORT | LVS_SINGLESEL | LVS_SHOWSELALWAYS,
+                                   0, 0, 500, 120, g_pageScreens, reinterpret_cast<HMENU>(INT_PTR(kIdMachList)), nullptr, nullptr);
+      applyFont(g_machList, g_uiFont);
+      ListView_SetExtendedListViewStyle(g_machList, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+      auto addCol = [&](int idx, int w) {
+        LVCOLUMNW col{}; col.mask = LVCF_TEXT | LVCF_WIDTH | LVCF_SUBITEM;
+        col.pszText = const_cast<LPWSTR>(L""); col.cx = S(w); col.iSubItem = idx;
+        ListView_InsertColumn(g_machList, idx, &col);
+      };
+      addCol(0, 130); addCol(1, 135); addCol(2, 125); addCol(3, 145); addCol(4, 100);
+
+      g_machOptTitle = mkLabel(g_pageScreens, "", g_smallFont);
+      g_optSwap = mkCheck(g_pageScreens, kIdOptSwap, "");
+      g_optInvV = mkCheck(g_pageScreens, kIdOptInvV, "");
+      g_optInvH = mkCheck(g_pageScreens, kIdOptInvH, "");
+      g_optScaleLbl = mkLabel(g_pageScreens, "", g_smallFont);
+      g_optScaleCombo = mkCombo(g_pageScreens, kIdOptScale, g_smallFont);
+      const wchar_t* scales[] = {L"0.50x", L"0.75x", L"1.00x", L"1.25x", L"1.50x", L"2.00x"};
+      for (auto* sc : scales) SendMessageW(g_optScaleCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(sc));
+
+      // Page 2: Settings (Tabbed)
+      g_pageSettings = mkPageContainer(hwnd, nullptr, false);
+      g_settingsTabSeg = CreateWindowExW(0, L"OpenSynergySegment", L"", WS_CHILD | WS_VISIBLE,
+                                         0, 0, S(460), S(30), g_pageSettings, reinterpret_cast<HMENU>(INT_PTR(kIdSettingsTabSeg)), hInst, nullptr);
+
+      g_setTabGeneral = mkPageContainer(g_pageSettings, &g_visSetGen, true);
+      g_setStartupTitle = mkLabel(g_setTabGeneral, "", g_boldFont);
+      g_chkAutoStart = mkCheck(g_setTabGeneral, kIdAutoStart, "");
+      g_chkLaunchLogin = mkCheck(g_setTabGeneral, kIdLaunchLogin, "");
+      g_chkCloseTray = mkCheck(g_setTabGeneral, kIdCloseTray, "");
+      g_setLangTitle = mkLabel(g_setTabGeneral, "", g_boldFont);
+      g_cfgLangLbl = mkLabel(g_setTabGeneral, "");
+      g_cfgLangCombo = mkCombo(g_setTabGeneral, kIdCfgLang);
+      g_cfgLangHint = mkLabel(g_setTabGeneral, "", g_smallFont);
+      g_setSvcTitle = mkLabel(g_setTabGeneral, "", g_boldFont);
+      g_chkUseWinSvc = mkCheck(g_setTabGeneral, kIdUseWinSvc, "");
+      g_cfgSvcStatus = mkLabel(g_setTabGeneral, "", g_smallFont);
+      g_cfgSvcBtn = mkButton(g_setTabGeneral, kIdCfgSvc, "", osyn::ui::tooltipLockScreenService());
+      g_cfgSvcUninstBtn = mkButton(g_setTabGeneral, kIdCfgSvcUninst, "");
+
+      g_setTabInput = mkPageContainer(g_pageSettings, &g_visSetInp, false);
+      g_setClipTitle = mkLabel(g_setTabInput, "", g_boldFont);
+      g_clipSync = mkCheck(g_setTabInput, kIdClipSync, "");
+      g_clipMaxLbl = mkLabel(g_setTabInput, "");
+      g_clipMaxEdit = mkEdit(g_setTabInput, kIdClipMax, "100");
+      g_clipTypesLbl = mkLabel(g_setTabInput, "");
+      g_chkClipText = mkCheck(g_setTabInput, kIdClipText, "");
+      g_chkClipImg = mkCheck(g_setTabInput, kIdClipImg, "");
+      g_chkClipFile = mkCheck(g_setTabInput, kIdClipFile, "");
+      g_chkClipLazy = mkCheck(g_setTabInput, kIdClipLazy, "");
+      g_chkDragDrop = mkCheck(g_setTabInput, kIdDragDrop, "");
+      g_setEdgeTitle = mkLabel(g_setTabInput, "", g_boldFont);
+      g_dcLbl = mkLabel(g_setTabInput, "");
+      g_dcEdit = mkEdit(g_setTabInput, kIdDeadCorner, "32");
+      g_delayLbl = mkLabel(g_setTabInput, "");
+      g_delayEdit = mkEdit(g_setTabInput, kIdDelay, "0");
+      g_chkReqMod = mkCheck(g_setTabInput, kIdReqMod, "");
+      g_chkDoubleTap = mkCheck(g_setTabInput, kIdDoubleTap, "");
+      g_setErgoTitle = mkLabel(g_setTabInput, "", g_boldFont);
+      g_chkHotkeys = mkCheck(g_setTabInput, kIdHotkeys, "");
+      g_chkWake = mkCheck(g_setTabInput, kIdWake, "");
+      g_chkCue = mkCheck(g_setTabInput, kIdCue, "");
+
+      g_setTabSecurity = mkPageContainer(g_pageSettings, &g_visSetSec, false);
+      g_setSecTitle = mkLabel(g_setTabSecurity, "", g_boldFont);
+      g_setSecLockHint = mkLabel(g_setTabSecurity, "", g_smallFont);
+      g_chkEncrypt = mkCheck(g_setTabSecurity, kIdEncrypt, "");
+      g_chkReqPair = mkCheck(g_setTabSecurity, kIdReqPair, "");
+      g_pinLbl = mkLabel(g_setTabSecurity, "");
+      g_pinEdit = mkEdit(g_setTabSecurity, kIdPin, "");
+      g_fpCaption = mkLabel(g_setTabSecurity, "");
+      g_fpValue = mkLabel(g_setTabSecurity, "", g_monoFont);
+      g_setAdvTitle = mkLabel(g_setTabSecurity, "", g_boldFont);
+      g_chkDiscovery = mkCheck(g_setTabSecurity, kIdDiscovery, "");
+      g_backendLbl = mkLabel(g_setTabSecurity, "");
+      g_backend = mkCombo(g_setTabSecurity, kIdBackend);
+      g_cfgPathCaption = mkLabel(g_setTabSecurity, "");
+      g_cfgPathValue = mkLabel(g_setTabSecurity, "", g_monoFont);
+
+      // Page 3: Logs
+      g_pageLogs = mkPageContainer(hwnd, &g_visLogs, false);
+      g_logLevelLbl = mkLabel(g_pageLogs, "");
+      g_logLevel = mkCombo(g_pageLogs, kIdLogLevel, g_smallFont);
       SendMessageW(g_logLevel, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Debug"));
       SendMessageW(g_logLevel, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(L"Info"));
       SendMessageW(g_logLevel, CB_SETCURSEL, 1, 0);
-      g_exportLogBtn = mkButton(hwnd, kIdExportLog, tr("导出日志", "Export"));
-      g_copyLogBtn = mkButton(hwnd, kIdCopyLog, tr("复制", "Copy"));
-      g_clearLogBtn = mkButton(hwnd, kIdClearLog, tr("清空", "Clear"));
-      g_log = mkEdit(hwnd, kIdLog, "", ES_MULTILINE | ES_READONLY | WS_VSCROLL | ES_AUTOVSCROLL);
+      g_exportLogBtn = mkButton(g_pageLogs, kIdExportLog, "");
+      g_copyLogBtn = mkButton(g_pageLogs, kIdCopyLog, "");
+      g_clearLogBtn = mkButton(g_pageLogs, kIdClearLog, "");
+      g_log = mkEdit(g_pageLogs, kIdLog, "", ES_MULTILINE | ES_READONLY | WS_VSCROLL | ES_AUTOVSCROLL);
       applyFont(g_log, g_monoFont ? g_monoFont : g_uiFont);
       SendMessageW(g_log, EM_SETLIMITTEXT, 0, 0);
 
+      // Page 4: Help
+      g_pageHelp = mkPageContainer(hwnd, &g_visHelp, false);
+      g_helpVerLbl = mkLabel(g_pageHelp, "OpenSynergy 0.0.5", g_headingFont);
+      g_helpSubLbl = mkLabel(g_pageHelp, "", g_smallFont);
+      g_helpShortTitle = mkLabel(g_pageHelp, "", g_boldFont);
+      g_helpShortLbl = mkLabel(g_pageHelp, "", g_smallFont);
+      g_helpEdit = CreateWindowExW(0, L"EDIT", L"",
+                                   WS_CHILD | WS_VISIBLE | ES_MULTILINE | ES_READONLY | WS_VSCROLL | ES_AUTOVSCROLL,
+                                   0, 0, 620, 360, g_pageHelp, nullptr, nullptr, nullptr);
+      applyFont(g_helpEdit, g_uiFont);
+
       updateTrayIcon(hwnd);
+      applyLocalizedTexts();
+      selectSettingsTab(SettingsTab::General);
+      selectPage(NavPage::Overview);
       refreshLanIps(false);
-      refreshAllViews();
-      relayoutMain(hwnd);
       SetTimer(hwnd, kTimerStatus, 500, nullptr);
       return 0;
     }
-    case WM_GETMINMAXINFO: { auto* mm = reinterpret_cast<MINMAXINFO*>(lParam); mm->ptMinTrackSize.x = S(680); mm->ptMinTrackSize.y = S(440); return 0; }
-    case WM_SIZE: if (wParam != SIZE_MINIMIZED) relayoutMain(hwnd); return 0;
+    case WM_ERASEBKGND: return 1;
+    case WM_PAINT: {
+      PAINTSTRUCT ps{};
+      HDC dc = BeginPaint(hwnd, &ps);
+      RECT rc{}; GetClientRect(hwnd, &rc);
+      int sideW = S(208), headerH = S(64);
+      // Right content background
+      RECT bodyRc = {sideW, headerH, rc.right, rc.bottom};
+      FillRect(dc, &bodyRc, g_surfaceBrush);
+      // Top white header bar
+      RECT hdrRc = {sideW, 0, rc.right, headerH};
+      FillRect(dc, &hdrRc, g_cardBrush);
+      // 1px bottom divider under header
+      RECT divRc = {sideW, headerH, rc.right, headerH + 1};
+      HBRUSH db = CreateSolidBrush(kColDivider);
+      FillRect(dc, &divRc, db); DeleteObject(db);
+      EndPaint(hwnd, &ps);
+      return 0;
+    }
     case WM_CTLCOLORSTATIC: {
       HDC hdc = reinterpret_cast<HDC>(wParam);
       HWND ctrl = reinterpret_cast<HWND>(lParam);
-      SetBkMode(hdc, OPAQUE); SetBkColor(hdc, GetSysColor(COLOR_BTNFACE));
-      if (ctrl == g_status) SetTextColor(hdc, g_statusColor);
-      else if (ctrl == g_subInfoLine || ctrl == g_logHint) SetTextColor(hdc, RGB(88, 96, 106));
-      else if (ctrl == g_approveLbl) SetTextColor(hdc, RGB(22, 96, 178));
-      else SetTextColor(hdc, GetSysColor(COLOR_WINDOWTEXT));
-      return reinterpret_cast<LRESULT>(GetSysColorBrush(COLOR_BTNFACE));
+      SetBkMode(hdc, OPAQUE);
+      SetBkColor(hdc, kColCardBg);
+      if (ctrl == g_dirtyLbl) SetTextColor(hdc, kColWarn);
+      else if (ctrl == g_pageSubtitle) SetTextColor(hdc, kColTextSecondary);
+      else SetTextColor(hdc, kColTextPrimary);
+      return reinterpret_cast<LRESULT>(g_cardBrush);
     }
+    case WM_GETMINMAXINFO: {
+      auto* mm = reinterpret_cast<MINMAXINFO*>(lParam);
+      mm->ptMinTrackSize.x = S(840);
+      mm->ptMinTrackSize.y = S(560);
+      return 0;
+    }
+    case WM_SIZE: if (wParam != SIZE_MINIMIZED) relayoutMain(hwnd); return 0;
     case kMsgTray: {
       if (lParam == WM_LBUTTONDBLCLK) {
         ShowWindow(hwnd, SW_SHOW); ShowWindow(hwnd, SW_RESTORE); SetForegroundWindow(hwnd);
+        syncDiscoveryBrowserState();
       } else if (lParam == WM_RBUTTONUP || lParam == WM_CONTEXTMENU) {
         showTrayMenu(hwnd);
       }
       return 0;
     }
     case WM_TIMER:
-      if (g_cfgWin && IsWindow(g_cfgWin) && IsWindowVisible(g_cfgWin)) refreshDiscoveredCombo();
+      if (g_activePage == NavPage::Overview && g_cfg.role == osyn::Role::Client && IsWindowVisible(hwnd)) {
+        refreshDiscoveredCombo();
+      }
       if (g_engine) {
         if (g_cfg.role == osyn::Role::Server && !g_dragSession.active()) {
           auto snap = g_engine->screensSnapshot();
@@ -2506,7 +3102,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
                   snap[i].x != g_cfg.screens[i].x || snap[i].y != g_cfg.screens[i].y ||
                   snap[i].monitors.size() != g_cfg.screens[i].monitors.size()) {
                 g_cfg.screens = snap;
-                refreshMachinesList(); updateLayoutWindowState();
+                updateScreensAndDevicesState();
                 break;
               }
             }
@@ -2517,43 +3113,227 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         refreshServiceStatus(false);
       }
       return 0;
+    case WM_NOTIFY: {
+      auto* hdr = reinterpret_cast<NMHDR*>(lParam);
+      if (hdr && hdr->idFrom == kIdMachList && hdr->code == LVN_ITEMCHANGED && !g_syncingUI) {
+        auto* lv = reinterpret_cast<NMLISTVIEW*>(lParam);
+        if (lv->uChanged & LVIF_STATE) {
+          if (lv->uNewState & LVIS_SELECTED) {
+            g_selectedIndex = lv->iItem;
+            updateScreensAndDevicesState();
+          } else if ((lv->uOldState & LVIS_SELECTED) && ListView_GetNextItem(g_machList, -1, LVNI_SELECTED) < 0) {
+            g_selectedIndex = -1;
+            updateScreensAndDevicesState();
+          }
+        }
+      }
+      return 0;
+    }
     case WM_COMMAND: {
       int id = LOWORD(wParam), code = HIWORD(wParam);
+      if (g_syncingUI) return 0;
       switch (id) {
-        case kIdShowMain: ShowWindow(hwnd, SW_SHOW); ShowWindow(hwnd, SW_RESTORE); SetForegroundWindow(hwnd); break;
+        case kIdShowMain:
+          ShowWindow(hwnd, SW_SHOW); ShowWindow(hwnd, SW_RESTORE); SetForegroundWindow(hwnd);
+          syncDiscoveryBrowserState();
+          break;
         case kIdStart: startStop(); break;
         case kIdReturnHost: if (g_engine && g_cfg.role == osyn::Role::Server) g_engine->returnToHost(); break;
-        case kIdSvc: toggleLockScreenService(hwnd); break;
-        case kIdSvcUninst: uninstallLockScreenService(hwnd); break;
+        case kIdSvc: case kIdOvSvcBtn: case kIdCfgSvc: toggleLockScreenService(hwnd); break;
+        case kIdSvcUninst: case kIdCfgSvcUninst: uninstallLockScreenService(hwnd); break;
         case kIdSave: saveConfigWithLog(); break;
         case kIdExit: g_quitting = true; DestroyWindow(hwnd); break;
-        case kIdMenuSettings: showConfigWindow(false, g_cfg.role); break;
-        case kIdMenuServerCfg: showConfigWindow(true, osyn::Role::Server); break;
-        case kIdMenuClientCfg: showConfigWindow(true, osyn::Role::Client); break;
+
+        // Navigation
+        case kIdNavOverview: ShowWindow(hwnd, SW_SHOW); ShowWindow(hwnd, SW_RESTORE); selectPage(NavPage::Overview); break;
+        case kIdNavScreens: case kIdOvGoScreens: ShowWindow(hwnd, SW_SHOW); ShowWindow(hwnd, SW_RESTORE); selectPage(NavPage::Screens); break;
+        case kIdNavSettings: ShowWindow(hwnd, SW_SHOW); ShowWindow(hwnd, SW_RESTORE); selectPage(NavPage::Settings); break;
+        case kIdOvClipMore: selectPage(NavPage::Settings); selectSettingsTab(SettingsTab::InputClipboard); break;
+        case kIdOvGoSec: selectPage(NavPage::Settings); selectSettingsTab(SettingsTab::SecurityNetwork); break;
+        case kIdNavLogs: ShowWindow(hwnd, SW_SHOW); ShowWindow(hwnd, SW_RESTORE); selectPage(NavPage::Logs); break;
+        case kIdNavHelp: case kIdHelp: ShowWindow(hwnd, SW_SHOW); ShowWindow(hwnd, SW_RESTORE); selectPage(NavPage::Help); break;
+
+        case kIdSettingsTabSeg:
+          selectSettingsTab(SettingsTab(segGetSelected(g_settingsTabSeg)));
+          break;
+        case kIdRoleSegment:
+          if (!isSharingActive()) {
+            g_cfg.role = (segGetSelected(g_roleSegment) == 1) ? osyn::Role::Client : osyn::Role::Server;
+            markConfigDirty(true);
+            refreshAllViews();
+            relayoutMain(hwnd);
+          }
+          break;
+        case kIdRoleHost: case kIdSwitchHostQuick:
+          if (!isSharingActive()) {
+            g_cfg.role = osyn::Role::Server;
+            markConfigDirty(true);
+            refreshAllViews();
+            relayoutMain(hwnd);
+          }
+          break;
+        case kIdRoleClient:
+          if (!isSharingActive()) {
+            g_cfg.role = osyn::Role::Client;
+            markConfigDirty(true);
+            refreshAllViews();
+            relayoutMain(hwnd);
+          }
+          break;
+
+        // Clipboard toggles
         case kIdMenuClipSync:
           g_cfg.clipboardSync = !g_cfg.clipboardSync;
           if (g_engine) g_engine->setClipboardSyncLive(g_cfg.clipboardSync);
+          markConfigDirty(true);
           refreshAllViews();
           break;
-        case kIdCopyIp: if (!g_primaryLanIp.empty()) { copyTextToClipboard(hwnd, utf8ToWide(g_primaryLanIp)); appendLog(std::string(tr("已复制 IP：", "Copied IP: ")) + g_primaryLanIp); } break;
+        case kIdOvClipCheck:
+          if (code == BN_CLICKED) {
+            g_cfg.clipboardSync = (SendMessageW(g_ovClipCheck, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            if (g_engine) g_engine->setClipboardSyncLive(g_cfg.clipboardSync);
+            markConfigDirty(true);
+            refreshAllViews();
+          }
+          break;
+        case kIdClipSync:
+          if (code == BN_CLICKED) {
+            g_cfg.clipboardSync = (SendMessageW(g_clipSync, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            if (g_engine) g_engine->setClipboardSyncLive(g_cfg.clipboardSync);
+            markConfigDirty(true);
+            refreshAllViews();
+          }
+          break;
+
+        // Network & Discovery
+        case kIdCopyIp:
+          if (!g_primaryLanIp.empty()) {
+            copyTextToClipboard(hwnd, utf8ToWide(g_primaryLanIp));
+            appendLog(std::string(tr("已复制局域网 IP：", "Copied LAN IP: ")) + g_primaryLanIp);
+          }
+          break;
         case kIdRefreshIp: refreshLanIps(true); break;
+        case kIdMenuScanLan:
+          ShowWindow(hwnd, SW_SHOW); ShowWindow(hwnd, SW_RESTORE);
+          selectPage(NavPage::Overview);
+          // fallthrough to scan
+        case kIdDiscScan:
+          if (g_engine) g_engine->refreshDiscovery();
+          else { g_uiDiscovery.startClientBrowser(g_cfg.discoveryPort); g_uiDiscovery.sendProbeNow(); }
+          refreshDiscoveredCombo();
+          break;
+        case kIdDiscUse:
+          if (!isSharingActive()) {
+            int sel = int(SendMessageW(g_discCombo, CB_GETCURSEL, 0, 0));
+            if (sel >= 0 && sel < int(g_cachedDiscovered.size())) {
+              const auto& s = g_cachedDiscovered[size_t(sel)];
+              g_cfg.serverHost = s.ip; g_cfg.serverPort = s.tcpPort; g_cfg.port = s.tcpPort;
+              g_cfg.encryptionEnabled = s.encrypted;
+              markConfigDirty(true);
+              refreshAllViews();
+            }
+          }
+          break;
+
+        // Language
         case kIdLangAuto: setLanguagePreference("auto"); break;
         case kIdLangZh: setLanguagePreference("zh"); break;
         case kIdLangEn: setLanguagePreference("en"); break;
-        case kIdMainLang:
-          if (!g_syncingUI && code == CBN_SELCHANGE) {
-            int sel = int(SendMessageW(g_mainLangCombo, CB_GETCURSEL, 0, 0));
-            setLanguagePreference(osyn::i18n::langPrefFromIndex(sel));
+        case kIdOvLang:
+          if (code == CBN_SELCHANGE) setLanguagePreference(osyn::i18n::langPrefFromIndex(int(SendMessageW(g_ovLangCombo, CB_GETCURSEL, 0, 0))));
+          break;
+        case kIdCfgLang:
+          if (code == CBN_SELCHANGE) setLanguagePreference(osyn::i18n::langPrefFromIndex(int(SendMessageW(g_cfgLangCombo, CB_GETCURSEL, 0, 0))));
+          break;
+
+        // Screens & Devices
+        case kIdPlaceLeft: placeSelected(osyn::Direction::Left); break;
+        case kIdPlaceRight: placeSelected(osyn::Direction::Right); break;
+        case kIdPlaceTop: placeSelected(osyn::Direction::Up); break;
+        case kIdPlaceBottom: placeSelected(osyn::Direction::Down); break;
+        case kIdAdd: {
+          sanitizeConfigBeforeSaveOrStart();
+          bool updated = false; std::string err;
+          std::string nm = getTextUtf8(g_newName);
+          int idx = osyn::ui::addOrUpdateClientScreen(g_cfg, nm, getTextUtf8(g_newIp), updated, err);
+          if (idx < 0) {
+            appendLog(err);
+            MessageBoxW(hwnd, utf8ToWide(err).c_str(), wTr("无法添加被控机", "Cannot Add Client").c_str(), MB_OK | MB_ICONINFORMATION);
+            break;
+          }
+          g_dragSession.reset();
+          g_selectedIndex = idx;
+          if (!updated) { setTextW(g_newName, L""); setTextW(g_newIp, L""); }
+          if (g_engine && g_cfg.role == osyn::Role::Server) g_engine->updateScreens(g_cfg.screens);
+          markConfigDirty(true);
+          updateScreensAndDevicesState();
+          appendLog(std::string(updated ? tr("已更新被控机：", "Updated client: ") : tr("已添加被控机：", "Added client: ")) + nm);
+          break;
+        }
+        case kIdRemove: {
+          int sel = ListView_GetNextItem(g_machList, -1, LVNI_SELECTED);
+          if (sel < 0) sel = g_selectedIndex;
+          std::string removed, err;
+          if (!osyn::ui::removeClientScreen(g_cfg, sel, removed, err)) { appendLog(err); break; }
+          g_dragSession.reset();
+          g_selectedIndex = -1;
+          if (g_engine && g_cfg.role == osyn::Role::Server) g_engine->updateScreens(g_cfg.screens);
+          markConfigDirty(true);
+          updateScreensAndDevicesState();
+          appendLog(std::string(tr("已移除被控机：", "Removed client: ")) + removed);
+          break;
+        }
+        case kIdOptSwap: case kIdOptInvV: case kIdOptInvH:
+          if (code == BN_CLICKED && g_selectedIndex >= 0 && g_selectedIndex < int(g_cfg.screens.size()) &&
+              !g_cfg.screens[size_t(g_selectedIndex)].isHost) {
+            auto& s = g_cfg.screens[size_t(g_selectedIndex)];
+            s.swapCmdCtrl = (SendMessageW(g_optSwap, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            s.invertScrollV = (SendMessageW(g_optInvV, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            s.invertScrollH = (SendMessageW(g_optInvH, BM_GETCHECK, 0, 0) == BST_CHECKED);
+            if (g_engine && g_cfg.role == osyn::Role::Server) g_engine->updateScreens(g_cfg.screens);
+            markConfigDirty(true);
+            updateScreensAndDevicesState();
           }
           break;
-        case kIdMenuLayout: showLayoutWindow(); break;
-        case kIdMenuMachines: showMachinesWindow(); break;
-        case kIdHelp: showHelpWindow(); break;
-        case kIdAbout:
-          MessageBoxW(hwnd, utf8ToWide(std::string("OpenSynergy 0.0.4\n") + osyn::ui::appSubtitle() +
-                                       "\n\n" + tr("配置文件：", "Config: ") + g_configPathUtf8).c_str(),
-                      L"OpenSynergy", MB_OK | MB_ICONINFORMATION);
+        case kIdOptScale:
+          if (code == CBN_SELCHANGE && g_selectedIndex >= 0 && g_selectedIndex < int(g_cfg.screens.size()) &&
+              !g_cfg.screens[size_t(g_selectedIndex)].isHost) {
+            int idx = int(SendMessageW(g_optScaleCombo, CB_GETCURSEL, 0, 0));
+            g_cfg.screens[size_t(g_selectedIndex)].mouseScale = osyn::ui::mouseScaleFromPresetIndex(idx);
+            if (g_engine && g_cfg.role == osyn::Role::Server) g_engine->updateScreens(g_cfg.screens);
+            markConfigDirty(true);
+            updateScreensAndDevicesState();
+          }
           break;
+
+        // Settings checkboxes & inputs
+        case kIdEncrypt: case kIdReqPair: case kIdDiscovery:
+        case kIdClipText: case kIdClipImg: case kIdClipFile: case kIdClipLazy:
+        case kIdReqMod: case kIdDoubleTap: case kIdHotkeys: case kIdDragDrop:
+        case kIdWake: case kIdCue: case kIdAutoStart: case kIdLaunchLogin:
+        case kIdCloseTray: case kIdUseWinSvc:
+          if (code == BN_CLICKED) {
+            applyFormToModel();
+            markConfigDirty(true);
+            refreshAllViews();
+          }
+          break;
+        case kIdBackend:
+          if (code == CBN_SELCHANGE) {
+            applyFormToModel();
+            markConfigDirty(true);
+            refreshAllViews();
+          }
+          break;
+        case kIdName: case kIdPort: case kIdServerHost: case kIdPin:
+        case kIdClipMax: case kIdDeadCorner: case kIdDelay:
+          if (code == EN_CHANGE) {
+            applyFormToModel();
+            markConfigDirty(true);
+          }
+          break;
+
+        // Banners
         case kIdApproveAllow:
           if (g_engine && !g_pendingApproveName.empty()) {
             if (g_engine->approvePendingClient(g_pendingApproveName, true, g_pendingApproveFp)) {
@@ -2578,6 +3358,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
             else g_engine->pullPendingClipboard();
           }
           break;
+
+        // Logs & About
         case kIdLogLevel:
           if (code == CBN_SELCHANGE) {
             int sel = int(SendMessageW(g_logLevel, CB_GETCURSEL, 0, 0));
@@ -2595,6 +3377,11 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           break;
         }
         case kIdClearLog: SetWindowTextW(g_log, L""); break;
+        case kIdAbout:
+          MessageBoxW(hwnd, utf8ToWide(std::string("OpenSynergy 0.0.5\n") + osyn::ui::appSubtitle() +
+                                       "\n\n" + tr("配置文件：", "Config: ") + g_configPathUtf8).c_str(),
+                      L"OpenSynergy", MB_OK | MB_ICONINFORMATION);
+          break;
         default: break;
       }
       return 0;
@@ -2603,8 +3390,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       std::wstring* line = reinterpret_cast<std::wstring*>(wParam);
       if (line && g_log) {
         int len = int(SendMessageW(g_log, WM_GETTEXTLENGTH, 0, 0));
-        if (len > 100000) {
-          SendMessageW(g_log, EM_SETSEL, 0, 20000);
+        if (len > 120000) {
+          SendMessageW(g_log, EM_SETSEL, 0, 24000);
           SendMessageW(g_log, EM_REPLACESEL, FALSE, reinterpret_cast<LPARAM>(L""));
           len = int(SendMessageW(g_log, WM_GETTEXTLENGTH, 0, 0));
         }
@@ -2627,6 +3414,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     }
     case WM_CLOSE:
       if (g_cfg.closeToTray && !g_quitting) {
+        if (g_dragSession.active()) g_dragSession.cancel(g_cfg.screens);
+        g_uiDiscovery.stop();
         ShowWindow(hwnd, SW_HIDE);
         return 0;
       }
@@ -2638,11 +3427,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g_uiDiscovery.stop();
       osyn::Logger::instance().setSink(nullptr);
       if (g_engine) { g_engine->stop(); delete g_engine; g_engine = nullptr; }
-      if (g_cfgWin && IsWindow(g_cfgWin)) DestroyWindow(g_cfgWin);
-      if (g_layoutWin && IsWindow(g_layoutWin)) DestroyWindow(g_layoutWin);
-      if (g_machinesWin && IsWindow(g_machinesWin)) DestroyWindow(g_machinesWin);
-      if (g_helpWin && IsWindow(g_helpWin)) DestroyWindow(g_helpWin);
-      g_log = nullptr; g_main.store(nullptr, std::memory_order_release);
+      g_log = nullptr;
+      g_main.store(nullptr, std::memory_order_release);
       PostQuitMessage(0);
       return 0;
     default:
@@ -2654,6 +3440,30 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       break;
   }
   return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void registerCustomClasses(HINSTANCE hInst) {
+  auto reg = [&](const wchar_t* cls, WNDPROC proc, HCURSOR cur, HICON ic = nullptr, HICON icSm = nullptr) {
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.style = CS_HREDRAW | CS_VREDRAW;
+    wc.lpfnWndProc = proc;
+    wc.hInstance = hInst;
+    wc.lpszClassName = cls;
+    wc.hIcon = ic;
+    wc.hIconSm = icSm;
+    wc.hCursor = cur;
+    RegisterClassExW(&wc);
+  };
+  HCURSOR arrow = LoadCursorW(nullptr, IDC_ARROW);
+  HCURSOR hand = LoadCursorW(nullptr, IDC_HAND);
+  reg(L"OpenSynergyMain", mainProc, arrow, g_appIcon, g_appIconSmall ? g_appIconSmall : g_appIcon);
+  reg(L"OpenSynergySidebar", sidebarProc, hand);
+  reg(L"OpenSynergySegment", segmentProc, hand);
+  reg(L"OpenSynergyAccentBtn", accentBtnProc, hand);
+  reg(L"OpenSynergyPage", pageContainerProc, arrow);
+  reg(L"OpenSynergyBanner", bannerProc, arrow);
+  reg(L"OpenSynergyLayout", layoutCanvasProc, arrow);
 }
 
 }  // namespace
@@ -2680,17 +3490,31 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
                                                  GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR | LR_SHARED));
   if (!g_appIconSmall) g_appIconSmall = g_appIcon;
 
+  g_surfaceBrush = CreateSolidBrush(kColSurfaceBg);
+  g_cardBrush = CreateSolidBrush(kColCardBg);
+  g_bannerBlueBrush = CreateSolidBrush(kColBannerBlueBg);
+  g_bannerGrnBrush = CreateSolidBrush(kColBannerGrnBg);
+
   NONCLIENTMETRICSW ncm{}; ncm.cbSize = sizeof(ncm);
   if (SystemParametersInfoW(SPI_GETNONCLIENTMETRICS, sizeof(ncm), &ncm, 0)) {
-    g_uiFont = CreateFontIndirectW(&ncm.lfMessageFont);
-    LOGFONTW boldLf = ncm.lfMessageFont; boldLf.lfWeight = FW_SEMIBOLD;
+    LOGFONTW baseLf = ncm.lfMessageFont;
+    baseLf.lfHeight = -S(13);
+    baseLf.lfQuality = CLEARTYPE_QUALITY;
+    g_uiFont = CreateFontIndirectW(&baseLf);
+    LOGFONTW boldLf = baseLf; boldLf.lfWeight = FW_SEMIBOLD;
     g_boldFont = CreateFontIndirectW(&boldLf);
-    LOGFONTW smallLf = ncm.lfMessageFont;
-    if (smallLf.lfHeight < 0) smallLf.lfHeight = std::min<LONG>(-S(11), smallLf.lfHeight + 1);
+    LOGFONTW headLf = baseLf; headLf.lfHeight = -S(14); headLf.lfWeight = FW_SEMIBOLD;
+    g_headingFont = CreateFontIndirectW(&headLf);
+    LOGFONTW titleLf = baseLf; titleLf.lfHeight = -S(19); titleLf.lfWeight = FW_BOLD;
+    g_titleFont = CreateFontIndirectW(&titleLf);
+    LOGFONTW smallLf = baseLf; smallLf.lfHeight = -S(12);
     g_smallFont = CreateFontIndirectW(&smallLf);
   }
-  if (!g_uiFont) g_uiFont = reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+  HFONT defFont = reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
+  if (!g_uiFont) g_uiFont = defFont;
   if (!g_boldFont) g_boldFont = g_uiFont;
+  if (!g_headingFont) g_headingFont = g_boldFont;
+  if (!g_titleFont) g_titleFont = g_headingFont;
   if (!g_smallFont) g_smallFont = g_uiFont;
   g_monoFont = CreateFontW(-S(12), 0, 0, 0, FW_NORMAL, FALSE, FALSE, FALSE,
                            DEFAULT_CHARSET, OUT_DEFAULT_PRECIS, CLIP_DEFAULT_PRECIS,
@@ -2718,42 +3542,62 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
     }
   }
 
-  WNDCLASSEXW wc{};
-  wc.cbSize = sizeof(wc); wc.style = CS_HREDRAW | CS_VREDRAW;
-  wc.lpfnWndProc = mainProc; wc.hInstance = hInstance;
-  wc.lpszClassName = L"OpenSynergyMain";
-  wc.hIcon = g_appIcon; wc.hIconSm = g_appIconSmall ? g_appIconSmall : g_appIcon;
-  wc.hbrBackground = reinterpret_cast<HBRUSH>(COLOR_BTNFACE + 1);
-  wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
-  if (!RegisterClassExW(&wc)) return 1;
+  registerCustomClasses(hInstance);
 
   g_menuBar = buildMainMenu();
-  HWND mainHwnd = CreateWindowExW(0, L"OpenSynergyMain", wTr("OpenSynergy — 跨系统键鼠共享", "OpenSynergy — Cross-Platform Software KVM").c_str(),
-                                  WS_OVERLAPPEDWINDOW, CW_USEDEFAULT, CW_USEDEFAULT, S(820), S(560),
+  HWND mainHwnd = CreateWindowExW(0, L"OpenSynergyMain", L"OpenSynergy",
+                                  WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN,
+                                  CW_USEDEFAULT, CW_USEDEFAULT, S(960), S(640),
                                   nullptr, g_menuBar, hInstance, nullptr);
   g_main.store(mainHwnd, std::memory_order_release);
   if (!mainHwnd) return 1;
+
+  // Cross-platform keyboard shortcuts (matching macOS Cmd+1..5 / Cmd+, / Cmd+R / Cmd+S / Cmd+E / F1)
+  ACCEL accels[] = {
+    {FCONTROL | FVIRTKEY, '1', kIdNavOverview},
+    {FCONTROL | FVIRTKEY, '2', kIdNavScreens},
+    {FCONTROL | FVIRTKEY, '3', kIdNavSettings},
+    {FCONTROL | FVIRTKEY, '4', kIdNavLogs},
+    {FCONTROL | FVIRTKEY, '5', kIdNavHelp},
+    {FCONTROL | FVIRTKEY, VK_OEM_COMMA, kIdNavSettings},
+    {FCONTROL | FVIRTKEY, 'R', kIdStart},
+    {FCONTROL | FSHIFT | FVIRTKEY, 'H', kIdReturnHost},
+    {FCONTROL | FVIRTKEY, 'S', kIdSave},
+    {FCONTROL | FVIRTKEY, 'E', kIdExportLog},
+    {FVIRTKEY, VK_F1, kIdHelp},
+  };
+  HACCEL hAccel = CreateAcceleratorTableW(accels, int(sizeof(accels) / sizeof(accels[0])));
 
   osyn::Logger::instance().setSink([](const std::string& line) { appendLog(line); });
   refreshServiceStatus(true);
   ShowWindow(mainHwnd, nCmdShow);
   UpdateWindow(mainHwnd);
 
-  appendLog(std::string(tr("OpenSynergy 0.0.4 已就绪。配置文件：", "OpenSynergy 0.0.4 ready. Config: ")) + g_configPathUtf8);
+  appendLog(std::string(tr("OpenSynergy 0.0.5 已就绪。配置文件：", "OpenSynergy 0.0.5 ready. Config: ")) + g_configPathUtf8);
   if (g_cfg.autoStartSharing && osyn::queryWindowsServiceState() != osyn::ServiceState::Running) {
     startStop();
   }
 
   MSG msg{};
   while (GetMessageW(&msg, nullptr, 0, 0) > 0) {
-    TranslateMessage(&msg);
-    DispatchMessageW(&msg);
+    if (!hAccel || !TranslateAcceleratorW(mainHwnd, hAccel, &msg)) {
+      TranslateMessage(&msg);
+      DispatchMessageW(&msg);
+    }
   }
-  HFONT defFont = reinterpret_cast<HFONT>(GetStockObject(DEFAULT_GUI_FONT));
-  if (g_monoFont) DeleteObject(g_monoFont);
-  if (g_boldFont && g_boldFont != g_uiFont && g_boldFont != defFont) DeleteObject(g_boldFont);
-  if (g_smallFont && g_smallFont != g_uiFont && g_smallFont != defFont) DeleteObject(g_smallFont);
-  if (g_uiFont && g_uiFont != defFont) DeleteObject(g_uiFont);
+
+  if (hAccel) DestroyAcceleratorTable(hAccel);
+  auto delFont = [&](HFONT f) { if (f && f != defFont) DeleteObject(f); };
+  delFont(g_monoFont);
+  if (g_titleFont != g_headingFont) delFont(g_titleFont);
+  if (g_headingFont != g_boldFont) delFont(g_headingFont);
+  if (g_boldFont != g_uiFont) delFont(g_boldFont);
+  if (g_smallFont != g_uiFont) delFont(g_smallFont);
+  delFont(g_uiFont);
+  if (g_surfaceBrush) DeleteObject(g_surfaceBrush);
+  if (g_cardBrush) DeleteObject(g_cardBrush);
+  if (g_bannerBlueBrush) DeleteObject(g_bannerBlueBrush);
+  if (g_bannerGrnBrush) DeleteObject(g_bannerGrnBrush);
   if (comInitialized) CoUninitialize();
   return 0;
 }

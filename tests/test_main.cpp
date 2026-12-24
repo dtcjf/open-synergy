@@ -1018,6 +1018,59 @@ void testGuiModelI18nAndLogger() {
   CHECK(osyn::ui::removeClientScreen(cfg, 1, removed, err) && removed == "WinBox" && cfg.screens.size() == 1,
         "GuiModel removes client screen");
 
+  // Unified navigation schema & shared UI formatters (macOS & Windows parity)
+  {
+    osyn::i18n::setLangFromConfig("zh-CN");
+    bool navNonEmpty = true;
+    for (int i = 0; i < osyn::ui::kNavPageCount; ++i) {
+      auto p = osyn::ui::NavPage(i);
+      if (!*osyn::ui::navPageLabel(p) || !*osyn::ui::navPageTitle(p) || !*osyn::ui::navPageSubtitle(p)) {
+        navNonEmpty = false;
+      }
+    }
+    CHECK(navNonEmpty, "navPageLabel/Title/Subtitle populated in Chinese");
+    std::string zhOverview = osyn::ui::navPageLabel(osyn::ui::NavPage::Overview);
+    std::string zhTabGen = osyn::ui::settingsTabLabel(osyn::ui::SettingsTab::General);
+
+    osyn::i18n::setLangFromConfig("en-US");
+    std::string enOverview = osyn::ui::navPageLabel(osyn::ui::NavPage::Overview);
+    std::string enTabGen = osyn::ui::settingsTabLabel(osyn::ui::SettingsTab::General);
+    CHECK(enOverview != zhOverview && enTabGen != zhTabGen, "navigation & settings tab labels localize");
+
+    CHECK(osyn::ui::mouseScaleToPresetIndex(0.5) == 0 && osyn::ui::mouseScaleFromPresetIndex(0) == 0.5, "scale preset 0.5x");
+    CHECK(osyn::ui::mouseScaleToPresetIndex(1.0) == 2 && osyn::ui::mouseScaleFromPresetIndex(2) == 1.0, "scale preset 1.0x");
+    CHECK(osyn::ui::mouseScaleToPresetIndex(1.26) == 3 && osyn::ui::mouseScaleFromPresetIndex(3) == 1.25, "scale preset nearest 1.25x");
+    CHECK(osyn::ui::mouseScaleFromPresetIndex(99) == 1.0, "out-of-range scale preset defaults to 1.0x");
+
+    osyn::ScreenRect cliSc = makeScreen("WinPC", 1920, 0, 1920, 1080, "192.168.1.50", 24800, false);
+    cliSc.swapCmdCtrl = true;
+    cliSc.invertScrollV = true;
+    cliSc.mouseScale = 1.5;
+    std::string optSum = osyn::ui::formatClientOptionsSummary(cliSc);
+    CHECK(optSum.find("Ctrl") != std::string::npos && optSum.find("InvV") != std::string::npos &&
+          optSum.find("1.50x") != std::string::npos, "formatClientOptionsSummary formats active options");
+    CHECK(osyn::ui::formatClientOptionsSummary(makeScreen("Host", 0, 0, 1920, 1080, "", 24800, true)) == "-",
+          "formatClientOptionsSummary returns '-' for host");
+
+    osyn::AppConfig fCfg = osyn::defaultConfig();
+    fCfg.clipboardSync = true; fCfg.clipboardMaxMB = 128; fCfg.clipLazy = true;
+    std::string clipSum = osyn::ui::formatClipboardSummary(fCfg);
+    CHECK(clipSum.find("128 MB") != std::string::npos && clipSum.find("Lazy") != std::string::npos,
+          "formatClipboardSummary includes size & lazy tag");
+    std::string secSum = osyn::ui::formatSecuritySummary(fCfg, "AA:BB:CC:DD", "123456");
+    CHECK(secSum.find("AA:BB:CC:DD") != std::string::npos, "formatSecuritySummary includes fingerprint");
+
+    osyn::DiscoveredServer ds;
+    ds.name = "MacHost"; ds.ip = "192.168.1.10"; ds.tcpPort = 24800; ds.encrypted = true; ds.requirePairing = true;
+    CHECK(osyn::ui::formatDiscoveredServerLabel(ds) == "MacHost (192.168.1.10:24800) [PIN]",
+          "formatDiscoveredServerLabel formats name/endpoint/PIN badge");
+
+    std::string scSum = osyn::ui::formatScreensSummary(2, 1, "WinPC", true, "MacHost");
+    CHECK(scSum.find("2 screens") != std::string::npos && scSum.find("WinPC") != std::string::npos,
+          "formatScreensSummary formats active screen count");
+    CHECK(!osyn::ui::localizedShortcutsGuide().empty(), "localizedShortcutsGuide non-empty");
+  }
+
   fs::path logFile = g_testTempDir / "test-log-export.txt";
   CHECK(osyn::Logger::instance().exportToFile(logFile.u8string(), err), "Logger exports history to file");
 
