@@ -75,9 +75,9 @@ audit_pe() {
   esac
   local hdr
   hdr="$(i686-w64-mingw32-objdump -p "$exe")"
-  echo "$hdr" | grep -E 'DLL Name' | sed 's/^/  imports: /' || true
-  echo "$hdr" | grep -iE 'subsystem|MajorSubsystem|MinorSubsystem' | sed 's/^/  /' || true
-  if echo "$hdr" | grep -iE 'DLL Name: (api-ms-win-crt|api-ms-win-core|vcruntime|msvcp|libgcc|libstdc\+\+|libwinpthread)' >/dev/null; then
+  grep -E 'DLL Name' <<< "$hdr" | sed 's/^/  imports: /' || true
+  grep -iE 'subsystem|MajorSubsystem|MinorSubsystem' <<< "$hdr" | sed 's/^/  /' || true
+  if grep -iE 'DLL Name: (api-ms-win-crt|api-ms-win-core|vcruntime|msvcp|libgcc|libstdc\+\+|libwinpthread)' <<< "$hdr" >/dev/null; then
     echo "ERROR: PE imports a runtime a clean Windows 7 SP1 does not have (api-ms-win-*/UCRT/VC++/libstdc++)." >&2
     if [ "$(uname -s)" = "Darwin" ]; then
       echo "HINT: macOS Homebrew mingw-w64 is built against UCRT (api-ms-win-crt-*.dll) and cannot emit MSVCRT Win7 binaries." >&2
@@ -86,9 +86,9 @@ audit_pe() {
     exit 1
   fi
   # Subsystem version fields are printed by objdump on PE targets; require exact 6.1 when present.
-  if echo "$hdr" | grep -qi 'MajorSubsystemVersion'; then
-    echo "$hdr" | grep -qiE 'MajorSubsystemVersion[[:space:]]+6([^0-9]|$)' || { echo "ERROR: MajorSubsystemVersion is not 6" >&2; exit 1; }
-    echo "$hdr" | grep -qiE 'MinorSubsystemVersion[[:space:]]+1([^0-9]|$)' || { echo "ERROR: MinorSubsystemVersion is not 1 (want Win7 = 6.1)" >&2; exit 1; }
+  if grep -qi 'MajorSubsystemVersion' <<< "$hdr"; then
+    grep -qiE 'MajorSubsystemVersion[[:space:]]+6([^0-9]|$)' <<< "$hdr" || { echo "ERROR: MajorSubsystemVersion is not 6" >&2; exit 1; }
+    grep -qiE 'MinorSubsystemVersion[[:space:]]+1([^0-9]|$)' <<< "$hdr" || { echo "ERROR: MinorSubsystemVersion is not 1 (want Win7 = 6.1)" >&2; exit 1; }
   fi
 }
 

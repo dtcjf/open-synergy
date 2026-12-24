@@ -34,8 +34,8 @@ Var SvcWasRunning
 !define MUI_UNICON "assets\OpenSynergy.ico"
 !define MUI_ABORTWARNING
 ; Launch OpenSynergy through explorer.exe so it runs with the logged-in user's non-elevated token.
-!define MUI_FINISHPAGE_RUN "$WINDIR\explorer.exe"
-!define MUI_FINISHPAGE_RUN_PARAMETERS '"$INSTDIR\OpenSynergy.exe"'
+!define MUI_FINISHPAGE_RUN
+!define MUI_FINISHPAGE_RUN_FUNCTION LaunchAsUser
 !define MUI_FINISHPAGE_RUN_TEXT "Launch OpenSynergy"
 
 !insertmacro MUI_PAGE_WELCOME
@@ -49,6 +49,10 @@ Var SvcWasRunning
 
 !insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "SimpChinese"
+
+Function LaunchAsUser
+  Exec '"$WINDIR\explorer.exe" "$INSTDIR\OpenSynergy.exe"'
+FunctionEnd
 
 Function .onInit
   SetShellVarContext all
@@ -84,8 +88,9 @@ Section "OpenSynergy Core (Required)" SecMain
 !endif
 
   ; Stop running GUI, CLI, and background service before replacing binaries on upgrade.
-  IfFileExists "$COMMONAPPDATA\OpenSynergy\bin\open-synergy-cli.exe" 0 +2
-    ExecWait '"$COMMONAPPDATA\OpenSynergy\bin\open-synergy-cli.exe" --stop-service'
+  ; Note: With SetShellVarContext all, $APPDATA resolves to %ProgramData% (CSIDL_COMMON_APPDATA).
+  IfFileExists "$APPDATA\OpenSynergy\bin\open-synergy-cli.exe" 0 +2
+    ExecWait '"$APPDATA\OpenSynergy\bin\open-synergy-cli.exe" --stop-service'
   IfFileExists "$INSTDIR\open-synergy-cli.exe" 0 +2
     ExecWait '"$INSTDIR\open-synergy-cli.exe" --stop-service'
   nsExec::ExecToLog 'taskkill /F /IM OpenSynergy.exe'
@@ -133,8 +138,9 @@ Section "Uninstall"
 !ifdef X64
   SetRegView 64
 !endif
-  IfFileExists "$COMMONAPPDATA\OpenSynergy\bin\open-synergy-cli.exe" 0 +2
-    ExecWait '"$COMMONAPPDATA\OpenSynergy\bin\open-synergy-cli.exe" --uninstall-service'
+  ; With SetShellVarContext all, $APPDATA resolves to %ProgramData% (CSIDL_COMMON_APPDATA).
+  IfFileExists "$APPDATA\OpenSynergy\bin\open-synergy-cli.exe" 0 +2
+    ExecWait '"$APPDATA\OpenSynergy\bin\open-synergy-cli.exe" --uninstall-service'
   IfFileExists "$INSTDIR\open-synergy-cli.exe" 0 +2
     ExecWait '"$INSTDIR\open-synergy-cli.exe" --uninstall-service'
   nsExec::ExecToLog 'taskkill /F /IM OpenSynergy.exe'
@@ -153,8 +159,8 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\OpenSynergy\Uninstall OpenSynergy.lnk"
   RMDir "$SMPROGRAMS\OpenSynergy"
 
-  ; Remove service protected directory and per-user launch-at-login entry.
-  RMDir /r "$COMMONAPPDATA\OpenSynergy"
+  ; Remove service protected directory (%ProgramData%\OpenSynergy) and per-user launch-at-login entry.
+  RMDir /r "$APPDATA\OpenSynergy"
   DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "OpenSynergy"
 
   DeleteRegKey HKLM "Software\Microsoft\Windows\CurrentVersion\Uninstall\OpenSynergy"
