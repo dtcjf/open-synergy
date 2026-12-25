@@ -217,6 +217,7 @@ bool loadConfig(const std::string& path, AppConfig& out, std::string& err) {
       if (k == "role") out.role = roleFromString(v);
       else if (k == "name") out.name = v;
       else if (k == "listen") out.listenHost = v;
+      else if (k == "networkInterface") out.networkInterface = v;
       else if (k == "port") { if (parseIntStrict(v, iv)) out.port = iv; }
       else if (k == "serverHost") out.serverHost = v;
       else if (k == "serverPort") { if (parseIntStrict(v, iv)) out.serverPort = iv; }
@@ -323,6 +324,7 @@ bool saveConfig(const std::string& path, const AppConfig& cfg, std::string& err)
   oss << "role=" << roleToString(cfg.role) << "\n";
   oss << "name=" << formatIniValue(cfg.name) << "\n";
   oss << "listen=" << formatIniValue(cfg.listenHost) << "\n";
+  oss << "networkInterface=" << formatIniValue(cfg.networkInterface) << "\n";
   oss << "port=" << cfg.port << "\n";
   oss << "serverHost=" << formatIniValue(cfg.serverHost) << "\n";
   oss << "serverPort=" << cfg.serverPort << "\n";

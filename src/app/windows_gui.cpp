@@ -182,7 +182,8 @@ HWND g_setTabGeneral = nullptr, g_setTabInput = nullptr, g_setTabSecurity = null
 HWND g_ovStatusLbl = nullptr, g_ovReturnHostBtn = nullptr;
 HWND g_ovRoleCaption = nullptr, g_roleSegment = nullptr, g_roleDesc = nullptr;
 HWND g_ovNetTitle = nullptr, g_nameLbl = nullptr, g_name = nullptr;
-HWND g_portLbl = nullptr, g_port = nullptr, g_ipLbl = nullptr, g_ipVal = nullptr;
+HWND g_portLbl = nullptr, g_port = nullptr, g_ovBindSummary = nullptr;
+HWND g_ipLbl = nullptr, g_ipCombo = nullptr;
 HWND g_copyIpBtn = nullptr, g_refreshIpBtn = nullptr;
 // Host section
 HWND g_ovHostStats = nullptr, g_ovHostSec = nullptr, g_ovGoScreensBtn = nullptr, g_ovGoSecBtn = nullptr;
@@ -223,7 +224,9 @@ HWND g_setErgoTitle = nullptr, g_chkHotkeys = nullptr, g_chkWake = nullptr, g_ch
 HWND g_setSecTitle = nullptr, g_setSecLockHint = nullptr;
 HWND g_chkEncrypt = nullptr, g_chkReqPair = nullptr, g_pinLbl = nullptr, g_pinEdit = nullptr;
 HWND g_fpCaption = nullptr, g_fpValue = nullptr;
-HWND g_setAdvTitle = nullptr, g_chkDiscovery = nullptr, g_backendLbl = nullptr, g_backend = nullptr;
+HWND g_setAdvTitle = nullptr, g_chkDiscovery = nullptr;
+HWND g_netIfaceLbl = nullptr, g_netIfaceCombo = nullptr;
+HWND g_backendLbl = nullptr, g_backend = nullptr;
 HWND g_cfgPathCaption = nullptr, g_cfgPathValue = nullptr;
 
 // Page 3: Logs controls
@@ -240,6 +243,7 @@ std::string g_sidebarStatusTitle;
 std::string g_sidebarStatusSub;
 COLORREF g_cliConnColor = kColTextSecondary;
 COLORREF g_ovSvcColor = kColTextSecondary;
+COLORREF g_bindSummaryColor = kColTextSecondary;
 bool g_startFailed = false;
 std::atomic<bool> g_svcOpBusy{false};
 
@@ -253,6 +257,10 @@ std::string g_activeScreen;
 std::string g_configPathUtf8;
 std::string g_primaryLanIp;
 std::string g_allLanIps;
+std::vector<osyn::NetworkInterface> g_cachedNics;
+std::string g_lastNicsSig;
+std::string g_selectedLocalNicId;
+int g_nicPollCounter = 0;
 int g_localScreenW = 1920, g_localScreenH = 1080;
 int g_selectedIndex = -1;
 osyn::ServiceState g_lastSvcState = osyn::ServiceState::NotInstalled;
@@ -355,7 +363,7 @@ enum {
   kIdLangAuto, kIdLangZh, kIdLangEn, kIdOvLang, kIdCfgLang,
   kIdHelp, kIdAbout,
   kIdApproveAllow, kIdApproveReject, kIdClipAct,
-  kIdName, kIdPort, kIdServerHost, kIdBackend,
+  kIdName, kIdPort, kIdIpCombo, kIdServerHost, kIdNetIfaceCombo, kIdBackend,
   kIdDiscCombo, kIdDiscScan, kIdDiscUse,
   kIdOvGoScreens, kIdOvGoSec, kIdOvClipCheck, kIdOvClipMore, kIdOvSvcBtn,
   kIdSwitchHostQuick,
@@ -809,7 +817,7 @@ LRESULT CALLBACK sidebarProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) 
 
       SelectObject(dc, g_smallFont);
       SetTextColor(dc, kColTextSecondary);
-      std::wstring brandSub = L"v0.0.5 · " + wTr(g_cfg.role == osyn::Role::Client ? "被控机" : "主机",
+      std::wstring brandSub = L"v0.0.6 · " + wTr(g_cfg.role == osyn::Role::Client ? "被控机" : "主机",
                                                   g_cfg.role == osyn::Role::Client ? "Client" : "Host");
       RECT subR = {S(54), S(33), w - S(10), S(48)};
       DrawTextW(dc, brandSub.c_str(), int(brandSub.size()), &subR, DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS);
@@ -1022,6 +1030,7 @@ LRESULT CALLBACK pageContainerProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
       SetBkColor(hdc, kColCardBg);
       if (ctrl == g_cliConn) SetTextColor(hdc, g_cliConnColor);
       else if (ctrl == g_ovSvcStatus) SetTextColor(hdc, g_ovSvcColor);
+      else if (ctrl == g_ovBindSummary) SetTextColor(hdc, g_bindSummaryColor);
       else if (ctrl == g_helpShortTitle) SetTextColor(hdc, kColAccent);
       else if (ctrl == g_roleDesc || ctrl == g_ovHostSec || ctrl == g_ovClientSec ||
                ctrl == g_ovClipSummary || ctrl == g_layoutHint || ctrl == g_machOptTitle ||
@@ -1030,7 +1039,8 @@ LRESULT CALLBACK pageContainerProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lP
                ctrl == g_ovRoleCaption || ctrl == g_nameLbl || ctrl == g_portLbl || ctrl == g_ipLbl ||
                ctrl == g_serverLbl || ctrl == g_discLbl || ctrl == g_ovSvcCaption ||
                ctrl == g_clipMaxLbl || ctrl == g_clipTypesLbl || ctrl == g_dcLbl || ctrl == g_delayLbl ||
-               ctrl == g_pinLbl || ctrl == g_fpCaption || ctrl == g_backendLbl || ctrl == g_cfgPathCaption ||
+               ctrl == g_pinLbl || ctrl == g_fpCaption || ctrl == g_netIfaceLbl ||
+               ctrl == g_backendLbl || ctrl == g_cfgPathCaption ||
                ctrl == g_logLevelLbl) {
         SetTextColor(hdc, kColTextSecondary);
       } else {
@@ -1429,7 +1439,7 @@ void syncDiscoveryBrowserState() {
   HWND mainHwnd = g_main.load(std::memory_order_acquire);
   bool wantBrowser = (!g_engine && g_cfg.discoveryEnabled && g_cfg.role == osyn::Role::Client &&
                       g_activePage == NavPage::Overview && mainHwnd && IsWindowVisible(mainHwnd));
-  if (wantBrowser) g_uiDiscovery.startClientBrowser(g_cfg.discoveryPort);
+  if (wantBrowser) g_uiDiscovery.startClientBrowser(g_cfg.discoveryPort, g_cfg.networkInterface);
   else if (!g_engine) g_uiDiscovery.stop();
 }
 
@@ -1469,17 +1479,74 @@ void refreshDiscoveredCombo() {
   }
 }
 
-void refreshLanIps(bool logResult) {
-  auto ips = osyn::localIPv4Addresses();
-  g_primaryLanIp = ips.empty() ? "" : ips[0];
-  g_allLanIps.clear();
-  for (size_t i = 0; i < ips.size(); ++i) {
-    if (i) g_allLanIps += " / ";
-    g_allLanIps += ips[i];
+void rebuildNicCombos() {
+  bool prevSync = g_syncingUI;
+  g_syncingUI = true;
+  int boundIdx = osyn::ui::findInterfaceIndexBySelector(g_cachedNics, g_cfg.networkInterface);
+
+  if (g_ipCombo && IsWindow(g_ipCombo) && SendMessageW(g_ipCombo, CB_GETDROPPEDSTATE, 0, 0) == FALSE) {
+    SendMessageW(g_ipCombo, CB_RESETCONTENT, 0, 0);
+    if (g_cachedNics.empty()) {
+      std::wstring none = wTr("未检测到可用网卡", "No active adapter detected");
+      SendMessageW(g_ipCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(none.c_str()));
+      SendMessageW(g_ipCombo, CB_SETCURSEL, 0, 0);
+      g_primaryLanIp.clear();
+    } else {
+      for (size_t i = 0; i < g_cachedNics.size(); ++i) {
+        bool isBound = (int(i) == boundIdx);
+        std::wstring lbl = utf8ToWide(osyn::ui::formatNetworkInterfaceLabel(g_cachedNics[i], isBound));
+        SendMessageW(g_ipCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lbl.c_str()));
+      }
+      int sel = -1;
+      if (!g_selectedLocalNicId.empty()) {
+        sel = osyn::ui::findInterfaceIndexBySelector(g_cachedNics, g_selectedLocalNicId);
+      }
+      if (sel < 0 && boundIdx >= 0) sel = boundIdx;
+      if (sel < 0) sel = 0;
+      SendMessageW(g_ipCombo, CB_SETCURSEL, sel, 0);
+      g_selectedLocalNicId = g_cachedNics[size_t(sel)].id;
+      g_primaryLanIp = g_cachedNics[size_t(sel)].ip;
+    }
   }
+
+  if (g_netIfaceCombo && IsWindow(g_netIfaceCombo) &&
+      SendMessageW(g_netIfaceCombo, CB_GETDROPPEDSTATE, 0, 0) == FALSE) {
+    SendMessageW(g_netIfaceCombo, CB_RESETCONTENT, 0, 0);
+    std::wstring autoLbl = utf8ToWide(osyn::ui::formatAutoInterfaceLabel(g_cachedNics));
+    SendMessageW(g_netIfaceCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(autoLbl.c_str()));
+    for (const auto& ni : g_cachedNics) {
+      std::wstring lbl = utf8ToWide(osyn::ui::formatNetworkInterfaceLabel(ni, false));
+      SendMessageW(g_netIfaceCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(lbl.c_str()));
+    }
+    if (osyn::isWildcardInterfaceSelector(g_cfg.networkInterface)) {
+      SendMessageW(g_netIfaceCombo, CB_SETCURSEL, 0, 0);
+    } else if (boundIdx >= 0) {
+      SendMessageW(g_netIfaceCombo, CB_SETCURSEL, boundIdx + 1, 0);
+    } else {
+      std::wstring off = wTr("⚠ 已绑定（当前离线）：", "⚠ Bound (offline): ") + utf8ToWide(g_cfg.networkInterface);
+      SendMessageW(g_netIfaceCombo, CB_ADDSTRING, 0, reinterpret_cast<LPARAM>(off.c_str()));
+      SendMessageW(g_netIfaceCombo, CB_SETCURSEL, int(g_cachedNics.size()) + 1, 0);
+    }
+  }
+  g_syncingUI = prevSync;
+}
+
+void refreshLanIps(bool logResult) {
+  auto rawNics = osyn::listNetworkInterfaces(true);
+  g_cachedNics.clear();
+  for (auto& ni : rawNics) {
+    if (!ni.isFakeIpTun) g_cachedNics.push_back(std::move(ni));
+  }
+  g_lastNicsSig = osyn::ui::computeInterfacesSignature(g_cachedNics);
+  g_allLanIps.clear();
+  for (size_t i = 0; i < g_cachedNics.size(); ++i) {
+    if (i) g_allLanIps += " / ";
+    g_allLanIps += g_cachedNics[i].displayName + " " + g_cachedNics[i].ip;
+  }
+  rebuildNicCombos();
   refreshAllViews();
   if (logResult) {
-    appendLog(std::string(tr("已刷新本机局域网 IP：", "Refreshed LAN IP: ")) +
+    appendLog(std::string(tr("已刷新网卡与 IP：", "Refreshed NICs & IPs: ")) +
               (g_allLanIps.empty() ? "None" : g_allLanIps));
   }
 }
@@ -2003,7 +2070,9 @@ void updateScreensAndDevicesState() {
       bool isActive = runningHost && ((s.isHost && g_activeScreen.empty()) || (!s.isHost && g_activeScreen == s.name));
       std::wstring colName = utf8ToWide((s.isHost ? u8"★ " : "") + s.name);
       std::wstring colStatus = utf8ToWide(osyn::ui::formatScreenStatusText(s, online, isActive));
-      std::wstring colIp = utf8ToWide(s.ip.empty() ? (s.isHost && !g_primaryLanIp.empty() ? g_primaryLanIp : "-") : s.ip);
+      std::wstring colIp = utf8ToWide(
+          s.isHost ? osyn::ui::formatHostTableIp(g_cfg, g_cachedNics, g_primaryLanIp)
+                   : (s.ip.empty() ? "-" : s.ip));
       std::wstring colOpts = utf8ToWide(osyn::ui::formatClientOptionsSummary(s));
       char szBuf[48]; std::snprintf(szBuf, sizeof(szBuf), "%d × %d", s.w, s.h);
       std::wstring colSz = utf8ToWide(szBuf);
@@ -2103,6 +2172,7 @@ void updateControlsFromModel() {
   EnableWindow(g_chkReqPair, !running && g_cfg.encryptionEnabled);
   EnableWindow(g_pinEdit, !running && g_cfg.encryptionEnabled && g_cfg.requirePairing);
   EnableWindow(g_chkDiscovery, !running);
+  if (g_netIfaceCombo) EnableWindow(g_netIfaceCombo, !running);
 
   bool clipOn = g_cfg.clipboardSync;
   EnableWindow(g_clipMaxEdit, clipOn);
@@ -2125,7 +2195,15 @@ void updateControlsFromModel() {
   showCtrls(cliCtrls, 8, isClient);
   if (g_ovReturnHostBtn) ShowWindow(g_ovReturnHostBtn, (g_engine && !isClient && !g_activeScreen.empty()) ? SW_SHOW : SW_HIDE);
 
-  setTextUtf8(g_ipVal, g_allLanIps.empty() ? tr("未检测到", "Not detected") : g_allLanIps);
+  rebuildNicCombos();
+  if (g_ovBindSummary) {
+    setTextUtf8(g_ovBindSummary, osyn::ui::formatBindModeSummary(g_cfg, g_cachedNics));
+    bool offlineBind = !osyn::isWildcardInterfaceSelector(g_cfg.networkInterface) &&
+                       osyn::ui::findInterfaceIndexBySelector(g_cachedNics, g_cfg.networkInterface) < 0;
+    g_bindSummaryColor = offlineBind ? kColWarn : kColTextSecondary;
+    InvalidateRect(g_ovBindSummary, nullptr, TRUE);
+  }
+  if (g_ipCombo) EnableWindow(g_ipCombo, !g_cachedNics.empty());
   EnableWindow(g_copyIpBtn, !g_primaryLanIp.empty());
 
   g_ctaState.dangerStyle = running;
@@ -2312,9 +2390,11 @@ void applyLocalizedTexts() {
   setTextUtf8(g_nameLbl, tr("本机名称", "Name"));
   setTextUtf8(g_portLbl, tr("端口", "Port"));
   setTextUtf8(g_ipLbl, tr("本机 IP", "LAN IP"));
+  addTooltip(g_pageOverview, g_ipCombo, osyn::ui::tooltipCopyIp());
   setTextUtf8(g_copyIpBtn, tr("复制", "Copy"));
   addTooltip(g_pageOverview, g_copyIpBtn, osyn::ui::tooltipCopyIp());
   setTextUtf8(g_refreshIpBtn, tr("刷新", "Refresh"));
+  addTooltip(g_pageOverview, g_serverHost, osyn::ui::tooltipServerHost());
   setTextUtf8(g_ovGoScreensBtn, tr("排列屏幕与设备 →", "Arrange Screens & Devices →"));
   setTextUtf8(g_ovGoSecBtn, tr("安全与配对设置 →", "Security & Pairing →"));
   setTextUtf8(g_serverLbl, tr("主机 IP", "Host IP"));
@@ -2404,9 +2484,11 @@ void applyLocalizedTexts() {
   setTextUtf8(g_pinLbl, tr("配对 PIN 码", "Pairing PIN"));
   setCueBanner(g_pinEdit, tr("6 位数字（留空启动时自动生成）", "6 digits (auto-generated if empty)"));
   setTextUtf8(g_fpCaption, tr("本机身份指纹", "Local Identity FP"));
-  setTextUtf8(g_setAdvTitle, tr("局域网发现与高级参数", "LAN Discovery & Advanced"));
-  setTextUtf8(g_chkDiscovery, tr("启用局域网 UDP 自动发现（自动扫描主机并追踪 DHCP IP 变化）",
-                                 "Enable LAN UDP Auto-Discovery (discover hosts & track DHCP IP changes)"));
+  setTextUtf8(g_setAdvTitle, tr("局域网发现、网卡绑定与高级参数", "LAN Discovery, Network Interface & Advanced"));
+  setTextUtf8(g_chkDiscovery, tr("启用局域网 UDP 自动发现（多网卡并发扫描主机并追踪 IP 变化）",
+                                 "Enable LAN UDP Auto-Discovery (multi-NIC scan & track IP changes)"));
+  setTextUtf8(g_netIfaceLbl, tr("绑定网卡", "Bind NIC"));
+  addTooltip(g_setTabSecurity, g_netIfaceCombo, osyn::ui::tooltipNetworkInterface());
   setTextUtf8(g_backendLbl, tr("输入捕获后端", "Input Backend"));
   g_syncingUI = true;
   SendMessageW(g_backend, CB_RESETCONTENT, 0, 0);
@@ -2424,7 +2506,7 @@ void applyLocalizedTexts() {
   setTextUtf8(g_clearLogBtn, tr("清空", "Clear"));
 
   // Help
-  setTextUtf8(g_helpVerLbl, "OpenSynergy 0.0.5");
+  setTextUtf8(g_helpVerLbl, "OpenSynergy 0.0.6");
   setTextUtf8(g_helpSubLbl, osyn::ui::appSubtitle());
   setTextUtf8(g_helpShortTitle, tr("主机端全局快捷键", "Host Global Hotkeys"));
   setTextUtf8(g_helpShortLbl, osyn::ui::localizedShortcutsGuide());
@@ -2546,40 +2628,43 @@ void relayoutMain(HWND hwnd) {
     int py = 0;
 
     // Card 1: Status & Mode
-    int c1H = S(116);
+    int c1H = S(108);
     g_visOverview.cards.push_back({{0, py, sW, py + c1H}, kColCardBg, kColCardBorder, true});
     g_visOverview.hasStatusDot = true;
-    g_visOverview.statusDotRect = {S(18), py + S(19), S(28), py + S(29)};
+    g_visOverview.statusDotRect = {S(18), py + S(16), S(28), py + S(26)};
     int retW = S(92);
     bool showRet = (g_engine && g_cfg.role == osyn::Role::Server && !g_activeScreen.empty());
-    MoveWindow(g_ovReturnHostBtn, sW - S(16) - retW, py + S(12), retW, S(26), TRUE);
-    MoveWindow(g_ovStatusLbl, S(36), py + S(15), std::max(S(180), sW - S(52) - (showRet ? retW + S(10) : 0)), S(20), TRUE);
-    MoveWindow(g_ovRoleCaption, S(16), py + S(52), S(74), S(18), TRUE);
-    MoveWindow(g_roleSegment, S(94), py + S(46), S(276), S(28), TRUE);
-    MoveWindow(g_roleDesc, S(16), py + S(84), sW - S(32), S(20), TRUE);
-    py += c1H + S(12);
+    MoveWindow(g_ovReturnHostBtn, sW - S(16) - retW, py + S(10), retW, S(26), TRUE);
+    MoveWindow(g_ovStatusLbl, S(36), py + S(13), std::max(S(180), sW - S(52) - (showRet ? retW + S(10) : 0)), S(20), TRUE);
+    MoveWindow(g_ovRoleCaption, S(16), py + S(48), S(74), S(18), TRUE);
+    MoveWindow(g_roleSegment, S(94), py + S(42), S(276), S(28), TRUE);
+    MoveWindow(g_roleDesc, S(16), py + S(78), sW - S(32), S(20), TRUE);
+    py += c1H + S(10);
 
     // Card 2: Network & Connection
     bool isCli = (g_cfg.role == osyn::Role::Client);
-    int c2H = isCli ? S(186) : S(168);
+    int c2H = isCli ? S(204) : S(192);
     g_visOverview.cards.push_back({{0, py, sW, py + c2H}, kColCardBg, kColCardBorder, true});
-    MoveWindow(g_ovNetTitle, S(16), py + S(12), sW - S(32), S(20), TRUE);
-    int ry = py + S(40);
-    MoveWindow(g_nameLbl, S(16), ry + S(3), S(62), S(18), TRUE);
-    int nameW = std::min(S(180), std::max(S(110), int(sW * 0.24)));
-    MoveWindow(g_name, S(80), ry, nameW, S(24), TRUE);
+    MoveWindow(g_ovNetTitle, S(16), py + S(10), sW - S(32), S(20), TRUE);
+    int ry1 = py + S(36);
+    MoveWindow(g_nameLbl, S(16), ry1 + S(3), S(62), S(18), TRUE);
+    int nameW = std::min(S(190), std::max(S(120), int(sW * 0.28)));
+    MoveWindow(g_name, S(80), ry1, nameW, S(24), TRUE);
     int px = S(80) + nameW + S(14);
-    MoveWindow(g_portLbl, px, ry + S(3), S(38), S(18), TRUE);
-    MoveWindow(g_port, px + S(40), ry, S(66), S(24), TRUE);
-    int ipx = px + S(40) + S(66) + S(16);
-    int refW = S(54), cpW = S(54);
-    MoveWindow(g_refreshIpBtn, sW - S(16) - refW, ry, refW, S(24), TRUE);
-    MoveWindow(g_copyIpBtn, sW - S(16) - refW - S(6) - cpW, ry, cpW, S(24), TRUE);
-    MoveWindow(g_ipLbl, ipx, ry + S(3), S(52), S(18), TRUE);
-    MoveWindow(g_ipVal, ipx + S(54), ry + S(3), std::max(S(70), sW - S(16) - refW - S(6) - cpW - S(8) - (ipx + S(54))), S(18), TRUE);
+    MoveWindow(g_portLbl, px, ry1 + S(3), S(38), S(18), TRUE);
+    MoveWindow(g_port, px + S(40), ry1, S(66), S(24), TRUE);
+    int bindX = px + S(40) + S(66) + S(14);
+    MoveWindow(g_ovBindSummary, bindX, ry1 + S(3), std::max(S(100), sW - S(16) - bindX), S(18), TRUE);
 
-    g_visOverview.lines.push_back({S(16), py + S(76), sW - S(16), py + S(76), kColDivider, true});
-    int sy = py + S(86);
+    int ry2 = py + S(68);
+    int refW = S(54), cpW = S(54);
+    MoveWindow(g_refreshIpBtn, sW - S(16) - refW, ry2, refW, S(24), TRUE);
+    MoveWindow(g_copyIpBtn, sW - S(16) - refW - S(6) - cpW, ry2, cpW, S(24), TRUE);
+    MoveWindow(g_ipLbl, S(16), ry2 + S(3), S(62), S(18), TRUE);
+    MoveWindow(g_ipCombo, S(80), ry2, std::max(S(160), sW - S(16) - refW - S(6) - cpW - S(8) - S(80)), S(220), TRUE);
+
+    g_visOverview.lines.push_back({S(16), py + S(102), sW - S(16), py + S(102), kColDivider, true});
+    int sy = py + S(112);
     if (!isCli) {
       MoveWindow(g_ovHostStats, S(16), sy, sW - S(32), S(18), TRUE);
       MoveWindow(g_ovHostSec, S(16), sy + S(22), sW - S(32), S(18), TRUE);
@@ -2587,34 +2672,34 @@ void relayoutMain(HWND hwnd) {
       MoveWindow(g_ovGoSecBtn, S(230), sy + S(46), S(174), S(26), TRUE);
     } else {
       MoveWindow(g_serverLbl, S(16), sy + S(3), S(62), S(18), TRUE);
-      MoveWindow(g_serverHost, S(80), sy, S(186), S(24), TRUE);
-      MoveWindow(g_cliConn, S(278), sy + S(3), std::max(S(120), sW - S(294)), S(18), TRUE);
-      int dy = sy + S(34);
+      MoveWindow(g_serverHost, S(80), sy, S(216), S(24), TRUE);
+      MoveWindow(g_cliConn, S(308), sy + S(3), std::max(S(120), sW - S(324)), S(18), TRUE);
+      int dy = sy + S(32);
       int uW = S(58), scW = S(58);
       MoveWindow(g_discLbl, S(16), dy + S(3), S(74), S(18), TRUE);
       MoveWindow(g_discUseBtn, sW - S(16) - uW, dy, uW, S(24), TRUE);
       MoveWindow(g_discScanBtn, sW - S(16) - uW - S(6) - scW, dy, scW, S(24), TRUE);
-      MoveWindow(g_discCombo, S(92), dy, std::max(S(140), sW - S(92) - S(16) - uW - scW - S(14)), S(140), TRUE);
-      MoveWindow(g_ovClientSec, S(16), dy + S(34), sW - S(32), S(18), TRUE);
+      MoveWindow(g_discCombo, S(92), dy, std::max(S(140), sW - S(92) - S(16) - uW - scW - S(14)), S(160), TRUE);
+      MoveWindow(g_ovClientSec, S(16), dy + S(32), sW - S(32), S(18), TRUE);
     }
-    py += c2H + S(12);
+    py += c2H + S(10);
 
     // Card 3: Quick Controls & System
-    int c3H = S(120);
+    int c3H = S(112);
     g_visOverview.cards.push_back({{0, py, sW, py + c3H}, kColCardBg, kColCardBorder, true});
-    MoveWindow(g_ovQuickTitle, S(16), py + S(12), sW - S(32), S(20), TRUE);
+    MoveWindow(g_ovQuickTitle, S(16), py + S(10), sW - S(32), S(20), TRUE);
     int moreW = S(86);
-    MoveWindow(g_ovClipMoreBtn, sW - S(16) - moreW, py + S(36), moreW, S(24), TRUE);
-    MoveWindow(g_ovClipCheck, S(16), py + S(39), S(200), S(20), TRUE);
-    MoveWindow(g_ovClipSummary, S(220), py + S(41), std::max(S(90), sW - S(220) - S(16) - moreW - S(10)), S(18), TRUE);
-    g_visOverview.lines.push_back({S(16), py + S(70), sW - S(16), py + S(70), kColDivider, true});
-    MoveWindow(g_ovLangLbl, S(16), py + S(85), S(132), S(18), TRUE);
-    MoveWindow(g_ovLangCombo, S(152), py + S(81), S(166), S(120), TRUE);
+    MoveWindow(g_ovClipMoreBtn, sW - S(16) - moreW, py + S(33), moreW, S(24), TRUE);
+    MoveWindow(g_ovClipCheck, S(16), py + S(36), S(200), S(20), TRUE);
+    MoveWindow(g_ovClipSummary, S(220), py + S(38), std::max(S(90), sW - S(220) - S(16) - moreW - S(10)), S(18), TRUE);
+    g_visOverview.lines.push_back({S(16), py + S(65), sW - S(16), py + S(65), kColDivider, true});
+    MoveWindow(g_ovLangLbl, S(16), py + S(78), S(132), S(18), TRUE);
+    MoveWindow(g_ovLangCombo, S(152), py + S(74), S(166), S(120), TRUE);
     int svcBtnW = S(88);
-    MoveWindow(g_ovSvcBtn, sW - S(16) - svcBtnW, py + S(82), svcBtnW, S(24), TRUE);
+    MoveWindow(g_ovSvcBtn, sW - S(16) - svcBtnW, py + S(75), svcBtnW, S(24), TRUE);
     int svcAreaX = std::max(S(338), sW - S(16) - svcBtnW - S(176));
-    MoveWindow(g_ovSvcCaption, svcAreaX, py + S(85), S(74), S(18), TRUE);
-    MoveWindow(g_ovSvcStatus, svcAreaX + S(76), py + S(85), std::max(S(60), sW - S(16) - svcBtnW - S(8) - (svcAreaX + S(76))), S(18), TRUE);
+    MoveWindow(g_ovSvcCaption, svcAreaX, py + S(78), S(74), S(18), TRUE);
+    MoveWindow(g_ovSvcStatus, svcAreaX + S(76), py + S(78), std::max(S(60), sW - S(16) - svcBtnW - S(8) - (svcAreaX + S(76))), S(18), TRUE);
   }
 
   // ---- Page 1: Screens & Devices ----
@@ -2777,14 +2862,16 @@ void relayoutMain(HWND hwnd) {
       MoveWindow(g_fpValue, S(112), ty + S(142), std::max(S(160), sW - S(128)), S(18), TRUE);
       ty += c1H + S(12);
 
-      int c2H = S(128);
+      int c2H = S(162);
       g_visSetSec.cards.push_back({{0, ty, sW, ty + c2H}, kColCardBg, kColCardBorder, true});
       MoveWindow(g_setAdvTitle, S(16), ty + S(12), sW - S(32), S(20), TRUE);
       MoveWindow(g_chkDiscovery, S(16), ty + S(38), sW - S(32), S(20), TRUE);
-      MoveWindow(g_backendLbl, S(16), ty + S(68), S(96), S(18), TRUE);
-      MoveWindow(g_backend, S(116), ty + S(64), S(246), S(110), TRUE);
-      MoveWindow(g_cfgPathCaption, S(16), ty + S(98), S(96), S(18), TRUE);
-      MoveWindow(g_cfgPathValue, S(116), ty + S(98), std::max(S(160), sW - S(132)), S(18), TRUE);
+      MoveWindow(g_netIfaceLbl, S(16), ty + S(69), S(96), S(18), TRUE);
+      MoveWindow(g_netIfaceCombo, S(116), ty + S(65), std::max(S(240), sW - S(132)), S(220), TRUE);
+      MoveWindow(g_backendLbl, S(16), ty + S(102), S(96), S(18), TRUE);
+      MoveWindow(g_backend, S(116), ty + S(98), S(246), S(110), TRUE);
+      MoveWindow(g_cfgPathCaption, S(16), ty + S(132), S(96), S(18), TRUE);
+      MoveWindow(g_cfgPathValue, S(116), ty + S(132), std::max(S(160), sW - S(132)), S(18), TRUE);
     }
   }
 
@@ -2882,8 +2969,9 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g_name = mkEdit(g_pageOverview, kIdName, ""); setCueBanner(g_name, "WinPC");
       g_portLbl = mkLabel(g_pageOverview, "");
       g_port = mkEdit(g_pageOverview, kIdPort, "24800");
+      g_ovBindSummary = mkLabel(g_pageOverview, "", g_smallFont, SS_RIGHT);
       g_ipLbl = mkLabel(g_pageOverview, "");
-      g_ipVal = mkLabel(g_pageOverview, "", g_monoFont);
+      g_ipCombo = mkCombo(g_pageOverview, kIdIpCombo, g_monoFont);
       g_copyIpBtn = mkButton(g_pageOverview, kIdCopyIp, "");
       g_refreshIpBtn = mkButton(g_pageOverview, kIdRefreshIp, "");
 
@@ -2893,7 +2981,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g_ovGoSecBtn = mkButton(g_pageOverview, kIdOvGoSec, "");
 
       g_serverLbl = mkLabel(g_pageOverview, "");
-      g_serverHost = mkEdit(g_pageOverview, kIdServerHost, "127.0.0.1"); setCueBanner(g_serverHost, "192.168.1.20");
+      g_serverHost = mkEdit(g_pageOverview, kIdServerHost, "127.0.0.1"); setCueBanner(g_serverHost, "192.168.1.20 (or ip1, ip2)");
       g_cliConn = mkLabel(g_pageOverview, "", g_smallFont);
       g_discLbl = mkLabel(g_pageOverview, "");
       g_discCombo = mkCombo(g_pageOverview, kIdDiscCombo);
@@ -3006,6 +3094,8 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       g_fpValue = mkLabel(g_setTabSecurity, "", g_monoFont);
       g_setAdvTitle = mkLabel(g_setTabSecurity, "", g_boldFont);
       g_chkDiscovery = mkCheck(g_setTabSecurity, kIdDiscovery, "");
+      g_netIfaceLbl = mkLabel(g_setTabSecurity, "");
+      g_netIfaceCombo = mkCombo(g_setTabSecurity, kIdNetIfaceCombo);
       g_backendLbl = mkLabel(g_setTabSecurity, "");
       g_backend = mkCombo(g_setTabSecurity, kIdBackend);
       g_cfgPathCaption = mkLabel(g_setTabSecurity, "");
@@ -3027,7 +3117,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
 
       // Page 4: Help
       g_pageHelp = mkPageContainer(hwnd, &g_visHelp, false);
-      g_helpVerLbl = mkLabel(g_pageHelp, "OpenSynergy 0.0.5", g_headingFont);
+      g_helpVerLbl = mkLabel(g_pageHelp, "OpenSynergy 0.0.6", g_headingFont);
       g_helpSubLbl = mkLabel(g_pageHelp, "", g_smallFont);
       g_helpShortTitle = mkLabel(g_pageHelp, "", g_boldFont);
       g_helpShortLbl = mkLabel(g_pageHelp, "", g_smallFont);
@@ -3090,6 +3180,18 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       return 0;
     }
     case WM_TIMER:
+      if (IsWindowVisible(hwnd) && (++g_nicPollCounter % 6) == 0) {
+        bool ipOpen = (g_ipCombo && SendMessageW(g_ipCombo, CB_GETDROPPEDSTATE, 0, 0) != FALSE);
+        bool bindOpen = (g_netIfaceCombo && SendMessageW(g_netIfaceCombo, CB_GETDROPPEDSTATE, 0, 0) != FALSE);
+        if (!ipOpen && !bindOpen) {
+          auto rawNics = osyn::listNetworkInterfaces(true);
+          std::vector<osyn::NetworkInterface> filtered;
+          for (auto& ni : rawNics) if (!ni.isFakeIpTun) filtered.push_back(std::move(ni));
+          if (osyn::ui::computeInterfacesSignature(filtered) != g_lastNicsSig) {
+            refreshLanIps(false);
+          }
+        }
+      }
       if (g_activePage == NavPage::Overview && g_cfg.role == osyn::Role::Client && IsWindowVisible(hwnd)) {
         refreshDiscoveredCombo();
       }
@@ -3206,6 +3308,40 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           break;
 
         // Network & Discovery
+        case kIdIpCombo:
+          if (code == CBN_SELCHANGE) {
+            int sel = int(SendMessageW(g_ipCombo, CB_GETCURSEL, 0, 0));
+            if (sel >= 0 && sel < int(g_cachedNics.size())) {
+              g_selectedLocalNicId = g_cachedNics[size_t(sel)].id;
+              g_primaryLanIp = g_cachedNics[size_t(sel)].ip;
+              EnableWindow(g_copyIpBtn, !g_primaryLanIp.empty());
+              syncMenuStates();
+              updateScreensAndDevicesState();
+              if (!isSharingActive() && !g_startFailed) {
+                setLiveStatus(kColMutedDot,
+                              tr("未启动 — 点击右上角「启动共享」开始", "Stopped — click Start Sharing to begin"),
+                              tr("未启动", "Stopped"), g_primaryLanIp);
+              }
+            }
+          }
+          break;
+        case kIdNetIfaceCombo:
+          if (code == CBN_SELCHANGE && !isSharingActive()) {
+            int sel = int(SendMessageW(g_netIfaceCombo, CB_GETCURSEL, 0, 0));
+            if (sel <= 0) {
+              g_cfg.networkInterface.clear();
+              if (!osyn::isWildcardInterfaceSelector(g_cfg.listenHost)) g_cfg.listenHost = "0.0.0.0";
+            } else if (sel <= int(g_cachedNics.size())) {
+              g_cfg.networkInterface = g_cachedNics[size_t(sel - 1)].id;
+              g_cfg.listenHost = "0.0.0.0";
+              g_selectedLocalNicId = g_cfg.networkInterface;
+            } else {
+              break;
+            }
+            markConfigDirty(true);
+            refreshAllViews();
+          }
+          break;
         case kIdCopyIp:
           if (!g_primaryLanIp.empty()) {
             copyTextToClipboard(hwnd, utf8ToWide(g_primaryLanIp));
@@ -3219,7 +3355,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           // fallthrough to scan
         case kIdDiscScan:
           if (g_engine) g_engine->refreshDiscovery();
-          else { g_uiDiscovery.startClientBrowser(g_cfg.discoveryPort); g_uiDiscovery.sendProbeNow(); }
+          else { g_uiDiscovery.startClientBrowser(g_cfg.discoveryPort, g_cfg.networkInterface); g_uiDiscovery.sendProbeNow(); }
           refreshDiscoveredCombo();
           break;
         case kIdDiscUse:
@@ -3378,7 +3514,7 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
         }
         case kIdClearLog: SetWindowTextW(g_log, L""); break;
         case kIdAbout:
-          MessageBoxW(hwnd, utf8ToWide(std::string("OpenSynergy 0.0.5\n") + osyn::ui::appSubtitle() +
+          MessageBoxW(hwnd, utf8ToWide(std::string("OpenSynergy 0.0.6\n") + osyn::ui::appSubtitle() +
                                        "\n\n" + tr("配置文件：", "Config: ") + g_configPathUtf8).c_str(),
                       L"OpenSynergy", MB_OK | MB_ICONINFORMATION);
           break;
@@ -3573,7 +3709,7 @@ int WINAPI WinMain(HINSTANCE hInstance, HINSTANCE, LPSTR, int nCmdShow) {
   ShowWindow(mainHwnd, nCmdShow);
   UpdateWindow(mainHwnd);
 
-  appendLog(std::string(tr("OpenSynergy 0.0.5 已就绪。配置文件：", "OpenSynergy 0.0.5 ready. Config: ")) + g_configPathUtf8);
+  appendLog(std::string(tr("OpenSynergy 0.0.6 已就绪。配置文件：", "OpenSynergy 0.0.6 ready. Config: ")) + g_configPathUtf8);
   if (g_cfg.autoStartSharing && osyn::queryWindowsServiceState() != osyn::ServiceState::Running) {
     startStop();
   }

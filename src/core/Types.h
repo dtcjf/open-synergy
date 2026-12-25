@@ -35,8 +35,9 @@ struct AppConfig {
   Role role = Role::Server;
   std::string name = "MyComputer";
   std::string listenHost = "0.0.0.0";
+  std::string networkInterface;          // ""/"auto" = all NICs; else stable NIC ID, IPv4, or display name
   int port = 24800;
-  std::string serverHost = "127.0.0.1";  // client role: address of the server (host machine)
+  std::string serverHost = "127.0.0.1";  // client role: host IP/hostname (or comma-separated fallback IPs)
   int serverPort = 24800;
   Backend backend = Backend::Real;
 

@@ -73,6 +73,7 @@ class Engine {
   LiveEngineOptions liveOptionsSnapshot() const;
   void updateLiveOptions(const LiveEngineOptions& opts);
   std::pair<std::string, int> connectedServerEndpoint() const;
+  std::string boundLocalAddress() const;
   void resetHostHeldKeys();
   void recenterRemoteParkIfActive();
 
@@ -223,8 +224,11 @@ class Engine {
   std::shared_ptr<TcpConnection> listener_;
   std::shared_ptr<TcpConnection> serverConn_;  // client role
   std::string serverFingerprint_;
+  std::string activeLocalIp_;
   bool serverEncrypted_ = false;
   mutable std::mutex serverConnMu_;
+  std::string boundListenTarget_;
+  std::string lastInterfaceSig_;
 
   std::mutex transitionMu_;
   uint64_t appliedTransitionSeq_ = 0;
@@ -243,6 +247,8 @@ class Engine {
 
   mutable std::mutex stateMu_;
   LiveEngineOptions liveOpts_;
+  std::string activeServerHost_;
+  int activeServerPort_ = 24800;
   uint64_t transitionSeq_ = 0;
   std::string active_;                        // server role: "" = host, else client screen name
   int virtualX_ = 0, virtualY_ = 0;           // server role: cursor pos in layout coords

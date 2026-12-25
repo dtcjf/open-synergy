@@ -621,6 +621,10 @@ static NSString* g_configPath = nil;
   int selectedScreenIndex;
   std::string primaryLanIp;
   std::string allLanIps;
+  std::vector<osyn::NetworkInterface> cachedNics;
+  std::string lastNicsSig;
+  std::string selectedLocalNicId;
+  int nicPollCounter;
   int localScreenW;
   int localScreenH;
   BOOL lastPermOk;
@@ -713,8 +717,9 @@ static NSString* g_configPath = nil;
   NSTextField* nameField;
   NSTextField* portLabel;
   NSTextField* portField;
+  NSTextField* ovBindSummaryLabel;
   NSTextField* ipCaptionLabel;
-  NSTextField* ipValueLabel;
+  NSPopUpButton* ipPopup;
   NSButton* copyIpBtn;
   NSButton* refreshIpBtn;
   HairlineView* ovNetDivider;
@@ -848,6 +853,8 @@ static NSString* g_configPath = nil;
   NSBox* setAdvCard;
   NSTextField* setAdvTitle;
   NSButton* discoveryCheck;
+  NSTextField* netIfaceLabel;
+  NSPopUpButton* netIfacePopup;
   NSTextField* backendLabel;
   NSPopUpButton* backendPopup;
   NSTextField* configPathCaption;
@@ -1024,7 +1031,7 @@ static NSString* g_configPath = nil;
   BOOL wantBrowser = (!engine && cfg.discoveryEnabled && cfg.role == osyn::Role::Client &&
                       activePage == NavPage::Overview && mainWindow && mainWindow.visible);
   if (wantBrowser) {
-    uiDiscovery.startClientBrowser(cfg.discoveryPort);
+    uiDiscovery.startClientBrowser(cfg.discoveryPort, cfg.networkInterface);
   } else if (!engine) {
     uiDiscovery.stop();
   }
@@ -1279,7 +1286,7 @@ static NSString* g_configPath = nil;
   BOOL running = (engine != nullptr);
 
   syncingUI = YES;
-  brandSubLabel.stringValue = [NSString stringWithFormat:@"v0.0.5 · %@",
+  brandSubLabel.stringValue = [NSString stringWithFormat:@"v0.0.6 · %@",
                                isClient ? nsTr("被控机", "Client") : nsTr("主机", "Host")];
 
   roleSegment.selectedSegment = isClient ? 1 : 0;
@@ -1334,6 +1341,7 @@ static NSString* g_configPath = nil;
   requirePairCheck.enabled = !running && cfg.encryptionEnabled;
   pinField.enabled = !running && cfg.encryptionEnabled && cfg.requirePairing;
   discoveryCheck.enabled = !running;
+  if (netIfacePopup) netIfacePopup.enabled = !running;
 
   BOOL clipOn = cfg.clipboardSync;
   clipMaxField.enabled = clipOn;
@@ -1356,7 +1364,14 @@ static NSString* g_configPath = nil;
   ovClientSection.hidden = !isClient;
   ovReturnHostBtn.hidden = !(running && !isClient && !activeScreenName.empty());
 
-  ipValueLabel.stringValue = allLanIps.empty() ? nsTr("未检测到", "Not detected") : nsStr(allLanIps);
+  [self rebuildNicPopups];
+  if (ovBindSummaryLabel) {
+    ovBindSummaryLabel.stringValue = nsStr(osyn::ui::formatBindModeSummary(cfg, cachedNics));
+    BOOL offlineBind = !osyn::isWildcardInterfaceSelector(cfg.networkInterface) &&
+                       osyn::ui::findInterfaceIndexBySelector(cachedNics, cfg.networkInterface) < 0;
+    ovBindSummaryLabel.textColor = offlineBind ? [NSColor systemOrangeColor] : [NSColor secondaryLabelColor];
+  }
+  if (ipPopup) ipPopup.enabled = !cachedNics.empty();
   copyIpBtn.enabled = !primaryLanIp.empty();
 
   startButton.title = running ? nsTr("停止共享", "Stop Sharing") : nsTr("启动共享", "Start Sharing");
@@ -1404,17 +1419,70 @@ static NSString* g_configPath = nil;
   [self syncDiscoveryBrowserState];
 }
 
-- (void)refreshLanIps:(BOOL)logResult {
-  auto ips = osyn::localIPv4Addresses();
-  primaryLanIp = ips.empty() ? "" : ips[0];
-  allLanIps.clear();
-  for (size_t i = 0; i < ips.size(); ++i) {
-    if (i) allLanIps += " / ";
-    allLanIps += ips[i];
+- (void)rebuildNicPopups {
+  BOOL prevSync = syncingUI;
+  syncingUI = YES;
+  int boundIdx = osyn::ui::findInterfaceIndexBySelector(cachedNics, cfg.networkInterface);
+
+  if (ipPopup) {
+    [ipPopup removeAllItems];
+    if (cachedNics.empty()) {
+      [ipPopup addItemWithTitle:nsTr("未检测到可用网卡", "No active adapter detected")];
+      primaryLanIp.clear();
+    } else {
+      for (size_t i = 0; i < cachedNics.size(); ++i) {
+        BOOL isBound = (int(i) == boundIdx);
+        [ipPopup addItemWithTitle:nsStr(osyn::ui::formatNetworkInterfaceLabel(cachedNics[i], isBound))];
+      }
+      int sel = -1;
+      if (!selectedLocalNicId.empty()) {
+        sel = osyn::ui::findInterfaceIndexBySelector(cachedNics, selectedLocalNicId);
+      }
+      if (sel < 0 && boundIdx >= 0) sel = boundIdx;
+      if (sel < 0) sel = 0;
+      [ipPopup selectItemAtIndex:sel];
+      selectedLocalNicId = cachedNics[size_t(sel)].id;
+      primaryLanIp = cachedNics[size_t(sel)].ip;
+    }
   }
+
+  if (netIfacePopup) {
+    [netIfacePopup removeAllItems];
+    [netIfacePopup addItemWithTitle:nsStr(osyn::ui::formatAutoInterfaceLabel(cachedNics))];
+    for (const auto& ni : cachedNics) {
+      [netIfacePopup addItemWithTitle:nsStr(osyn::ui::formatNetworkInterfaceLabel(ni, false))];
+    }
+    if (osyn::isWildcardInterfaceSelector(cfg.networkInterface)) {
+      [netIfacePopup selectItemAtIndex:0];
+    } else if (boundIdx >= 0) {
+      [netIfacePopup selectItemAtIndex:boundIdx + 1];
+    } else {
+      NSString* offlineTitle = [NSString stringWithFormat:@"%@%@",
+                                nsTr("⚠ 已绑定（当前离线）：", "⚠ Bound (offline): "),
+                                nsStr(cfg.networkInterface)];
+      [netIfacePopup addItemWithTitle:offlineTitle];
+      [netIfacePopup selectItemAtIndex:NSInteger(cachedNics.size()) + 1];
+    }
+  }
+  syncingUI = prevSync;
+}
+
+- (void)refreshLanIps:(BOOL)logResult {
+  auto rawNics = osyn::listNetworkInterfaces(true);
+  cachedNics.clear();
+  for (auto& ni : rawNics) {
+    if (!ni.isFakeIpTun) cachedNics.push_back(std::move(ni));
+  }
+  lastNicsSig = osyn::ui::computeInterfacesSignature(cachedNics);
+  allLanIps.clear();
+  for (size_t i = 0; i < cachedNics.size(); ++i) {
+    if (i) allLanIps += " / ";
+    allLanIps += cachedNics[i].displayName + " " + cachedNics[i].ip;
+  }
+  [self rebuildNicPopups];
   [self refreshAllViews];
   if (logResult) {
-    [self appendLog:[NSString stringWithFormat:@"%@：%@", nsTr("已刷新局域网 IP", "Refreshed LAN IP"),
+    [self appendLog:[NSString stringWithFormat:@"%@：%@", nsTr("已刷新网卡与 IP", "Refreshed NICs & IPs"),
                      allLanIps.empty() ? nsTr("未检测到", "None") : nsStr(allLanIps)]];
   }
 }
@@ -1637,6 +1705,41 @@ static NSString* g_configPath = nil;
   [self setLangPref:osyn::i18n::langPrefFromIndex(int([sender indexOfSelectedItem]))];
 }
 
+- (void)ipPopupChanged:(NSPopUpButton*)sender {
+  if (syncingUI || !sender) return;
+  NSInteger idx = [sender indexOfSelectedItem];
+  if (idx >= 0 && idx < (NSInteger)cachedNics.size()) {
+    selectedLocalNicId = cachedNics[size_t(idx)].id;
+    primaryLanIp = cachedNics[size_t(idx)].ip;
+    copyIpBtn.enabled = !primaryLanIp.empty();
+    [self syncTrayAndMenus];
+    if (tableView) [tableView reloadData];
+    if (!engine) {
+      [self setLiveStatusDotColor:[NSColor tertiaryLabelColor]
+                      primaryText:nsTr("未启动 — 点击右上角「启动共享」开始", "Stopped — click Start Sharing to begin")
+                       shortTitle:nsTr("未启动", "Stopped")
+                         shortSub:nsStr(primaryLanIp)];
+    }
+  }
+}
+
+- (void)netIfacePopupChanged:(NSPopUpButton*)sender {
+  if (syncingUI || engine || !sender) return;
+  NSInteger idx = [sender indexOfSelectedItem];
+  if (idx <= 0) {
+    cfg.networkInterface.clear();
+    if (!osyn::isWildcardInterfaceSelector(cfg.listenHost)) cfg.listenHost = "0.0.0.0";
+  } else if (idx <= (NSInteger)cachedNics.size()) {
+    cfg.networkInterface = cachedNics[size_t(idx - 1)].id;
+    cfg.listenHost = "0.0.0.0";
+    selectedLocalNicId = cfg.networkInterface;
+  } else {
+    return;  // Offline placeholder selected; preserve current selector unchanged.
+  }
+  [self markConfigDirty:YES];
+  [self refreshAllViews];
+}
+
 - (void)copyIpAction:(id)sender {
   (void)sender;
   if (primaryLanIp.empty()) return;
@@ -1652,7 +1755,7 @@ static NSString* g_configPath = nil;
   (void)sender;
   if (engine) engine->refreshDiscovery();
   else {
-    uiDiscovery.startClientBrowser(cfg.discoveryPort);
+    uiDiscovery.startClientBrowser(cfg.discoveryPort, cfg.networkInterface);
     uiDiscovery.sendProbeNow();
   }
   dispatch_after(dispatch_time(DISPATCH_TIME_NOW, int64_t(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -1824,7 +1927,7 @@ static NSString* g_configPath = nil;
 - (void)showAboutAction:(id)sender {
   (void)sender;
   NSAlert* alert = [[[NSAlert alloc] init] autorelease];
-  alert.messageText = @"OpenSynergy 0.0.5";
+  alert.messageText = @"OpenSynergy 0.0.6";
   alert.informativeText = [NSString stringWithFormat:@"%@\n\n%@: %@",
                            nsUtf8(osyn::ui::appSubtitle()),
                            nsTr("配置文件", "Config"), [self defaultConfigPath]];
@@ -1890,6 +1993,7 @@ static NSString* g_configPath = nil;
   portLabel.stringValue = nsTr("端口", "Port");
   portField.toolTip = nsUtf8(osyn::ui::tooltipPort());
   ipCaptionLabel.stringValue = nsTr("本机 IP", "LAN IP");
+  if (ipPopup) ipPopup.toolTip = nsUtf8(osyn::ui::tooltipCopyIp());
   copyIpBtn.title = nsTr("复制", "Copy");
   copyIpBtn.toolTip = nsUtf8(osyn::ui::tooltipCopyIp());
   refreshIpBtn.title = nsTr("刷新", "Refresh");
@@ -1995,9 +2099,11 @@ static NSString* g_configPath = nil;
   pinField.placeholderString = nsTr("6 位数字（留空启动时自动生成）", "6 digits (auto-generated if empty)");
   fpCaptionLabel.stringValue = nsTr("本机身份指纹", "Local Identity FP");
 
-  setAdvTitle.stringValue = nsTr("局域网发现与高级参数", "LAN Discovery & Advanced");
-  discoveryCheck.title = nsTr("启用局域网 UDP 自动发现（自动扫描主机并追踪 DHCP IP 变化）",
-                              "Enable LAN UDP Auto-Discovery (discover hosts & track DHCP IP changes)");
+  setAdvTitle.stringValue = nsTr("局域网发现、网卡绑定与高级参数", "LAN Discovery, Network Interface & Advanced");
+  discoveryCheck.title = nsTr("启用局域网 UDP 自动发现（多网卡并发扫描主机并追踪 IP 变化）",
+                              "Enable LAN UDP Auto-Discovery (multi-NIC scan & track IP changes)");
+  netIfaceLabel.stringValue = nsTr("绑定网卡", "Bind NIC");
+  if (netIfacePopup) netIfacePopup.toolTip = nsUtf8(osyn::ui::tooltipNetworkInterface());
   backendLabel.stringValue = nsTr("输入捕获后端", "Input Backend");
   syncingUI = YES;
   [backendPopup removeAllItems];
@@ -2016,7 +2122,7 @@ static NSString* g_configPath = nil;
   clearLogButton.title = nsTr("清空", "Clear");
 
   // Help
-  helpVersionLabel.stringValue = @"OpenSynergy 0.0.5";
+  helpVersionLabel.stringValue = @"OpenSynergy 0.0.6";
   helpSubtitleLabel.stringValue = nsUtf8(osyn::ui::appSubtitle());
   helpShortcutsTitle.stringValue = nsTr("主机端全局快捷键", "Host Global Hotkeys");
   helpShortcutsLabel.stringValue = nsStr(osyn::ui::localizedShortcutsGuide());
@@ -2032,6 +2138,14 @@ static NSString* g_configPath = nil;
   (void)timer;
   BOOL permNow = [self checkAccessibilityGranted];
   if (permNow != lastPermOk) [self updatePermissionUI];
+  if (mainWindow && mainWindow.visible && (++nicPollCounter % 6) == 0) {
+    auto rawNics = osyn::listNetworkInterfaces(true);
+    std::vector<osyn::NetworkInterface> filtered;
+    for (auto& ni : rawNics) if (!ni.isFakeIpTun) filtered.push_back(std::move(ni));
+    if (osyn::ui::computeInterfacesSignature(filtered) != lastNicsSig) {
+      [self refreshLanIps:NO];
+    }
+  }
   if (activePage == NavPage::Overview && cfg.role == osyn::Role::Client && mainWindow.visible) {
     [self refreshDiscoveredHostsPopup];
   }
@@ -2165,7 +2279,10 @@ static NSString* g_configPath = nil;
   NSString* idf = col.identifier;
   if ([idf isEqualToString:@"name"]) return [NSString stringWithFormat:@"%@%@", s.isHost ? @"★ " : @"", nsStr(s.name)];
   if ([idf isEqualToString:@"status"]) return nsStr(osyn::ui::formatScreenStatusText(s, online, isActive));
-  if ([idf isEqualToString:@"ip"]) return s.ip.empty() ? (s.isHost && !primaryLanIp.empty() ? nsStr(primaryLanIp) : @"-") : nsStr(s.ip);
+  if ([idf isEqualToString:@"ip"]) {
+    if (s.isHost) return nsStr(osyn::ui::formatHostTableIp(cfg, cachedNics, primaryLanIp));
+    return s.ip.empty() ? @"-" : nsStr(s.ip);
+  }
   if ([idf isEqualToString:@"opts"]) return nsStr(osyn::ui::formatClientOptionsSummary(s));
   if ([idf isEqualToString:@"size"]) return [NSString stringWithFormat:@"%d × %d", s.w, s.h];
   return @"";
@@ -2476,83 +2593,86 @@ static NSString* g_configPath = nil;
   overviewPage.frame = stageRect;
   {
     double py = 0.0;
-    double card1H = 116.0;
+    double card1H = 108.0;
     ovStatusCard.frame = NSMakeRect(0, py, sW, card1H);
     {
       double retW = 92.0;
-      ovReturnHostBtn.frame = NSMakeRect(sW - 16 - retW, 13, retW, 26);
-      ovStatusDot.frame = NSMakeRect(16, 15, 16, 20);
-      ovStatusLabel.frame = NSMakeRect(34, 15, std::max(180.0, sW - 50 - (ovReturnHostBtn.hidden ? 0 : retW + 10)), 20);
+      ovReturnHostBtn.frame = NSMakeRect(sW - 16 - retW, 11, retW, 26);
+      ovStatusDot.frame = NSMakeRect(16, 13, 16, 20);
+      ovStatusLabel.frame = NSMakeRect(34, 13, std::max(180.0, sW - 50 - (ovReturnHostBtn.hidden ? 0 : retW + 10)), 20);
 
-      ovRoleCaption.frame = NSMakeRect(16, 51, 76, 18);
-      roleSegment.frame = NSMakeRect(96, 46, 276, 26);
-      roleDescLabel.frame = NSMakeRect(16, 82, sW - 32, 22);
+      ovRoleCaption.frame = NSMakeRect(16, 47, 76, 18);
+      roleSegment.frame = NSMakeRect(96, 42, 276, 26);
+      roleDescLabel.frame = NSMakeRect(16, 76, sW - 32, 22);
     }
-    py += card1H + 12.0;
+    py += card1H + 10.0;
 
-    double card2H = (cfg.role == osyn::Role::Client) ? 186.0 : 168.0;
+    double card2H = (cfg.role == osyn::Role::Client) ? 204.0 : 192.0;
     ovNetCard.frame = NSMakeRect(0, py, sW, card2H);
     {
-      ovNetTitle.frame = NSMakeRect(16, 12, sW - 32, 18);
-      double ry = 40.0;
-      nameCaptionLabel.frame = NSMakeRect(16, ry + 3, 62, 18);
-      double nameW = std::min(180.0, std::max(110.0, sW * 0.24));
-      nameField.frame = NSMakeRect(80, ry, nameW, 24);
+      ovNetTitle.frame = NSMakeRect(16, 10, sW - 32, 18);
+      double ry1 = 36.0;
+      nameCaptionLabel.frame = NSMakeRect(16, ry1 + 3, 62, 18);
+      double nameW = std::min(190.0, std::max(120.0, sW * 0.28));
+      nameField.frame = NSMakeRect(80, ry1, nameW, 24);
       double px = 80 + nameW + 14;
-      portLabel.frame = NSMakeRect(px, ry + 3, 38, 18);
-      portField.frame = NSMakeRect(px + 40, ry, 68, 24);
-      double ipx = px + 40 + 68 + 16;
+      portLabel.frame = NSMakeRect(px, ry1 + 3, 38, 18);
+      portField.frame = NSMakeRect(px + 40, ry1, 68, 24);
+      double bindX = px + 40 + 68 + 14;
+      ovBindSummaryLabel.frame = NSMakeRect(bindX, ry1 + 3, std::max(100.0, sW - 16 - bindX), 18);
+
+      double ry2 = 68.0;
       double refW = 56.0, cpW = 56.0;
-      refreshIpBtn.frame = NSMakeRect(sW - 16 - refW, ry, refW, 24);
-      copyIpBtn.frame = NSMakeRect(sW - 16 - refW - 6 - cpW, ry, cpW, 24);
-      ipCaptionLabel.frame = NSMakeRect(ipx, ry + 3, 52, 18);
-      ipValueLabel.frame = NSMakeRect(ipx + 54, ry + 3, std::max(80.0, sW - 16 - refW - 6 - cpW - 8 - (ipx + 54)), 18);
+      refreshIpBtn.frame = NSMakeRect(sW - 16 - refW, ry2, refW, 24);
+      copyIpBtn.frame = NSMakeRect(sW - 16 - refW - 6 - cpW, ry2, cpW, 24);
+      ipCaptionLabel.frame = NSMakeRect(16, ry2 + 3, 62, 18);
+      ipPopup.frame = NSMakeRect(80, ry2 - 1, std::max(160.0, sW - 16 - refW - 6 - cpW - 8 - 80), 25);
 
-      ovNetDivider.frame = NSMakeRect(16, 76, sW - 32, 1.0);
+      ovNetDivider.frame = NSMakeRect(16, 102, sW - 32, 1.0);
 
-      ovHostSection.frame = NSMakeRect(0, 84, sW, card2H - 84);
+      ovHostSection.frame = NSMakeRect(0, 110, sW, card2H - 110);
       {
-        ovHostStatsLabel.frame = NSMakeRect(16, 4, sW - 32, 18);
-        ovHostSecLabel.frame = NSMakeRect(16, 26, sW - 32, 18);
-        ovGoScreensBtn.frame = NSMakeRect(16, 50, 206, 26);
-        ovGoSecurityBtn.frame = NSMakeRect(230, 50, 174, 26);
+        ovHostStatsLabel.frame = NSMakeRect(16, 2, sW - 32, 18);
+        ovHostSecLabel.frame = NSMakeRect(16, 24, sW - 32, 18);
+        ovGoScreensBtn.frame = NSMakeRect(16, 48, 206, 26);
+        ovGoSecurityBtn.frame = NSMakeRect(230, 48, 174, 26);
       }
-      ovClientSection.frame = NSMakeRect(0, 84, sW, card2H - 84);
+      ovClientSection.frame = NSMakeRect(0, 110, sW, card2H - 110);
       {
-        serverLabel.frame = NSMakeRect(16, 7, 62, 18);
-        serverHostField.frame = NSMakeRect(80, 4, 190, 24);
-        clientConnLabel.frame = NSMakeRect(282, 7, std::max(120.0, sW - 298), 18);
+        serverLabel.frame = NSMakeRect(16, 5, 62, 18);
+        serverHostField.frame = NSMakeRect(80, 2, 220, 24);
+        clientConnLabel.frame = NSMakeRect(312, 5, std::max(120.0, sW - 328), 18);
 
-        discLabel.frame = NSMakeRect(16, 41, 74, 18);
+        discLabel.frame = NSMakeRect(16, 37, 74, 18);
         double uW = 60.0, scW = 60.0;
-        discUseBtn.frame = NSMakeRect(sW - 16 - uW, 38, uW, 24);
-        discScanBtn.frame = NSMakeRect(sW - 16 - uW - 6 - scW, 38, scW, 24);
-        discPopup.frame = NSMakeRect(92, 37, std::max(140.0, sW - 92 - 16 - uW - scW - 14), 25);
+        discUseBtn.frame = NSMakeRect(sW - 16 - uW, 34, uW, 24);
+        discScanBtn.frame = NSMakeRect(sW - 16 - uW - 6 - scW, 34, scW, 24);
+        discPopup.frame = NSMakeRect(92, 33, std::max(140.0, sW - 92 - 16 - uW - scW - 14), 25);
 
-        ovClientSecLabel.frame = NSMakeRect(16, 72, sW - 32, 18);
+        ovClientSecLabel.frame = NSMakeRect(16, 68, sW - 32, 18);
       }
     }
-    py += card2H + 12.0;
+    py += card2H + 10.0;
 
-    double card3H = 122.0;
+    double card3H = 114.0;
     ovQuickCard.frame = NSMakeRect(0, py, sW, card3H);
     {
-      ovQuickTitle.frame = NSMakeRect(16, 12, sW - 32, 18);
+      ovQuickTitle.frame = NSMakeRect(16, 10, sW - 32, 18);
       double moreW = 86.0;
-      ovClipMoreBtn.frame = NSMakeRect(sW - 16 - moreW, 37, moreW, 24);
-      ovClipCheck.frame = NSMakeRect(16, 39, 200, 20);
-      ovClipSummaryLabel.frame = NSMakeRect(220, 41, std::max(100.0, sW - 220 - 16 - moreW - 10), 17);
+      ovClipMoreBtn.frame = NSMakeRect(sW - 16 - moreW, 33, moreW, 24);
+      ovClipCheck.frame = NSMakeRect(16, 35, 200, 20);
+      ovClipSummaryLabel.frame = NSMakeRect(220, 37, std::max(100.0, sW - 220 - 16 - moreW - 10), 17);
 
-      ovQuickDivider.frame = NSMakeRect(16, 72, sW - 32, 1.0);
+      ovQuickDivider.frame = NSMakeRect(16, 66, sW - 32, 1.0);
 
-      ovLangLabel.frame = NSMakeRect(16, 86, 134, 18);
-      ovLangPopup.frame = NSMakeRect(154, 82, 168, 25);
+      ovLangLabel.frame = NSMakeRect(16, 79, 134, 18);
+      ovLangPopup.frame = NSMakeRect(154, 75, 168, 25);
 
       double permBtnW = 86.0;
-      ovPermActionBtn.frame = NSMakeRect(sW - 16 - permBtnW, 83, permBtnW, 24);
+      ovPermActionBtn.frame = NSMakeRect(sW - 16 - permBtnW, 76, permBtnW, 24);
       double permAreaX = std::max(344.0, sW - 16 - permBtnW - 196);
-      ovPermCaption.frame = NSMakeRect(permAreaX, 86, 86, 18);
-      ovPermStatusLabel.frame = NSMakeRect(permAreaX + 88, 86, std::max(60.0, sW - 16 - permBtnW - 8 - (permAreaX + 88)), 18);
+      ovPermCaption.frame = NSMakeRect(permAreaX, 79, 86, 18);
+      ovPermStatusLabel.frame = NSMakeRect(permAreaX + 88, 79, std::max(60.0, sW - 16 - permBtnW - 8 - (permAreaX + 88)), 18);
     }
   }
 
@@ -2714,14 +2834,16 @@ static NSString* g_configPath = nil;
       fpValueLabel.frame = NSMakeRect(112, 144, std::max(160.0, sW - 128), 18);
       ty += c1H + 12.0;
 
-      double c2H = 132.0;
+      double c2H = 166.0;
       setAdvCard.frame = NSMakeRect(0, ty, sW, c2H);
       setAdvTitle.frame = NSMakeRect(16, 12, sW - 32, 18);
       discoveryCheck.frame = NSMakeRect(16, 38, sW - 32, 20);
-      backendLabel.frame = NSMakeRect(16, 69, 98, 18);
-      backendPopup.frame = NSMakeRect(118, 65, 246, 25);
-      configPathCaption.frame = NSMakeRect(16, 100, 98, 18);
-      configPathValue.frame = NSMakeRect(118, 100, std::max(160.0, sW - 134), 18);
+      netIfaceLabel.frame = NSMakeRect(16, 70, 98, 18);
+      netIfacePopup.frame = NSMakeRect(118, 66, std::max(240.0, sW - 134), 25);
+      backendLabel.frame = NSMakeRect(16, 103, 98, 18);
+      backendPopup.frame = NSMakeRect(118, 99, 246, 25);
+      configPathCaption.frame = NSMakeRect(16, 134, 98, 18);
+      configPathValue.frame = NSMakeRect(118, 134, std::max(160.0, sW - 134), 18);
     }
   }
 
@@ -2797,6 +2919,7 @@ static NSString* g_configPath = nil;
   (void)n;
   engine = nullptr;
   selectedScreenIndex = -1;
+  nicPollCounter = 0;
   localScreenW = 1920; localScreenH = 1080;
   lastPermOk = NO;
   quittingApp = NO;
@@ -2865,7 +2988,7 @@ static NSString* g_configPath = nil;
 
   brandTitleLabel = [self mkLabel:@"OpenSynergy" font:[NSFont systemFontOfSize:14.5 weight:NSFontWeightBold] color:[NSColor labelColor]];
   [sidebarView addSubview:brandTitleLabel];
-  brandSubLabel = [self mkLabel:@"v0.0.5" font:[NSFont systemFontOfSize:11] color:[NSColor secondaryLabelColor]];
+  brandSubLabel = [self mkLabel:@"v0.0.6" font:[NSFont systemFontOfSize:11] color:[NSColor secondaryLabelColor]];
   [sidebarView addSubview:brandSubLabel];
 
   for (int i = 0; i < osyn::ui::kNavPageCount; ++i) {
@@ -2980,11 +3103,16 @@ static NSString* g_configPath = nil;
   [ovNetCard.contentView addSubview:portLabel];
   portField = [self mkInput:@"24800" placeholder:@"24800" tooltip:nullptr];
   [ovNetCard.contentView addSubview:portField];
+  ovBindSummaryLabel = [self mkLabel:@"" font:small11 color:[NSColor secondaryLabelColor]];
+  ovBindSummaryLabel.alignment = NSTextAlignmentRight;
+  [ovNetCard.contentView addSubview:ovBindSummaryLabel];
   ipCaptionLabel = [self mkLabel:@"" font:reg12 color:[NSColor secondaryLabelColor]];
   [ovNetCard.contentView addSubview:ipCaptionLabel];
-  ipValueLabel = [self mkLabel:@"" font:mono12 color:[NSColor labelColor]];
-  ipValueLabel.selectable = YES;
-  [ovNetCard.contentView addSubview:ipValueLabel];
+  ipPopup = [[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO] autorelease];
+  ipPopup.font = mono12;
+  ipPopup.target = self;
+  ipPopup.action = @selector(ipPopupChanged:);
+  [ovNetCard.contentView addSubview:ipPopup];
   copyIpBtn = [self mkButton:@"" action:@selector(copyIpAction:) tooltip:nullptr];
   copyIpBtn.controlSize = NSControlSizeSmall;
   [ovNetCard.contentView addSubview:copyIpBtn];
@@ -3009,7 +3137,7 @@ static NSString* g_configPath = nil;
   [ovNetCard.contentView addSubview:ovClientSection];
   serverLabel = [self mkLabel:@"" font:reg12 color:[NSColor secondaryLabelColor]];
   [ovClientSection addSubview:serverLabel];
-  serverHostField = [self mkInput:@"127.0.0.1" placeholder:@"192.168.1.20" tooltip:nullptr];
+  serverHostField = [self mkInput:@"127.0.0.1" placeholder:@"192.168.1.20 (or ip1, ip2)" tooltip:nullptr];
   [ovClientSection addSubview:serverHostField];
   clientConnLabel = [self mkLabel:@"" font:small11 color:[NSColor secondaryLabelColor]];
   [ovClientSection addSubview:clientConnLabel];
@@ -3287,6 +3415,12 @@ static NSString* g_configPath = nil;
   [setAdvCard.contentView addSubview:setAdvTitle];
   discoveryCheck = [self mkCheck:@"" action:@selector(configControlChanged:)];
   [setAdvCard.contentView addSubview:discoveryCheck];
+  netIfaceLabel = [self mkLabel:@"" font:reg12 color:[NSColor secondaryLabelColor]];
+  [setAdvCard.contentView addSubview:netIfaceLabel];
+  netIfacePopup = [[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO] autorelease];
+  netIfacePopup.target = self;
+  netIfacePopup.action = @selector(netIfacePopupChanged:);
+  [setAdvCard.contentView addSubview:netIfacePopup];
   backendLabel = [self mkLabel:@"" font:reg12 color:[NSColor secondaryLabelColor]];
   [setAdvCard.contentView addSubview:backendLabel];
   backendPopup = [[[NSPopUpButton alloc] initWithFrame:NSZeroRect pullsDown:NO] autorelease];
@@ -3341,7 +3475,7 @@ static NSString* g_configPath = nil;
 
   helpTopCard = [self mkCardBox];
   [helpPage addSubview:helpTopCard];
-  helpVersionLabel = [self mkLabel:@"OpenSynergy 0.0.5" font:[NSFont systemFontOfSize:14 weight:NSFontWeightBold] color:[NSColor labelColor]];
+  helpVersionLabel = [self mkLabel:@"OpenSynergy 0.0.6" font:[NSFont systemFontOfSize:14 weight:NSFontWeightBold] color:[NSColor labelColor]];
   [helpTopCard.contentView addSubview:helpVersionLabel];
   helpSubtitleLabel = [self mkLabel:@"" font:small11 color:[NSColor secondaryLabelColor]];
   [helpTopCard.contentView addSubview:helpSubtitleLabel];
@@ -3375,8 +3509,8 @@ static NSString* g_configPath = nil;
   [self selectSettingsTab:SettingsTab::General];
   [self selectPage:NavPage::Overview];
   [self refreshLanIps:NO];
-  [self appendLog:[NSString stringWithFormat:nsTr("OpenSynergy 0.0.5 已就绪。配置文件：%@",
-                                                  "OpenSynergy 0.0.5 ready. Config: %@"), [self defaultConfigPath]]];
+  [self appendLog:[NSString stringWithFormat:nsTr("OpenSynergy 0.0.6 已就绪。配置文件：%@",
+                                                  "OpenSynergy 0.0.6 ready. Config: %@"), [self defaultConfigPath]]];
 
   statusTimer = [NSTimer scheduledTimerWithTimeInterval:0.5
                                                  target:self
@@ -3419,7 +3553,7 @@ int main(int argc, const char* argv[]) {
   const char* cfgArg = nullptr;
   for (int i = 1; i < argc; ++i) {
     if (std::strcmp(argv[i], "--help") == 0 || std::strcmp(argv[i], "-h") == 0) {
-      std::printf("OpenSynergy 0.0.5 (macOS GUI). Headless runs: use open-synergy-cli --help\n");
+      std::printf("OpenSynergy 0.0.6 (macOS GUI). Headless runs: use open-synergy-cli --help\n");
       return 0;
     }
     if (std::strcmp(argv[i], "--config") == 0 && i + 1 < argc) {

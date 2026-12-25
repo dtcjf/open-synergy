@@ -41,9 +41,9 @@ inline constexpr const char* kTooltipPortEn =
     "LAN TCP port (default 24800).\nHost and Client must use the same port, and the Host firewall must allow inbound TCP on this port.";
 
 inline constexpr const char* kTooltipServerHost =
-    u8"仅被控机模式需要填写：请输入主机窗口顶部显示的「本机局域网 IP」（例如 192.168.1.20）。";
+    u8"仅被控机模式需要填写：请输入主机窗口显示的「本机 IP」（例如 192.168.1.20）。\n多网卡主机支持用英文逗号分隔多个备用地址（例如 10.0.0.1, 192.168.1.20），连接时会自动并发竞速并故障切换。";
 inline constexpr const char* kTooltipServerHostEn =
-    "Required in Client mode: enter the Host's Local LAN IP (e.g. 192.168.1.20) or pick one via LAN Discovery.";
+    "Required in Client mode: enter the Host's LAN IP (e.g. 192.168.1.20) or pick one via LAN Discovery.\nMulti-NIC hosts support comma-separated fallback IPs (e.g. 10.0.0.1, 192.168.1.20) with parallel fast connect.";
 
 inline constexpr const char* kTooltipBackend =
     u8"输入捕获与注入方式：\n• 真实键鼠 (默认)：正常使用时请选择此项。\n• 虚拟测试 (Null)：不捕获也不注入真实键鼠，仅用于无权限连通性调试。";
@@ -56,9 +56,14 @@ inline constexpr const char* kTooltipSaveConfigEn =
     "Save the current role, network settings, UI language, and screen layout to ~/.open-synergy.conf for automatic loading next launch.";
 
 inline constexpr const char* kTooltipCopyIp =
-    u8"复制本机局域网 IP 到剪贴板，便于粘贴到被控机的「主机 IP」栏。";
+    u8"复制当前下拉框选中网卡的纯 IPv4 地址到剪贴板，便于粘贴到被控机的「主机 IP」栏。";
 inline constexpr const char* kTooltipCopyIpEn =
-    "Copy this machine's LAN IP address to the clipboard so you can paste it into a Client's Host IP field.";
+    "Copy the currently selected adapter's IPv4 address to the clipboard for pasting into a Client's Host IP field.";
+
+inline constexpr const char* kTooltipNetworkInterface =
+    u8"选择 OpenSynergy 绑定的网络接口：\n• 自动（全部物理网卡，推荐）：主机监听全部网卡并向所有物理局域网卡广播发现，被控机自动选择可达链路。\n• 指定网卡：主机仅在该网卡监听与广播，被控机强制从该网卡出站（适用于多网卡隔离、双机直连、VPN 或虚拟机网段）。";
+inline constexpr const char* kTooltipNetworkInterfaceEn =
+    "Choose which network interface OpenSynergy binds to:\n• Auto (All Physical NICs, recommended): Host listens & advertises on all physical LAN adapters; Client auto-selects reachable routes.\n• Specific NIC: pins Host listening/discovery or Client outbound traffic to that exact adapter (ideal for multi-NIC isolation, direct cable, VPN, or VMs).";
 
 inline constexpr const char* kClipboardSyncLabel = u8"同步剪贴板（文字/图片/文件）";
 
@@ -120,6 +125,7 @@ inline const char* tooltipServerHost() { return i18n::tr(kTooltipServerHost, kTo
 inline const char* tooltipBackend() { return i18n::tr(kTooltipBackend, kTooltipBackendEn); }
 inline const char* tooltipSaveConfig() { return i18n::tr(kTooltipSaveConfig, kTooltipSaveConfigEn); }
 inline const char* tooltipCopyIp() { return i18n::tr(kTooltipCopyIp, kTooltipCopyIpEn); }
+inline const char* tooltipNetworkInterface() { return i18n::tr(kTooltipNetworkInterface, kTooltipNetworkInterfaceEn); }
 inline const char* tooltipClipboardSync() { return i18n::tr(kTooltipClipboardSync, kTooltipClipboardSyncEn); }
 inline const char* tooltipLockScreenService() { return i18n::tr(kTooltipLockScreenService, kTooltipLockScreenServiceEn); }
 inline const char* tooltipLayoutCanvas() { return i18n::tr(kTooltipLayoutCanvas, kTooltipLayoutCanvasEn); }
@@ -170,10 +176,10 @@ inline constexpr const char* kFullHelpBody =
     u8"• 日志提示 unknown client：表示被控机的「本机名称」未添加到主机，或大小写不一致，请核对两端名称。\n"
     u8"• 光标移到边缘无法切换：请检查（1）主机屏幕布局画布中两屏之间是否显示「亮绿色粗边」；（2）被控机状态是否为「● 在线」；（3）macOS 权限是否已生效。\n\n"
 
-    u8"【六、安全加密、快捷键、语言设置与新特性（0.0.5）】\n"
+    u8"【六、安全加密、快捷键、语言设置、多网卡兼容与新特性（0.0.6）】\n"
     u8"• 界面语言设置：支持「跟随系统 / 简体中文 / English」，可在「概览」页、「偏好设置 → 常规与系统」、顶部菜单「视图 → 界面语言 / Language」及状态栏/系统托盘菜单中随时切换，全部页面与菜单立即生效并自动保存。\n"
     u8"• 端到端加密与配对（OSE2）：默认启用零依赖 OSE2 协议（Noise_XX + CPace-X25519 PAKE + ChaCha20-Poly1305），客户端自动 256 位 TOFU 钉扎服务端公钥并拦截中间人；可开启 PIN 配对/信任验证，新设备接入时主机顶部支持一键批准（加密模式下请确保主机与被控机均升级至 0.0.3 及以上版本）。\n"
-    u8"• 局域网自动发现：客户端可在「连接配置」中直接扫描并选中在线主机，DHCP 更换 IP 后可自动追踪。\n"
+    u8"• 局域网自动发现与多网卡兼容：支持多网卡并发广播与探测、同网段有线优先排序；概览页可按网卡名称查看并精确复制任意网卡 IP；「偏好设置 → 安全与高级」支持按需绑定指定物理/直连/VPN/虚拟网卡；被控机支持逗号分隔多个备用主机 IP 并发竞速连接。\n"
     u8"• 单机效率选项与防误触：在「控制机器列表」中可按被控机单独开启 Ctrl ↔ Cmd 互换、滚轮反转与指针倍率；在「连接配置」中可设置死角保护、切屏延迟、需按 Alt/Ctrl 或双击边缘切屏。\n"
     u8"• 全局快捷键（主机端）：Ctrl+Alt+Esc 紧急返回主机；Ctrl+Alt+1..9 或方向键快速切屏。\n"
     u8"• 流式剪贴板与跨机拖拽：大文件直接流式磁盘读写（极低内存占用），支持按类型过滤、传输取消与按需延迟拉取（Lazy）；按住左键将文件拖过绿边即可跨机传输。\n"

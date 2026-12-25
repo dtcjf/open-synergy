@@ -1169,6 +1169,227 @@ void testConnectCancelSpeed() {
   }
 }
 
+void testMultiNicCompatibility() {
+  // 1. Interface priority ranking: Wired+GW > WiFi+GW > Wired Direct > Bridge LinkLocal > Virtual > VPN > Fake-IP TUN
+  auto makeNic = [](const std::string& id, const std::string& name, const std::string& ip,
+                    uint32_t mask, uint8_t prefix, osyn::InterfaceKind kind,
+                    bool gw, uint32_t metric, bool p2p = false) {
+    osyn::NetworkInterface ni;
+    ni.id = id;
+    ni.displayName = name;
+    ni.ip = ip;
+    osyn::parseIPv4HostOrder(ip, ni.ipHostOrder);
+    ni.maskHostOrder = mask;
+    ni.prefixLen = prefix;
+    ni.kind = kind;
+    ni.hasGateway = gw;
+    ni.metric = metric;
+    ni.isRunning = true;
+    ni.isPointToPoint = p2p;
+    uint8_t a = uint8_t((ni.ipHostOrder >> 24) & 0xFFu);
+    uint8_t b = uint8_t((ni.ipHostOrder >> 16) & 0xFFu);
+    ni.isLinkLocal = (a == 169 && b == 254);
+    ni.isPrivateLan = (a == 192 && b == 168) || a == 10 || (a == 172 && b >= 16 && b <= 31);
+    ni.isCgnat = (a == 100 && b >= 64 && b <= 127);
+    ni.isFakeIpTun = (a == 198 && (b == 18 || b == 19));
+    ni.priorityScore = osyn::scoreNetworkInterface(ni);
+    return ni;
+  };
+
+  auto ethGw  = makeNic("en5", "USB 10/100/1000 LAN", "192.168.1.10", 0xFFFFFF00u, 24, osyn::InterfaceKind::Ethernet, true, 25);
+  auto wifiGw = makeNic("en0", "Wi-Fi", "192.168.1.25", 0xFFFFFF00u, 24, osyn::InterfaceKind::Wifi, true, 55);
+  auto ethDir = makeNic("{1111-2222}", "Ethernet Direct", "10.0.0.5", 0xFFFFFF00u, 24, osyn::InterfaceKind::Ethernet, false, 25);
+  auto bridge = makeNic("bridge0", "Thunderbolt Bridge", "169.254.12.3", 0xFFFF0000u, 16, osyn::InterfaceKind::Bridge, false, 50);
+  auto vmware = makeNic("vmnet8", "VMware Network", "192.168.233.1", 0xFFFFFF00u, 24, osyn::InterfaceKind::Virtual, false, 35);
+  auto vpnTs  = makeNic("utun4", "Tailscale", "100.64.5.8", 0xFFC00000u, 10, osyn::InterfaceKind::Vpn, false, 10, true);
+  auto clash  = makeNic("utun9", "Clash TUN", "198.18.0.1", 0xFFFE0000u, 15, osyn::InterfaceKind::Vpn, false, 5, true);
+
+  CHECK(ethGw.priorityScore > wifiGw.priorityScore, "wired Ethernet+GW outranks Wi-Fi+GW");
+  CHECK(wifiGw.priorityScore > ethDir.priorityScore, "Wi-Fi+GW outranks no-gateway secondary Ethernet");
+  CHECK(ethDir.priorityScore > bridge.priorityScore, "private LAN Ethernet outranks link-local bridge");
+  CHECK(bridge.priorityScore > vmware.priorityScore, "physical bridge outranks virtual adapter");
+  CHECK(vmware.priorityScore > vpnTs.priorityScore, "non-P2P private virtual outranks P2P CGNAT VPN");
+  CHECK(vpnTs.priorityScore > clash.priorityScore && clash.priorityScore < 0, "Fake-IP TUN ranked lowest (< 0)");
+
+  std::vector<osyn::NetworkInterface> mockNics = {ethGw, wifiGw, ethDir, bridge, vmware, vpnTs, clash};
+
+  // 2. Wildcard checks, interface resolution, subnet matching, host list splitting
+  CHECK(osyn::isWildcardInterfaceSelector("") && osyn::isWildcardInterfaceSelector("auto") &&
+        osyn::isWildcardInterfaceSelector("ALL") && osyn::isWildcardInterfaceSelector("0.0.0.0") &&
+        osyn::isWildcardInterfaceSelector("::") && !osyn::isWildcardInterfaceSelector("en5"),
+        "isWildcardInterfaceSelector classifies wildcard vs explicit NIC");
+
+  osyn::NetworkInterface resolved;
+  CHECK(osyn::resolveNetworkInterface("en5", resolved, true, &mockNics) && resolved.ip == "192.168.1.10",
+        "resolveNetworkInterface matches POSIX ID");
+  CHECK(osyn::resolveNetworkInterface("{1111-2222}", resolved, true, &mockNics) && resolved.ip == "10.0.0.5",
+        "resolveNetworkInterface matches Windows GUID");
+  CHECK(osyn::resolveNetworkInterface("10.0.0.5", resolved, true, &mockNics) && resolved.id == "{1111-2222}",
+        "resolveNetworkInterface matches exact IPv4");
+  CHECK(osyn::resolveNetworkInterface("wi-fi", resolved, true, &mockNics) && resolved.id == "en0",
+        "resolveNetworkInterface matches displayName case-insensitively");
+  CHECK(!osyn::resolveNetworkInterface("missing-nic", resolved, true, &mockNics),
+        "resolveNetworkInterface returns false for missing NIC");
+
+  CHECK(osyn::isSameSubnet("10.0.0.99", ethDir) && !osyn::isSameSubnet("192.168.1.99", ethDir),
+        "isSameSubnet verifies CIDR subnet membership");
+  CHECK(osyn::rankAddressAgainstLocalInterfaces("192.168.1.88", mockNics) >
+        osyn::rankAddressAgainstLocalInterfaces("10.0.0.88", mockNics),
+        "rankAddressAgainstLocalInterfaces prefers higher-priority same-subnet Ethernet+GW");
+  CHECK(osyn::rankAddressAgainstLocalInterfaces("10.0.0.88", mockNics) >
+        osyn::rankAddressAgainstLocalInterfaces("172.16.5.5", mockNics),
+        "rankAddressAgainstLocalInterfaces prefers same-subnet direct NIC over foreign subnet");
+  std::vector<osyn::NetworkInterface> noLinkLocal = {ethGw, wifiGw};
+  CHECK(osyn::rankAddressAgainstLocalInterfaces("172.16.5.5", noLinkLocal) >
+        osyn::rankAddressAgainstLocalInterfaces("169.254.99.99", noLinkLocal),
+        "rankAddressAgainstLocalInterfaces penalizes unroutable link-local IP");
+
+  auto split = osyn::splitHostList(" 10.0.0.1 , 192.168.1.20; 10.0.0.1 , \n 10.0.0.2 ");
+  CHECK(split.size() == 3 && split[0] == "10.0.0.1" && split[1] == "192.168.1.20" && split[2] == "10.0.0.2",
+        "splitHostList trims, splits comma/semicolon/newline, and deduplicates");
+
+  // 3. Config persistence for networkInterface (including Windows GUID characters)
+  {
+    osyn::AppConfig cfg = osyn::defaultConfig();
+    cfg.networkInterface = "{8A4F1234-5678-90AB-CDEF-1234567890AB}";
+    fs::path p = g_testTempDir / "nic-config.conf";
+    std::string err;
+    CHECK(osyn::saveConfig(p.u8string(), cfg, err), "save config with networkInterface");
+    osyn::AppConfig loaded;
+    CHECK(osyn::loadConfig(p.u8string(), loaded, err) &&
+          loaded.networkInterface == "{8A4F1234-5678-90AB-CDEF-1234567890AB}",
+          "loadConfig roundtrips networkInterface");
+  }
+
+  // 4. Multi-NIC extended UDP beacon codec (backwards-compatible + filters invalid IPs)
+  {
+    auto extPkt = osyn::LanDiscovery::encodeBeacon(
+        "DualNicHost", 24800, true, false, "1122:3344:5566:7788", 2560, 1440,
+        {"192.168.1.50", "10.0.0.1", "127.0.0.1", "198.18.0.1", "224.0.0.1", "bad-ip"});
+    osyn::DiscoveredServer ds;
+    CHECK(osyn::LanDiscovery::decodeBeacon(extPkt.data(), extPkt.size(), "192.168.1.50", ds),
+          "extended multi-NIC beacon decodes");
+    CHECK(ds.ip == "192.168.1.50" && ds.allIps.size() == 2 &&
+          ds.allIps[0] == "192.168.1.50" && ds.allIps[1] == "10.0.0.1",
+          "extended beacon keeps valid extra IPv4s and filters loopback/fake-IP/multicast/invalid");
+
+    auto legacyPkt = osyn::LanDiscovery::encodeBeacon(
+        "LegacyHost", 24800, true, false, "AA11:BB22:CC33:DD44", 1920, 1080);
+    osyn::DiscoveredServer lds;
+    CHECK(osyn::LanDiscovery::decodeBeacon(legacyPkt.data(), legacyPkt.size(), "192.168.1.60", lds) &&
+          lds.allIps.size() == 1 && lds.allIps[0] == "192.168.1.60",
+          "legacy v0.0.5 beacon without extraIps decodes with srcIp in allIps");
+  }
+
+  // 5. Parallel connectToAny races across blackholed TEST-NET IPs and connects immediately to reachable loopback
+  {
+    std::string lerr;
+    auto listener = osyn::TcpConnection::listenOn("127.0.0.1", 0, lerr);
+    CHECK(listener != nullptr, "listen on 127.0.0.1 for parallel connectToAny test");
+    if (listener) {
+      int port = listener->boundPort();
+      std::atomic<bool> stopSrv{false};
+      std::thread acc([&]() {
+        bool failed = false;
+        auto sc = listener->acceptNext(2000, failed);
+        if (sc) {
+          while (!stopSrv.load(std::memory_order_acquire)) {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+          }
+          sc->close();
+        }
+      });
+      std::string cerr, wonHost;
+      auto t0 = osyn::nowMs();
+      auto cc = osyn::TcpConnection::connectToAny(
+          {"192.0.2.1", "198.51.100.1", "127.0.0.1"}, port, cerr, 2000, nullptr,
+          "127.0.0.1", 0, &wonHost);
+      auto elapsed = osyn::nowMs() - t0;
+      CHECK(cc != nullptr && elapsed < 700 && wonHost == "127.0.0.1" &&
+            cc->localAddress() == "127.0.0.1" && cc->peerAddress() == "127.0.0.1",
+            "connectToAny races past blackholed IPs and binds outbound IPv4 cleanly");
+      if (cc) cc->close();
+      stopSrv.store(true, std::memory_order_release);
+      acc.join();
+      listener->close();
+    }
+  }
+
+  // 6. Engine strict NIC binding + Client multi-host fallback list integration
+  {
+    osyn::AppConfig badNicSrv = osyn::defaultConfig();
+    badNicSrv.role = osyn::Role::Server;
+    badNicSrv.name = "StrictHost";
+    badNicSrv.port = 0;
+    badNicSrv.backend = osyn::Backend::Null;
+    badNicSrv.networkInterface = "nonexistent-nic-999";
+    badNicSrv.screens = {makeScreen("StrictHost", 0, 0, 1920, 1080, "", 24800, true)};
+    osyn::Engine failSrv(badNicSrv);
+    CHECK(!failSrv.start(), "server refuses to silently fall back to 0.0.0.0 when bound NIC is unavailable");
+
+    osyn::AppConfig okSrvCfg = badNicSrv;
+    okSrvCfg.networkInterface = "127.0.0.1";
+    okSrvCfg.screens = {
+        makeScreen("StrictHost", 0, 0, 1920, 1080, "", 24800, true),
+        makeScreen("MultiClient", 1920, 0, 1920, 1080),
+    };
+    osyn::Engine okSrv(okSrvCfg);
+    CHECK(okSrv.start() && okSrv.boundLocalAddress() == "127.0.0.1",
+          "server starts strictly bound to explicit IPv4 interface selector");
+
+    osyn::AppConfig cliCfg = osyn::defaultConfig();
+    cliCfg.role = osyn::Role::Client;
+    cliCfg.name = "MultiClient";
+    cliCfg.serverHost = "192.0.2.1, 127.0.0.1";
+    cliCfg.serverPort = okSrv.boundPort();
+    cliCfg.networkInterface = "127.0.0.1";
+    cliCfg.backend = osyn::Backend::Null;
+    osyn::Engine cli(cliCfg);
+    CHECK(cli.start(), "multi-host client with outbound NIC binding starts");
+    CHECK(waitFor([&] { return okSrv.connected() && cli.connected(); }, 4000),
+          "multi-host client connects past blackholed primary IP to reachable fallback IP");
+    auto ep = cli.connectedServerEndpoint();
+    CHECK(ep.first == "127.0.0.1" && ep.second == okSrv.boundPort() &&
+          cli.boundLocalAddress() == "127.0.0.1",
+          "client reports actual connected endpoint and local bound IP");
+    cli.stop();
+    okSrv.stop();
+  }
+
+  // 7. GuiModel multi-NIC label formatting & selection helpers
+  {
+    osyn::i18n::Lang savedLang = osyn::i18n::currentLang();
+    osyn::i18n::setLangFromConfig("en-US");
+    std::string wifiLbl = osyn::ui::formatNetworkInterfaceLabel(wifiGw, true);
+    CHECK(wifiLbl == "[Bound] Wi-Fi (en0) · 192.168.1.25", "formatNetworkInterfaceLabel formats macOS bound Wi-Fi");
+    std::string guidLbl = osyn::ui::formatNetworkInterfaceLabel(ethDir, false);
+    CHECK(guidLbl == "Ethernet Direct · 10.0.0.5", "formatNetworkInterfaceLabel hides Windows GUID");
+    std::string vpnLbl = osyn::ui::formatNetworkInterfaceLabel(vpnTs, false);
+    CHECK(vpnLbl.find("[VPN]") != std::string::npos, "formatNetworkInterfaceLabel tags VPN adapter");
+    std::string brLbl = osyn::ui::formatNetworkInterfaceLabel(bridge, false);
+    CHECK(brLbl.find("[Direct]") != std::string::npos, "formatNetworkInterfaceLabel tags link-local direct adapter");
+    std::string autoLbl = osyn::ui::formatAutoInterfaceLabel(mockNics);
+    CHECK(autoLbl.find("4 active") != std::string::npos, "formatAutoInterfaceLabel counts non-virtual/VPN/fake-IP NICs");
+
+    osyn::AppConfig uiCfg = osyn::defaultConfig();
+    CHECK(osyn::ui::formatHostTableIp(uiCfg, mockNics, "192.168.1.10") == "192.168.1.10 (+2)",
+          "formatHostTableIp shows (+N) count for multi-NIC auto mode");
+    uiCfg.networkInterface = "{1111-2222}";
+    CHECK(osyn::ui::formatHostTableIp(uiCfg, mockNics, "192.168.1.10") == "10.0.0.5",
+          "formatHostTableIp shows bound NIC IP when explicitly bound");
+    CHECK(osyn::ui::formatBindModeSummary(uiCfg, mockNics) == "Bound: Ethernet Direct",
+          "formatBindModeSummary displays bound NIC name");
+    uiCfg.networkInterface = "removed-usb-eth";
+    CHECK(osyn::ui::formatBindModeSummary(uiCfg, mockNics).find("Offline") != std::string::npos,
+          "formatBindModeSummary warns when bound NIC is offline");
+    CHECK(osyn::ui::findInterfaceIndexBySelector(mockNics, "en0") == 1,
+          "findInterfaceIndexBySelector locates matching index");
+    CHECK(!osyn::ui::computeInterfacesSignature(mockNics).empty(),
+          "computeInterfacesSignature produces non-empty digest");
+    osyn::i18n::setLang(savedLang);
+  }
+}
+
 int main() {
 #ifdef _WIN32
   int pid = _getpid();
@@ -1191,6 +1412,7 @@ int main() {
   testStreamingClipboardAndDragDrop();
   testGuiModelI18nAndLogger();
   testConnectCancelSpeed();
+  testMultiNicCompatibility();
   osyn::Logger::instance().setSink(nullptr);
 
   fs::remove_all(g_testTempDir, ec);

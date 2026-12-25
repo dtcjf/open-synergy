@@ -2,7 +2,7 @@
 # Build the macOS release bundle (native host arch by default, or Universal with UNIVERSAL=1) and zip it.
 set -eu
 cd "$(dirname "$0")/.."
-VERSION="${VERSION:-0.0.5}"
+VERSION="${VERSION:-0.0.6}"
 UNIV_FLAG="OFF"
 ARCH_TAG="$(uname -m)"
 if [ "${UNIVERSAL:-0}" = "1" ]; then

@@ -15,7 +15,7 @@ if(APPLE)
   endif()
 endif()
 
-project(open-synergy VERSION 0.0.5 LANGUAGES CXX)
+project(open-synergy VERSION 0.0.6 LANGUAGES CXX)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -67,6 +67,8 @@ target_compile_options(synergy_core PRIVATE
 )
 if(WIN32)
   target_link_libraries(synergy_core PUBLIC ws2_32 iphlpapi advapi32 bcrypt)
+elseif(APPLE)
+  target_link_libraries(synergy_core PUBLIC "-framework SystemConfiguration" "-framework CoreFoundation")
 endif()
 
 # ---- Platform layer ----

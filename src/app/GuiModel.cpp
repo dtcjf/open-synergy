@@ -355,7 +355,7 @@ bool applyLaunchAtLogin(bool enabled, const std::string& executablePathUtf8, std
 std::string localizedFullHelpBody() {
   if (i18n::isChinese()) return std::string(kFullHelpBody);
   return
-      "OpenSynergy 0.0.5 — User Guide\n\n"
+      "OpenSynergy 0.0.6 — User Guide\n\n"
       "[1. Overview]\n"
       "OpenSynergy is a lightweight, zero-dependency LAN software KVM for macOS, Windows (7 SP1 x86 & 10/11 x64), and Linux (X11).\n"
       "- Host (Server): The machine with your physical keyboard & mouse. Manages layout, security pairing, and switches focus at shared green edges.\n"
@@ -371,7 +371,8 @@ std::string localizedFullHelpBody() {
       "[3. Security & LAN Auto-Discovery]\n"
       "- End-to-End Encryption: Enabled by default using OSE2 (Noise_XX + CPace-X25519 PAKE + ChaCha20-Poly1305) with persistent 256-bit identity pinning.\n"
       "- Pairing PIN / One-Click Approval: Enable Pairing Mode in Settings -> Security & Advanced to require a 6-digit PIN or approve incoming clients from the top banner in one click.\n"
-      "- LAN Discovery: Clients automatically discover active Hosts on the same LAN and follow DHCP IP changes.\n\n"
+      "- LAN Discovery: Clients automatically discover active Hosts across all LAN interfaces and follow DHCP or multi-NIC IP changes.\n"
+      "- Multi-NIC Support: View and copy any adapter's IP in Overview, bind a specific NIC (including Ethernet, Wi-Fi, Thunderbolt/direct cable, VPN, or virtual adapters) in Settings -> Security & Advanced, or enter comma-separated fallback Host IPs in Client mode.\n\n"
       "[4. Daily KVM Ergonomics & Hotkeys]\n"
       "- Per-Client Options: Swap Ctrl <-> Cmd (ideal for macOS <-> Windows), invert vertical/horizontal scroll, and adjust cursor speed scale in Screens & Devices.\n"
       "- Anti-Accident Switching: Configure Dead Corners (px), Edge Switch Delay (ms), Require Alt/Ctrl, or Double-Tap Edge in Settings -> Input & Clipboard.\n"
@@ -570,6 +571,127 @@ std::string localizedShortcutsGuide() {
   return i18n::tr(
       u8"Ctrl+Alt+Esc：紧急切回主机并释放所有按键    ·    Ctrl+Alt+1..9：直达对应屏幕    ·    Ctrl+Alt+方向键：切换相邻屏幕",
       "Ctrl+Alt+Esc: Return to Host & release keys    ·    Ctrl+Alt+1..9: Jump to screen    ·    Ctrl+Alt+Arrows: Adjacent screen");
+}
+
+std::string formatNetworkInterfaceLabel(const NetworkInterface& nic, bool boundMark) {
+  std::string name = nic.displayName.empty() ? nic.id : nic.displayName;
+  bool idIsGuid = !nic.id.empty() && nic.id.front() == '{';
+  if (!nic.id.empty() && !idIsGuid && nic.id != name) {
+    name += " (" + nic.id + ")";
+  }
+  std::string out;
+  if (boundMark) out += i18n::tr(u8"[已绑定] ", "[Bound] ");
+  out += name;
+  if (!nic.ip.empty()) {
+    out += " · ";
+    out += nic.ip;
+  }
+  if (nic.isFakeIpTun) {
+    out += i18n::tr(u8" [代理TUN]", " [Proxy TUN]");
+  } else if (nic.kind == InterfaceKind::Vpn) {
+    out += " [VPN]";
+  } else if (nic.kind == InterfaceKind::Virtual) {
+    out += i18n::tr(u8" [虚拟]", " [Virtual]");
+  } else if (nic.isLinkLocal) {
+    out += i18n::tr(u8" [直连]", " [Direct]");
+  } else if (nic.kind == InterfaceKind::Bridge) {
+    out += i18n::tr(u8" [桥接]", " [Bridge]");
+  }
+  return out;
+}
+
+std::string formatAutoInterfaceLabel(const std::vector<NetworkInterface>& allNics) {
+  size_t physCount = 0;
+  for (const auto& ni : allNics) {
+    if (!ni.isFakeIpTun && ni.kind != InterfaceKind::Vpn && ni.kind != InterfaceKind::Virtual) {
+      ++physCount;
+    }
+  }
+  if (physCount == 0) {
+    return i18n::tr(u8"自动 · 全部物理网卡（推荐）", "Auto · All Physical NICs (Recommended)");
+  }
+  char buf[128];
+  std::snprintf(buf, sizeof(buf),
+                i18n::tr(u8"自动 · 全部物理网卡（推荐，当前 %u 张）",
+                         "Auto · All Physical NICs (Recommended, %u active)"),
+                unsigned(physCount));
+  return std::string(buf);
+}
+
+std::string formatBindModeSummary(const AppConfig& cfg, const std::vector<NetworkInterface>& allNics) {
+  if (isWildcardInterfaceSelector(cfg.networkInterface)) {
+    if (cfg.role == Role::Server && !isWildcardInterfaceSelector(cfg.listenHost)) {
+      return std::string(i18n::tr(u8"绑定 IP：", "Bound IP: ")) + cfg.listenHost;
+    }
+    size_t physCount = 0;
+    for (const auto& ni : allNics) {
+      if (!ni.isFakeIpTun && ni.kind != InterfaceKind::Vpn && ni.kind != InterfaceKind::Virtual) {
+        ++physCount;
+      }
+    }
+    if (physCount > 1) {
+      char buf[96];
+      std::snprintf(buf, sizeof(buf),
+                    i18n::tr(u8"网卡：自动（%u 张物理）", "NIC: Auto (%u physical)"),
+                    unsigned(physCount));
+      return std::string(buf);
+    }
+    return i18n::tr(u8"网卡：自动（全部）", "NIC: Auto (All)");
+  }
+  NetworkInterface resolved;
+  if (resolveNetworkInterface(cfg.networkInterface, resolved, true, &allNics)) {
+    return std::string(i18n::tr(u8"已绑定：", "Bound: ")) +
+           (resolved.displayName.empty() ? resolved.id : resolved.displayName);
+  }
+  return std::string(i18n::tr(u8"⚠ 网卡离线：", "⚠ Offline: ")) + cfg.networkInterface;
+}
+
+std::string formatHostTableIp(const AppConfig& cfg, const std::vector<NetworkInterface>& allNics,
+                              const std::string& selectedIp) {
+  if (!isWildcardInterfaceSelector(cfg.networkInterface)) {
+    NetworkInterface resolved;
+    if (resolveNetworkInterface(cfg.networkInterface, resolved, true, &allNics)) {
+      return resolved.ip;
+    }
+    return cfg.networkInterface;
+  }
+  if (cfg.role == Role::Server && !isWildcardInterfaceSelector(cfg.listenHost)) {
+    return cfg.listenHost;
+  }
+  size_t physCount = 0;
+  std::string firstIp;
+  for (const auto& ni : allNics) {
+    if (!ni.isFakeIpTun && ni.kind != InterfaceKind::Vpn && ni.kind != InterfaceKind::Virtual && !ni.isLinkLocal) {
+      if (firstIp.empty()) firstIp = ni.ip;
+      ++physCount;
+    }
+  }
+  std::string base = !selectedIp.empty() ? selectedIp : firstIp;
+  if (base.empty() && !allNics.empty()) base = allNics.front().ip;
+  if (base.empty()) return "-";
+  if (physCount > 1) {
+    return base + " (+" + std::to_string(physCount - 1) + ")";
+  }
+  return base;
+}
+
+int findInterfaceIndexBySelector(const std::vector<NetworkInterface>& nics, const std::string& selector) {
+  if (isWildcardInterfaceSelector(selector)) return -1;
+  NetworkInterface resolved;
+  if (!resolveNetworkInterface(selector, resolved, true, &nics)) return -1;
+  for (size_t i = 0; i < nics.size(); ++i) {
+    if (nics[i].id == resolved.id && nics[i].ip == resolved.ip) return int(i);
+  }
+  return -1;
+}
+
+std::string computeInterfacesSignature(const std::vector<NetworkInterface>& nics) {
+  std::string sig;
+  for (const auto& ni : nics) {
+    sig += ni.id + "|" + ni.displayName + "|" + ni.ip + "|" + ni.broadcast + "|" +
+           std::to_string(int(ni.kind)) + "|" + (ni.hasGateway ? "1" : "0") + ";";
+  }
+  return sig;
 }
 
 }  // namespace osyn::ui

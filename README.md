@@ -10,7 +10,7 @@
 
 OpenSynergy is a lightweight, open-source keyboard and mouse sharing tool (software KVM) for local networks. Connect a physical keyboard and mouse to one host computer and control multiple macOS, Windows, and Linux computers with it: move the pointer to a shared screen edge and focus switches to the adjacent computer.
 
-It is an independent, from-scratch C++17 implementation of a Synergy-style core feature set, with zero third-party dependencies. Current version: **0.0.5**.
+It is an independent, from-scratch C++17 implementation of a Synergy-style core feature set, with zero third-party dependencies. Current version: **0.0.6**.
 
 ## Contents
 
@@ -32,7 +32,8 @@ It is an independent, from-scratch C++17 implementation of a Synergy-style core 
 
 - **Keyboard, mouse & extended input sharing** — forwards mouse movement, left/right/middle + **Mouse 4/5 (Back/Forward)** buttons, dragging, **high-res smooth scrolling (with aligned macOS ↔ Windows horizontal scroll polarity)**, full keyboard, **F13–F24, Menu key, Media keys (Volume/Mute/Play-Pause/Next/Prev)**, and **Unicode codepoint fallback**.
 - **Cross-platform ergonomics & hotkeys** — per-client **Ctrl ↔ Cmd swap** (for seamless macOS ↔ Windows copy/paste), vertical/horizontal scroll inversion, and cursor speed scaling (`0.25x`–`4.0x`); **Dead Corners**, **Edge Switch Delay**, **Require Alt/Ctrl**, and **Double-Tap Edge** anti-accident switching; global host hotkeys (`Ctrl+Alt+Esc` emergency return to host, `Ctrl+Alt+1..9` / arrow keys quick switch).
-- **Zero-dependency End-to-End Encryption & LAN Auto-Discovery** — built-in **OSE2 (Noise_XX + CPace-X25519 PAKE + ChaCha20-Poly1305 + SHA-256/HKDF)** encryption with persistent 256-bit TOFU server key pinning, optional **6-digit PIN pairing / trusted peers** (with per-IP brute-force rate limiting), and **one-click host approval banner** for incoming clients; **UDP LAN auto-discovery** with real subnet broadcast and automatic DHCP IP tracking.
+- **Zero-dependency End-to-End Encryption & Multi-NIC LAN Auto-Discovery** — built-in **OSE2 (Noise_XX + CPace-X25519 PAKE + ChaCha20-Poly1305 + SHA-256/HKDF)** encryption with persistent 256-bit TOFU server key pinning, optional **6-digit PIN pairing / trusted peers** (with per-IP brute-force rate limiting), and **one-click host approval banner** for incoming clients; **multi-NIC UDP LAN auto-discovery** with dedicated per-interface bound broadcast sockets (`IP_BOUND_IF` / `IP_UNICAST_IF` / `SO_BINDTODEVICE`), same-subnet reply affinity, and automatic multi-NIC / DHCP failover.
+- **First-class Multi-NIC Compatibility** — structured cross-platform adapter discovery & priority ranking (wired Ethernet > Wi-Fi > Thunderbolt/OS bridge > direct link-local `169.254/16` > VPN > virtual, with fake-IP proxy TUN filtered out by default) across macOS (`SystemConfiguration`), Windows 7 SP1+ (`GetAdaptersAddresses` gateway + metric), and Linux (`sysfs` + `/proc/net/route`); Happy-Eyeballs parallel multi-address TCP connect (`connectToAny`) supporting comma-separated fallback Host IPs; strict per-NIC inbound/outbound binding (`networkInterface` / `--interface`, including VPN, virtual, and direct-cable adapters on demand); and an Overview NIC/IP picker with per-adapter copy and hot-plug auto-refresh.
 - **Zero-RAM-amplification streaming clipboard & cross-machine Drag-and-Drop** — text, images (coexisting with text), and files/folders stream directly between disk and socket (~2 MB peak memory even on 32-bit Windows 7); per-type filters, live transfer progress/cancel, optional **Lazy (metadata-first)** pull mode, and **cross-machine file drag-and-drop**.
 - **Multi-monitor & visual polish** — full multi-monitor virtual desktop support on macOS, Windows (`MOUSEEVENTF_VIRTUALDESK`), and Linux (XRandR) with hot resolution/monitor sync, Wake-on-Enter, visual switch-cue overlay, and crash-safe Windows host cursor hiding.
 - **Unified cross-platform desktop UI, tray & bilingual support** — single-window utility workspace shared across macOS (AppKit, native Light/Dark mode & SF Symbols) and Windows (modern flat Win32 cards, custom sidebar & segmented tabs) with left sidebar navigation (**Overview**, **Screens & Devices**, **Settings**, **Logs**, **Help & Guide**), persistent top action bar (**Save Config** + unsaved indicator + **Start/Stop Sharing**), unified **Service / View / Tools / Help** menus & keyboard shortcuts (`Cmd/Ctrl+1..5`, `Cmd/Ctrl+R`, `Cmd/Ctrl+S`), Menu Bar / System Tray with close-to-tray, launch at login, auto-start sharing, live `zh-CN` / `en-US` language switching, and timestamped leveled log export.
@@ -80,11 +81,11 @@ Build outputs: `build/OpenSynergy.app` (GUI), `build/open-synergy-cli` (CLI), an
 To build, test, ad-hoc sign, and archive the release bundle:
 
 ```sh
-./scripts/package-macos.sh              # dist/OpenSynergy-0.0.5-macOS-<arch>.zip
-UNIVERSAL=1 ./scripts/package-macos.sh  # dist/OpenSynergy-0.0.5-macOS-universal.zip
+./scripts/package-macos.sh              # dist/OpenSynergy-0.0.6-macOS-<arch>.zip
+UNIVERSAL=1 ./scripts/package-macos.sh  # dist/OpenSynergy-0.0.6-macOS-universal.zip
 ```
 
-Both modes also copy the signed bundle to `dist/OpenSynergy.app` and accept `VERSION=<version>` (default `0.0.5`).
+Both modes also copy the signed bundle to `dist/OpenSynergy.app` and accept `VERSION=<version>` (default `0.0.6`).
 
 ### Linux (X11 CLI)
 
@@ -134,12 +135,12 @@ On macOS: `brew install mingw-w64 cmake nsis zip`. On Debian/Ubuntu the build sc
 What the scripts do:
 
 - **`build-windows-cross.sh` (Win7 x86)** configures with `cmake/mingw-i686-win7.cmake` (`_WIN32_WINNT=0x0601`, subsystem version 6.1, static `libgcc`/`libstdc++`/`libwinpthread`, system `msvcrt.dll` CRT). Before packaging it audits the PE headers: x86 machine, subsystem 6.1, and no `api-ms-win-*` / VC++ / libstdc++ / libwinpthread imports. (Note: macOS Homebrew `mingw-w64` links UCRT; build official Win7 SP1 packages on Debian/Ubuntu CI or Visual Studio 2019.) Outputs:
-  - `dist/OpenSynergy-0.0.5-win7-x86-setup.exe` — NSIS MUI2 installer (admin install, Start Menu & optional Desktop shortcuts, optional Windows Firewall rules for TCP 24800 / UDP 24801, uninstall entry)
-  - `dist/OpenSynergy-0.0.5-win32-portable.zip` — portable build
+  - `dist/OpenSynergy-0.0.6-win7-x86-setup.exe` — NSIS MUI2 installer (admin install, Start Menu & optional Desktop shortcuts, optional Windows Firewall rules for TCP 24800 / UDP 24801, uninstall entry)
+  - `dist/OpenSynergy-0.0.6-win32-portable.zip` — portable build
 - **`build-windows-cross-x64.sh` (Win10/11 x64)** configures with `cmake/mingw-x86_64-win10.cmake`, static `libgcc`/`libstdc++`/`libwinpthread`, subsystem version 6.1. PE audit: x86_64, subsystem 6.1, no `VCRUNTIME` / `MSVCP` / libstdc++ / libwinpthread imports (UCRT `api-ms-win-crt-*` imports are allowed; Windows 10/11 ship them). Outputs:
-  - `dist/OpenSynergy-0.0.5-win10-x64-setup.exe` — NSIS MUI2 installer (installs to `Program Files\OpenSynergy`, 64-bit registry view; silently removes an old 32-bit Win7 install first)
-  - `dist/OpenSynergy-0.0.5-win64-portable.zip` — portable build
-- Both scripts accept `VERSION=<version>` (default `0.0.5`) and `SKIP_PACKAGE=1` (skip NSIS/zip) and print SHA-256 checksums of the packages.
+  - `dist/OpenSynergy-0.0.6-win10-x64-setup.exe` — NSIS MUI2 installer (installs to `Program Files\OpenSynergy`, 64-bit registry view; silently removes an old 32-bit Win7 install first)
+  - `dist/OpenSynergy-0.0.6-win64-portable.zip` — portable build
+- Both scripts accept `VERSION=<version>` (default `0.0.6`) and `SKIP_PACKAGE=1` (skip NSIS/zip) and print SHA-256 checksums of the packages.
 
 Manual cross-configure if you prefer not to use the wrapper scripts:
 
@@ -184,7 +185,7 @@ Before the first run:
 
 Configure the host:
 
-1. Start OpenSynergy on both computers. **Overview** displays the local LAN IP (filtering out virtual/VPN interfaces, with one-click **Copy** / **Refresh**) and the device's persistent **E2E identity fingerprint**.
+1. Start OpenSynergy on both computers. **Overview** lists all detected network adapters with names and IPs in an always-accessible **LAN IP** dropdown (auto-refreshes on NIC hot-plug, with one-click **Copy** for the selected adapter's IP and **Refresh**) alongside the device's persistent **E2E identity fingerprint**. To restrict Host listening/discovery or Client outbound traffic to a specific NIC (including Ethernet, Wi-Fi, direct cable, VPN, or virtual adapters), select **Bind NIC** under **Settings → Security & Advanced** (defaults to **Auto · All Physical NICs**).
 2. On the host (**Overview**): select **Host (Server)** in the role switcher, set your local name (e.g. `MacPC`) and port `24800` (default), review optional security/clipboard/edge settings under **Settings**, and click **Save Config** (`Cmd/Ctrl+S`).
 3. On the host: click **Start Sharing** (`Cmd/Ctrl+R`) in the top-right action bar (or **Service → Start Sharing**).
 4. Add and arrange clients on the unified **Screens & Devices** page (`Cmd/Ctrl+2`):
@@ -194,8 +195,8 @@ Configure the host:
 
 Configure the client:
 
-5. On the client (**Overview**): select **Client** in the role switcher, pick an online host from the inline **LAN Hosts** dropdown (click **Scan** then **Use**) or enter the host LAN IP manually. If Pairing Mode is enabled on the host, enter the 6-digit PIN under **Settings → Security & Advanced**. Click **Save Config**, then click **Start Sharing**.
-   - Clients automatically track DHCP IP changes when discovery is enabled and reconnect with exponential backoff if the link drops.
+5. On the client (**Overview**): select **Client** in the role switcher, pick an online host from the inline **LAN Hosts** dropdown (click **Scan** then **Use**, sorted with same-subnet wired hosts first) or enter the host LAN IP manually (comma-separated fallback IPs such as `10.0.0.1, 192.168.1.20` are supported for multi-NIC hosts). If Pairing Mode is enabled on the host, enter the 6-digit PIN under **Settings → Security & Advanced**. Click **Save Config**, then click **Start Sharing**.
+   - Clients automatically track multi-NIC and DHCP IP changes when discovery is enabled (racing reachable IPs of the pinned server fingerprint) and reconnect with exponential backoff if the link drops.
    - Real multi-monitor screen geometry is reported on handshake and synced live if monitors or resolutions change.
 
 Using it:
@@ -276,8 +277,10 @@ open-synergy-cli --backend null --role client --name ClientA \
 | `--role server\|client` | Override the configured role |
 | `--name <name>` | This machine's screen name |
 | `--port <n>` | Listen port (server) / server port (client) |
-| `--server-host <ip>` | Host address (client role) |
+| `--server-host <ip>` | Host address (client role; supports comma-separated fallback IPs e.g. `10.0.0.1,192.168.1.20`) |
 | `--listen-host <ip>` | Listen address (server role; default `0.0.0.0`) |
+| `--interface <nic\|ip>` | Bind Host listening/discovery or Client outbound traffic to a specific NIC ID, display name, or IPv4 (or `auto` for all physical NICs) |
+| `--list-interfaces` | Print all detected IPv4 network interfaces with type, subnet, broadcast, gateway, metric, and priority score, then exit |
 | `--backend real\|null` | Input backend (`null` = no real capture/injection, for testing) |
 | `--no-clipboard` | Disable clipboard sync (text / images / files) |
 | `--no-encryption` | Disable OSE2/Noise_XX E2E encryption (plaintext debug mode) |
@@ -303,6 +306,7 @@ The GUI and CLI share the same UTF-8 INI format, saved atomically. The GUI store
 role=server
 name=MyMac
 listen=0.0.0.0
+networkInterface=
 port=24800
 serverHost=192.168.1.20
 serverPort=24800
@@ -361,8 +365,8 @@ mouseScale=1
 | Key | Meaning |
 | --- | --- |
 | `role`, `name` | `server` or `client`; case-sensitive screen name |
-| `listen`, `port` | Host listen address (`0.0.0.0`) and TCP port (default `24800`) |
-| `serverHost`, `serverPort` | Host address and port used by a client |
+| `listen`, `networkInterface`, `port` | Host listen address (`0.0.0.0`), optional pinned network interface (empty/`auto` = all physical NICs; or stable NIC ID/GUID, display name, or IPv4 for both Host & Client), and TCP port (default `24800`) |
+| `serverHost`, `serverPort` | Host address (or comma-separated fallback IPs for multi-NIC hosts) and port used by a client |
 | `backend` | `real` (default) or `null` (virtual test backend) |
 | `clipboard`, `clipboardMaxMB` | Master clipboard sync toggle (default `1`) and per-transfer limit in MB (default `100`, max `1024`) |
 | `clipSyncText`, `clipSyncImage`, `clipSyncFiles` | Per-type clipboard filters (all default `1`) |
@@ -425,6 +429,7 @@ Test suite coverage (`tests/test_main.cpp`, verified under Debug ASan+UBSan, Thr
 - Two-engine encrypted loopback integration & TSan concurrency stress tests (edge switching, dead corners, host-origin modifier auto-repeat non-sticking, hotkeys, Ctrl↔Cmd swap, scroll inversion, TOFU server pinning, one-click fingerprint-verified approval)
 - Streaming clipboard (`OSCB`) security & I/O (32-bit overflow & OOM DoS defense, sequence validation, strict hash verification, mid-stream file-error abort, incomplete dir cleanup, fast copy-and-leave, non-drag gating, lazy pull, and cross-machine drag-and-drop)
 - Shared `GuiModel` navigation schema, bilingual formatters, canvas math, anchor-based `LayoutDragSession` regression suite (120 Hz micro-step drag escape, edge sliding, click-jitter immunity, cancel rollback, minimum visual hit-test), bilingual `I18n` helpers, and concurrent `Logger::setSink(nullptr)` UAF regression
+- Multi-NIC compatibility suite: adapter priority ranking (wired Ethernet > Wi-Fi > bridge > link-local > virtual > VPN > fake-IP TUN), stable ID/GUID/IP/display-name resolution, CIDR subnet matching & affinity ranking, host-list splitting, `networkInterface` config persistence, backwards-compatible multi-IP UDP beacon codec, parallel Happy-Eyeballs `connectToAny` racing past blackholed IPs with outbound NIC binding, strict server NIC isolation (no silent `0.0.0.0` fallback), multi-host encrypted failover, and `GuiModel` NIC label formatters
 - Non-blocking TCP connect and mid-flight handshake cancellation latency
 
 ## Known limitations
@@ -444,6 +449,8 @@ Starting in **0.0.3**, OpenSynergy uses the hardened **`OSE2`** end-to-end encry
 - **OS-level Isolation:** identity keys and POSIX configs are saved atomically with `0600` permissions; POSIX clipboard staging uses user-private `0700` directories; the Windows `LocalSystem` lock-screen service runs from ACL-locked `%ProgramData%\OpenSynergy\bin\` and stages files into the active user's private `%LOCALAPPDATA%\Temp`.
 
 ## Roadmap
+
+Shipped in **0.0.6**: comprehensive multi-NIC adaptation and compatibility across macOS, Windows (7 SP1 x86 & 10/11 x64), and Linux — structured cross-platform network interface discovery and priority ranking (macOS `SystemConfiguration` + RFC 3927 `/32` link-local normalization, Windows `GetAdaptersAddresses` gateway + `Ipv4Metric`, Linux `sysfs` + `/proc/net/route`); per-interface bound UDP broadcast & probe sockets (`IP_BOUND_IF` / `IP_UNICAST_IF` / `SO_BINDTODEVICE`) with joint `poll`/`select` receive, strict server NIC isolation, same-subnet probe reply affinity, and backwards-compatible multi-IP beacon extensions; Happy-Eyeballs parallel multi-address `TcpConnection::connectToAny` (supporting comma-separated fallback `serverHost` lists and preventing blackholed NICs from starving reachable NICs) plus fingerprint-verified multi-NIC failover without ping-ponging; `networkInterface` config persistence with CLI `--interface` and `--list-interfaces`; unified macOS/Windows GUI NIC/IP dropdown on Overview (with per-adapter copy & 3-second hot-plug auto-refresh) and **Bind NIC** selector in **Settings → Security & Advanced** (supporting physical, direct-cable, VPN, and virtual adapters with offline-bind protection); expanded automated regression suite to **290 assertions** verified under Release, ASan+UBSan, and TSan.
 
 Shipped in **0.0.5**: complete cross-platform desktop UI & UX overhaul — replaced fragmented multi-window popups with a unified single-window desktop utility architecture across macOS (AppKit with native Light/Dark mode semantic surfaces, translucent sidebar, and SF Symbols) and Windows (modern flat white cards on light neutral canvas, double-buffered custom sidebar, segmented controls, and accented primary CTA, 100% Windows 7 SP1 x86 & Windows 10/11 x64 compatible); unified 5-page sidebar navigation (**Overview**, **Screens & Devices**, **Settings**, **Logs**, **Help & Guide**) with persistent top header (**Save Config** + unsaved-change indicator + **Start/Stop Sharing**), live sidebar status card, and global contextual banners (accessibility / client approval / clipboard progress); merged **Screen Layout** and **Controlled Machines** into a single cohesive **Screens & Devices** workspace with upgraded blueprint canvas & live per-client options; organized **Settings** into 3 clean category tabs (**General & System**, **Input & Clipboard**, **Security & Advanced**); unified top menu bars (**Service / View / Tools / Help**), keyboard shortcuts (`Cmd/Ctrl+1..5`, `Cmd/Ctrl+,`, `Cmd/Ctrl+R`, `Cmd/Ctrl+S`, `Cmd/Ctrl+E`, `F1`), and Menu Bar / System Tray menus; shared navigation schema & UI formatters in `GuiModel` with automated test suite expanded to **250 assertions**.
 

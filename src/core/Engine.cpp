@@ -56,6 +56,9 @@ int64_t nowMs() {
 
 Engine::Engine(AppConfig cfg) : cfg_(std::move(cfg)) {
   liveOpts_ = liveOptionsFromConfig(cfg_);
+  auto initHosts = splitHostList(cfg_.serverHost);
+  activeServerHost_ = initHosts.empty() ? cfg_.serverHost : initHosts.front();
+  activeServerPort_ = cfg_.serverPort;
   clipEnabledLive_.store(cfg_.clipboardSync, std::memory_order_release);
   boundPort_.store(cfg_.port, std::memory_order_release);
 }
@@ -141,33 +144,84 @@ bool Engine::start() {
     appliedTransitionSeq_ = 0;
   }
 
+  boundListenTarget_.clear();
+  lastInterfaceSig_.clear();
+  std::string discoveryBindTarget;
+
   if (cfg_.role == Role::Server) {
+    std::string effectiveListen = cfg_.listenHost.empty() ? "0.0.0.0" : cfg_.listenHost;
+    std::string boundNicDesc;
+    if (!isWildcardInterfaceSelector(cfg_.networkInterface)) {
+      NetworkInterface resolved;
+      uint32_t rawIp = 0;
+      if (resolveNetworkInterface(cfg_.networkInterface, resolved, true)) {
+        effectiveListen = resolved.ip;
+        discoveryBindTarget = resolved.ip;
+        boundNicDesc = resolved.displayName;
+        if (!resolved.id.empty() && resolved.id != resolved.displayName) {
+          boundNicDesc += " (" + resolved.id + ")";
+        }
+      } else if (parseIPv4HostOrder(cfg_.networkInterface, rawIp) && rawIp != 0) {
+        effectiveListen = cfg_.networkInterface;
+        discoveryBindTarget = cfg_.networkInterface;
+        boundNicDesc = cfg_.networkInterface;
+      } else {
+        OSYN_LOGE("configured network interface '" + cfg_.networkInterface +
+                  "' is unavailable or offline; reconnect the adapter or switch Network Interface to Auto");
+        clipboard_.reset();
+        return false;
+      }
+    } else if (!isWildcardInterfaceSelector(effectiveListen)) {
+      discoveryBindTarget = effectiveListen;
+    }
+
     std::string err;
-    listener_ = TcpConnection::listenOn(cfg_.listenHost, cfg_.port, err);
+    listener_ = TcpConnection::listenOn(effectiveListen, cfg_.port, err);
     if (!listener_) {
       OSYN_LOGE("listen failed: " + err);
       clipboard_.reset();
       return false;
     }
+    boundListenTarget_ = effectiveListen;
     int bp = listener_->boundPort();
     boundPort_.store(bp, std::memory_order_release);
     std::string lanNote;
-    auto ips = localIPv4Addresses();
-    if (!ips.empty()) {
-      lanNote = " (LAN IP: ";
-      for (size_t i = 0; i < ips.size(); ++i) {
-        if (i) lanNote += ", ";
-        lanNote += ips[i];
+    if (!boundNicDesc.empty()) {
+      lanNote = " [NIC: " + boundNicDesc + "]";
+    } else if (isWildcardInterfaceSelector(effectiveListen)) {
+      auto nics = listNetworkInterfaces(false);
+      if (!nics.empty()) {
+        lanNote = " (LAN: ";
+        for (size_t i = 0; i < nics.size(); ++i) {
+          if (i) lanNote += ", ";
+          lanNote += nics[i].displayName + " " + nics[i].ip;
+          lastInterfaceSig_ += nics[i].id + "=" + nics[i].ip + ";";
+        }
+        lanNote += ")";
+      } else {
+        auto ips = localIPv4Addresses();
+        if (!ips.empty()) {
+          lanNote = " (LAN IP: ";
+          for (size_t i = 0; i < ips.size(); ++i) {
+            if (i) lanNote += ", ";
+            lanNote += ips[i];
+            lastInterfaceSig_ += ips[i] + ";";
+          }
+          lanNote += ")";
+        }
       }
-      lanNote += ")";
     }
     std::string secNote = cfg_.encryptionEnabled
                               ? (" [E2E OSE2/Noise_XX, FP: " + identity_.fingerprint() +
                                  (cfg_.requirePairing ? (", PIN: " + runtimePin_) : "") + "]")
                               : " [plaintext]";
-    OSYN_LOGI("listening on " + cfg_.listenHost + ":" + std::to_string(bp) + lanNote + secNote);
+    OSYN_LOGI("listening on " + effectiveListen + ":" + std::to_string(bp) + lanNote + secNote);
   } else {
     boundPort_.store(cfg_.port, std::memory_order_release);
+    auto hosts = splitHostList(cfg_.serverHost);
+    std::lock_guard<std::mutex> lk(stateMu_);
+    activeServerHost_ = hosts.empty() ? cfg_.serverHost : hosts.front();
+    activeServerPort_ = cfg_.serverPort;
   }
 
   running_.store(true, std::memory_order_release);
@@ -190,7 +244,7 @@ bool Engine::start() {
       MonitorRect vb = screen_->virtualBounds();
       discovery_.startServerBeacon(cfg_.discoveryPort, cfg_.name, boundPort(),
                                    cfg_.encryptionEnabled, cfg_.requirePairing,
-                                   identity_.fingerprint(), vb.w, vb.h);
+                                   identity_.fingerprint(), vb.w, vb.h, discoveryBindTarget);
     }
 
     capture_ = createCapture(cfg_.backend, *this);
@@ -206,7 +260,7 @@ bool Engine::start() {
   } else {
     capture_.reset();
     if (cfg_.discoveryEnabled && cfg_.backend == Backend::Real) {
-      discovery_.startClientBrowser(cfg_.discoveryPort);
+      discovery_.startClientBrowser(cfg_.discoveryPort, cfg_.networkInterface);
     }
     netThread_ = std::thread(&Engine::connectLoop, this);
   }
@@ -254,6 +308,7 @@ void Engine::stop() {
     sconn = std::move(serverConn_);
     serverEncrypted_ = false;
     serverFingerprint_.clear();
+    activeLocalIp_.clear();
   }
   if (sconn) sconn->sendByeAndClose();
 
@@ -462,7 +517,16 @@ void Engine::updateLiveOptions(const LiveEngineOptions& opts) {
 
 std::pair<std::string, int> Engine::connectedServerEndpoint() const {
   std::lock_guard<std::mutex> lk(stateMu_);
+  if (!activeServerHost_.empty()) return {activeServerHost_, activeServerPort_};
   return {cfg_.serverHost, cfg_.serverPort};
+}
+
+std::string Engine::boundLocalAddress() const {
+  if (cfg_.role == Role::Client) {
+    std::lock_guard<std::mutex> lk(serverConnMu_);
+    return activeLocalIp_;
+  }
+  return boundListenTarget_;
 }
 
 void Engine::resetHostHeldKeys() {
@@ -1381,7 +1445,10 @@ void Engine::clientRecvLoop(std::shared_ptr<TcpConnection> conn, std::shared_ptr
 
         greeted = true;
         postClipEvent(ClipEvent{ClipEvent::ClientConnected, name, nullptr, nullptr, 0, 0, 0, "", {}, 0, 0});
-        OSYN_LOGI("client connected: " + name + " (" + std::to_string(w) + "x" + std::to_string(h) +
+        std::string localEp = conn->localAddress();
+        std::string routeInfo = peerIp + (localEp.empty() ? "" : (" -> " + localEp));
+        OSYN_LOGI("client connected: " + name + " (" + routeInfo + ", " +
+                  std::to_string(w) + "x" + std::to_string(h) +
                   (hs.encrypted ? (", E2E FP: " + hs.peerFingerprint) : ", plaintext") + ")");
         continue;
       }
@@ -1477,54 +1544,194 @@ void Engine::sendLocalGeometry(const std::shared_ptr<TcpConnection>& conn) {
 
 void Engine::connectLoop() {
   int backoffMs = 500;
+  std::string lastGoodHost;
+  int lastGoodPort = 0;
   std::string followedServerKey;
+  bool loggedBindOffline = false;
+
+  auto sleepInterruptible = [&](int totalMs) {
+    for (int i = 0; i < totalMs / 100 && running_.load(std::memory_order_acquire); ++i) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(100));
+    }
+  };
+
   while (running_.load(std::memory_order_acquire)) {
-    std::string targetHost;
-    int targetPort = 24800;
-    std::string expectedServerKey;
+    std::string rawServerHost;
+    int configuredPort = 24800;
+    std::string netIfSelector;
     std::map<std::string, std::string> trustedSnap;
     {
       std::lock_guard<std::mutex> lk(stateMu_);
-      targetHost = cfg_.serverHost;
-      targetPort = cfg_.serverPort;
+      rawServerHost = cfg_.serverHost;
+      configuredPort = cfg_.serverPort;
+      netIfSelector = cfg_.networkInterface;
       trustedSnap = cfg_.trustedPeers;
+    }
+
+    // Resolve optional outbound NIC binding dynamically so DHCP/replug recovers automatically.
+    std::string bindIp;
+    uint32_t bindIfIndex = 0;
+    if (!isWildcardInterfaceSelector(netIfSelector)) {
+      NetworkInterface resolved;
+      uint32_t rawIp = 0;
+      if (resolveNetworkInterface(netIfSelector, resolved, true)) {
+        bindIp = resolved.ip;
+        bindIfIndex = resolved.ifIndex;
+        loggedBindOffline = false;
+      } else if (parseIPv4HostOrder(netIfSelector, rawIp) && rawIp != 0) {
+        bindIp = netIfSelector;
+        loggedBindOffline = false;
+      } else {
+        if (!loggedBindOffline) {
+          OSYN_LOGW("outbound network interface '" + netIfSelector +
+                    "' is unavailable/offline; waiting for adapter to come online...");
+          loggedBindOffline = true;
+        }
+        sleepInterruptible(backoffMs);
+        backoffMs = std::min(backoffMs * 2, 3000);
+        continue;
+      }
+    }
+
+    auto configuredHosts = splitHostList(rawServerHost);
+    if (configuredHosts.empty()) configuredHosts.push_back("127.0.0.1");
+
+    std::vector<std::string> primaryHosts;
+    if (!lastGoodHost.empty() && lastGoodPort == configuredPort) {
+      primaryHosts.push_back(lastGoodHost);
+    }
+    for (const auto& h : configuredHosts) {
+      if (std::find(primaryHosts.begin(), primaryHosts.end(), h) == primaryHosts.end()) {
+        primaryHosts.push_back(h);
+      }
+    }
+    {
+      std::lock_guard<std::mutex> lk(stateMu_);
+      activeServerHost_ = primaryHosts.front();
+      activeServerPort_ = configuredPort;
+    }
+
+    std::string err;
+    std::string actualHost;
+    int actualPort = configuredPort;
+    bool viaDiscoveryFailover = false;
+    std::string failoverExpectedKey;
+
+    auto conn = TcpConnection::connectToAny(primaryHosts, configuredPort, err, 2000, &running_,
+                                            bindIp, bindIfIndex, &actualHost);
+
+    // Multi-NIC & DHCP failover: if primary target(s) failed, race all reachable IPs of any
+    // discovered server whose fingerprint matches a pinned server key (no 2-IP ping-pong).
+    if (!conn && running_.load(std::memory_order_acquire) && cfg_.discoveryEnabled && !trustedSnap.empty()) {
+      auto localIfaces = listNetworkInterfaces(true);
+      struct FailoverCandidate {
+        std::string ip;
+        int port = 24800;
+        std::string expectedKey;
+        std::string serverName;
+        int rank = 0;
+      };
+      std::vector<FailoverCandidate> failoverCands;
+      auto discovered = discovery_.servers();
+      for (const auto& ds : discovered) {
+        std::string matchedKey;
+        for (const auto& [k, fp] : trustedSnap) {
+          if (k.rfind("server@", 0) == 0 && !fp.empty() && matchesBeaconShortFp(fp, ds.fingerprint)) {
+            matchedKey = fp;
+            break;
+          }
+        }
+        if (matchedKey.empty()) {
+          for (const auto& [_, fp] : trustedSnap) {
+            if (!fp.empty() && matchesBeaconShortFp(fp, ds.fingerprint)) {
+              matchedKey = fp;
+              break;
+            }
+          }
+        }
+        if (matchedKey.empty()) continue;
+
+        std::vector<std::string> candIps = ds.allIps;
+        if (std::find(candIps.begin(), candIps.end(), ds.ip) == candIps.end() && !ds.ip.empty()) {
+          candIps.insert(candIps.begin(), ds.ip);
+        }
+        for (const auto& ip : candIps) {
+          if (ds.tcpPort == configuredPort &&
+              std::find(primaryHosts.begin(), primaryHosts.end(), ip) != primaryHosts.end()) {
+            continue;
+          }
+          bool dup = false;
+          for (const auto& ex : failoverCands) {
+            if (ex.ip == ip && ex.port == ds.tcpPort) { dup = true; break; }
+          }
+          if (!dup) {
+            failoverCands.push_back(FailoverCandidate{
+                ip, ds.tcpPort, matchedKey, ds.name,
+                rankAddressAgainstLocalInterfaces(ip, localIfaces)});
+          }
+        }
+      }
+
+      std::sort(failoverCands.begin(), failoverCands.end(),
+                [](const FailoverCandidate& a, const FailoverCandidate& b) { return a.rank > b.rank; });
+
+      // Group by port (in rank order) and race all IPs sharing each port simultaneously.
+      std::vector<int> portsTried;
+      for (const auto& fc : failoverCands) {
+        if (!running_.load(std::memory_order_acquire) || conn) break;
+        if (std::find(portsTried.begin(), portsTried.end(), fc.port) != portsTried.end()) continue;
+        portsTried.push_back(fc.port);
+
+        std::vector<std::string> batchIps;
+        for (const auto& item : failoverCands) {
+          if (item.port == fc.port) batchIps.push_back(item.ip);
+        }
+        std::string altErr;
+        std::string wonIp;
+        conn = TcpConnection::connectToAny(batchIps, fc.port, altErr, 1500, &running_,
+                                           bindIp, bindIfIndex, &wonIp);
+        if (conn) {
+          actualHost = wonIp;
+          actualPort = fc.port;
+          viaDiscoveryFailover = true;
+          for (const auto& item : failoverCands) {
+            if (item.ip == wonIp && item.port == fc.port) {
+              failoverExpectedKey = item.expectedKey;
+              OSYN_LOGI("discovered trusted server '" + item.serverName + "' at reachable IP " +
+                        actualHost + ":" + std::to_string(actualPort));
+              break;
+            }
+          }
+          break;
+        }
+      }
+    }
+
+    if (!conn) {
+      if (!running_.load(std::memory_order_acquire)) break;
+      if (cfg_.discoveryEnabled) discovery_.sendProbeNow();
+      OSYN_LOGW("connect failed (" + err + "), retry in " + std::to_string(backoffMs) + "ms");
+      sleepInterruptible(backoffMs);
+      backoffMs = std::min(backoffMs * 2, 5000);
+      continue;
+    }
+
+    std::string targetHost = actualHost.empty() ? primaryHosts.front() : actualHost;
+    int targetPort = actualPort;
+    std::string expectedServerKey;
+    {
+      std::lock_guard<std::mutex> lk(stateMu_);
+      activeServerHost_ = targetHost;
+      activeServerPort_ = targetPort;
       std::string pinKey = "server@" + targetHost;
       auto pit = cfg_.trustedPeers.find(pinKey);
       if (pit != cfg_.trustedPeers.end()) {
         expectedServerKey = pit->second;
+      } else if (!failoverExpectedKey.empty()) {
+        expectedServerKey = failoverExpectedKey;
       } else if (!followedServerKey.empty()) {
         expectedServerKey = followedServerKey;
       }
-    }
-
-    std::string err;
-    auto conn = TcpConnection::connectTo(targetHost, targetPort, err, 2000, &running_);
-    if (!conn) {
-      if (!running_.load(std::memory_order_acquire)) break;
-      // If LAN discovery found a server matching our trusted peer fingerprint after DHCP IP change, follow it.
-      if (cfg_.discoveryEnabled && !trustedSnap.empty()) {
-        for (const auto& ds : discovery_.servers()) {
-          bool matched = false;
-          for (const auto& [_, fp] : trustedSnap) {
-            if (!fp.empty() && matchesBeaconShortFp(fp, ds.fingerprint) && ds.ip != targetHost) {
-              OSYN_LOGI("discovered trusted server '" + ds.name + "' at new IP " + ds.ip);
-              std::lock_guard<std::mutex> lk(stateMu_);
-              cfg_.serverHost = ds.ip;
-              cfg_.serverPort = ds.tcpPort;
-              followedServerKey = fp;
-              matched = true;
-              break;
-            }
-          }
-          if (matched) break;
-        }
-      }
-      OSYN_LOGW("connect failed (" + err + "), retry in " + std::to_string(backoffMs) + "ms");
-      for (int i = 0; i < backoffMs / 100 && running_.load(std::memory_order_acquire); ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-      }
-      backoffMs = std::min(backoffMs * 2, 5000);
-      continue;
     }
 
     // Perform OSE2 (CPace-X25519 + Noise_XX) client handshake when encryption is enabled.
@@ -1552,23 +1759,31 @@ void Engine::connectLoop() {
       }
     }
     if (!encOk) {
-      for (int i = 0; i < backoffMs / 100 && running_.load(std::memory_order_acquire); ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
-      }
+      sleepInterruptible(backoffMs);
       backoffMs = std::min(backoffMs * 2, 5000);
       continue;
     }
 
     // TOFU pin (or upgrade legacy short fingerprint) for this server host.
-    if (isEnc && !peerHash.empty()) {
+    {
       std::lock_guard<std::mutex> lk(stateMu_);
-      std::string pinKey = "server@" + targetHost;
-      auto pit = cfg_.trustedPeers.find(pinKey);
-      if (pit == cfg_.trustedPeers.end() || pit->second.size() != 64) {
-        cfg_.trustedPeers[pinKey] = peerHash;
+      if (isEnc && !peerHash.empty()) {
+        std::string pinKey = "server@" + targetHost;
+        auto pit = cfg_.trustedPeers.find(pinKey);
+        if (pit == cfg_.trustedPeers.end() || pit->second.size() != 64) {
+          cfg_.trustedPeers[pinKey] = peerHash;
+        }
+        followedServerKey.clear();
       }
-      followedServerKey.clear();
+      if (viaDiscoveryFailover && configuredHosts.size() == 1) {
+        cfg_.serverHost = targetHost;
+        cfg_.serverPort = targetPort;
+      }
+      activeServerHost_ = targetHost;
+      activeServerPort_ = targetPort;
     }
+    lastGoodHost = targetHost;
+    lastGoodPort = targetPort;
 
     // Queue Client HELLO + initial geometry BEFORE publishing serverConn_ so no Heartbeat overtakes HELLO.
     MonitorRect vb = screen_ ? screen_->virtualBounds() : MonitorRect{0, 0, 1920, 1080, true};
@@ -1578,13 +1793,16 @@ void Engine::connectLoop() {
       std::lock_guard<std::mutex> lk(stateMu_);
       lastFrameMs_ = nowMs();
     }
+    std::string localEp = conn->localAddress();
     {
       std::lock_guard<std::mutex> lk(serverConnMu_);
       serverConn_ = conn;
       serverFingerprint_ = peerFp;
       serverEncrypted_ = isEnc;
+      activeLocalIp_ = localEp;
     }
     OSYN_LOGI("connected to server " + targetHost + ":" + std::to_string(targetPort) +
+              (localEp.empty() ? "" : (" via local " + localEp)) +
               (isEnc ? (" [E2E FP: " + peerFp + "]") : " [plaintext]"));
     int64_t sessionStart = nowMs();
     serverRecvLoop(conn);
@@ -1596,6 +1814,7 @@ void Engine::connectLoop() {
         serverConn_.reset();
         serverEncrypted_ = false;
         serverFingerprint_.clear();
+        activeLocalIp_.clear();
       }
     }
     {
@@ -1605,12 +1824,16 @@ void Engine::connectLoop() {
     conn->close();
     if (running_.load(std::memory_order_acquire)) {
       // Only reset backoff if connection lasted > 2s (prevents 500ms reconnect storm on rejection).
-      if (sessionDur >= 2000) backoffMs = 500;
-      else backoffMs = std::min(backoffMs * 2, 5000);
-      OSYN_LOGW("server connection lost, reconnecting in " + std::to_string(backoffMs) + "ms...");
-      for (int i = 0; i < backoffMs / 100 && running_.load(std::memory_order_acquire); ++i) {
-        std::this_thread::sleep_for(std::chrono::milliseconds(100));
+      if (sessionDur >= 2000) {
+        backoffMs = 500;
+      } else {
+        backoffMs = std::min(backoffMs * 2, 5000);
+        lastGoodHost.clear();
+        lastGoodPort = 0;
       }
+      if (cfg_.discoveryEnabled) discovery_.sendProbeNow();
+      OSYN_LOGW("server connection lost, reconnecting in " + std::to_string(backoffMs) + "ms...");
+      sleepInterruptible(backoffMs);
     }
   }
 }
@@ -1772,11 +1995,13 @@ bool Engine::dispatchClientFrame(const Frame& f, ClipStreamDecoder&, ClipStreamD
 }
 
 void Engine::heartbeatLoop() {
+  int tickCount = 0;
   while (running_.load(std::memory_order_acquire)) {
     for (int i = 0; i < 20 && running_.load(std::memory_order_acquire); ++i) {
       std::this_thread::sleep_for(std::chrono::milliseconds(100));
     }
     if (!running_.load(std::memory_order_acquire)) break;
+    ++tickCount;
     if (cfg_.role == Role::Server) {
       broadcast(MsgType::Heartbeat, {});
       int64_t now = nowMs();
@@ -1789,6 +2014,22 @@ void Engine::heartbeatLoop() {
       }
       for (auto& conn : deadConns) {
         if (conn) conn->close();
+      }
+      // Periodically detect local NIC / IP hot-changes on wildcard servers (~every 4s).
+      if (cfg_.backend == Backend::Real && (tickCount % 2) == 0 &&
+          isWildcardInterfaceSelector(boundListenTarget_)) {
+        auto nics = listNetworkInterfaces(false);
+        std::string sig;
+        std::string desc;
+        for (size_t i = 0; i < nics.size(); ++i) {
+          sig += nics[i].id + "=" + nics[i].ip + ";";
+          if (i) desc += ", ";
+          desc += nics[i].displayName + " " + nics[i].ip;
+        }
+        if (sig != lastInterfaceSig_) {
+          lastInterfaceSig_ = std::move(sig);
+          OSYN_LOGI("local network interfaces updated: " + (desc.empty() ? std::string("none") : desc));
+        }
       }
       // Server hot-monitors its own display geometry changes too.
       if (cfg_.backend == Backend::Real && screen_) {

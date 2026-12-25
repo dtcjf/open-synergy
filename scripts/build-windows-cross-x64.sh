@@ -9,11 +9,11 @@
 # must be 6.1, and no VCRUNTIME/MSVCP/libgcc/libstdc++/libwinpthread imports
 # are allowed. UCRT (api-ms-win-crt-*) is allowed — Windows 10/11 ship it inbox.
 #
-# Env: VERSION (default 0.0.5), SKIP_PACKAGE=1 to skip NSIS/zip.
+# Env: VERSION (default 0.0.6), SKIP_PACKAGE=1 to skip NSIS/zip.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 ROOT="$PWD"
-VERSION="${VERSION:-0.0.5}"
+VERSION="${VERSION:-0.0.6}"
 BUILD_DIR="build-win-cross-x64"
 DIST="dist"
 JOBS="$(nproc 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null || echo 4)"

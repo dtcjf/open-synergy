@@ -10,7 +10,7 @@
 
 OpenSynergy 是一款轻量级、开源的局域网键鼠共享工具（软件 KVM）。把一套物理键盘鼠标接在主机上，即可用它控制多台 macOS、Windows 与 Linux 电脑：光标移动到共享屏幕边缘时，焦点自动切换到相邻电脑。
 
-本项目是采用 C++17 从零实现的独立项目，复刻 Synergy 风格的核心功能集，不依赖第三方库。当前版本：**0.0.5**。
+本项目是采用 C++17 从零实现的独立项目，复刻 Synergy 风格的核心功能集，不依赖第三方库。当前版本：**0.0.6**。
 
 ## 目录
 
@@ -32,7 +32,8 @@ OpenSynergy 是一款轻量级、开源的局域网键鼠共享工具（软件 K
 
 - **键鼠共享与扩展设备支持** —— 转发鼠标移动、左/右/中键及**侧键（Mouse 4/5 前进后退）**、拖拽、**高精度平滑滚轮（修正 macOS ↔ Windows 水平滚轮方向）**，以及全键盘、**F13–F24、菜单键、多媒体键（音量/静音/播放暂停/切歌）与 Unicode 字符回退**。
 - **跨平台效率增强与全局快捷键** —— 支持按被控机独立配置 **Ctrl ↔ Cmd 互换（macOS ↔ Windows 无缝复制粘贴）**、垂直/水平滚轮翻转、指针速度倍率（`0.25x`–`4.0x`）；提供**死角保护（Dead Corners）**、**边缘切换延迟**、**按住 Alt/Ctrl 切屏**、**双击边缘切屏**，以及主机全局快捷键（`Ctrl+Alt+Esc` 紧急回主机、`Ctrl+Alt+1..9` / 方向键直切屏幕）。
-- **端到端加密与零配置局域网发现** —— 内置零依赖 **OSE2（Noise_XX + CPace-X25519 PAKE + ChaCha20-Poly1305 + SHA-256/HKDF）端到端加密**，支持客户端 256 位 TOFU 服务端公钥钉扎、**6 位 PIN 配对 / 信任列表（带按 IP 防爆破限流）**及主机端**新设备指纹校验一键批准**；支持基于真实子网广播的 **UDP 局域网自动发现**与 DHCP IP 变化自动追踪。
+- **端到端加密与多网卡零配置局域网发现** —— 内置零依赖 **OSE2（Noise_XX + CPace-X25519 PAKE + ChaCha20-Poly1305 + SHA-256/HKDF）端到端加密**，支持客户端 256 位 TOFU 服务端公钥钉扎、**6 位 PIN 配对 / 信任列表（带按 IP 防爆破限流）**及主机端**新设备指纹校验一键批准**；支持按每张网卡独立绑定套接字（`IP_BOUND_IF` / `IP_UNICAST_IF` / `SO_BINDTODEVICE`）的 **多网卡 UDP 局域网自动发现**、同网段回包亲和及多网卡 / DHCP 变化自动故障切换。
+- **全平台深度多网卡适配与兼容** —— 跨平台结构化网卡发现与智能优先级排序（有线以太网 > Wi-Fi > 雷雳/系统网桥 > 直连链路本地 `169.254/16` > VPN > 虚拟网卡，默认过滤代理 Fake-IP TUN），覆盖 macOS（`SystemConfiguration`）、Windows 7 SP1+（`GetAdaptersAddresses` 网关与跃点数）与 Linux（`sysfs` + `/proc/net/route`）；支持 Happy-Eyeballs 并行多地址 TCP 建连（`connectToAny`）及逗号分隔的多主机备用 IP；支持主机/被控机按需严格绑定指定网卡（`networkInterface` / `--interface`，含物理、直连网线、VPN 与虚拟网卡）；概览页提供全量网卡/IP 下拉选择、单网卡一键复制与热插拔自动刷新。
 - **流式零内存放大剪贴板与跨机文件拖拽** —— 文本、图片（支持图文共存）及大文件直接从磁盘流式分块传输（峰值内存仅约 2 MB，32 位 Windows 7 也可稳定传输数百 MB 文件）；支持按类型过滤、传输进度与取消、可选**按需延迟拉取（Lazy）**模式，以及**跨机文件拖拽**。
 - **多显示器与视觉辅助** —— 支持 macOS / Windows（`MOUSEEVENTF_VIRTUALDESK`）/ Linux（XRandR）多显示器虚拟桌面与热插拔分辨率实时同步、切入自动唤醒黑屏、切屏光环视觉提示，以及崩溃安全的 Windows 主机光标隐藏。
 - **跨平台统一现代桌面工作台、托盘与双语界面** —— macOS（原生 AppKit 浅/深色自适应与 SF Symbols）与 Windows（现代扁平白卡片、双缓冲侧边栏、分段标签与高亮主操作按钮）采用完全统一的单窗口侧边栏架构（**概览** / **屏幕与设备** / **偏好设置** / **运行日志** / **帮助与关于**），配备常驻顶部操作栏（**保存配置** + 未保存状态提示 + **启动/停止共享**）、统一「**服务 / 视图 / 工具 / 帮助**」菜单栏与快捷键（`Cmd/Ctrl+1..5`、`Cmd/Ctrl+R`、`Cmd/Ctrl+S`）、状态栏/系统托盘常驻、关闭隐藏到托盘、开机自启、中英双语（`zh-CN` / `en-US`）实时切换及分级日志导出。
@@ -80,11 +81,11 @@ open build/OpenSynergy.app
 生成签名发布包与压缩包：
 
 ```sh
-./scripts/package-macos.sh              # dist/OpenSynergy-0.0.5-macOS-<arch>.zip
-UNIVERSAL=1 ./scripts/package-macos.sh  # dist/OpenSynergy-0.0.5-macOS-universal.zip
+./scripts/package-macos.sh              # dist/OpenSynergy-0.0.6-macOS-<arch>.zip
+UNIVERSAL=1 ./scripts/package-macos.sh  # dist/OpenSynergy-0.0.6-macOS-universal.zip
 ```
 
-脚本会执行构建与测试、对 `OpenSynergy.app` 做 ad-hoc 签名并复制到 `dist/OpenSynergy.app`；支持通过 `VERSION=<version>` 覆盖版本号（默认 `0.0.5`）。
+脚本会执行构建与测试、对 `OpenSynergy.app` 做 ad-hoc 签名并复制到 `dist/OpenSynergy.app`；支持通过 `VERSION=<version>` 覆盖版本号（默认 `0.0.6`）。
 
 ### Linux（X11 CLI）
 
@@ -134,12 +135,12 @@ macOS：`brew install mingw-w64 cmake nsis zip`。在 Debian/Ubuntu 上，构建
 脚本工作内容：
 
 - **`build-windows-cross.sh`（Win7 x86）** 使用 `cmake/mingw-i686-win7.cmake` 配置（`_WIN32_WINNT=0x0601`、子系统版本 6.1、静态链接 `libgcc`/`libstdc++`/`libwinpthread`、使用系统 `msvcrt.dll` CRT）。打包前会审计 PE 头：x86 机器类型、子系统版本 6.1、无 `api-ms-win-*` / VC++ / libstdc++ / libwinpthread 导入。（注：macOS Homebrew `mingw-w64` 固定链接 UCRT，正式 Win7 SP1 安装包请在 Debian/Ubuntu CI 或 Visual Studio 2019 下构建。）产物：
-  - `dist/OpenSynergy-0.0.5-win7-x86-setup.exe` —— NSIS MUI2 安装包（管理员安装、开始菜单及可选桌面快捷方式、可选放行 Windows 防火墙 TCP 24800 / UDP 24801、卸载项）
-  - `dist/OpenSynergy-0.0.5-win32-portable.zip` —— 免安装版
+  - `dist/OpenSynergy-0.0.6-win7-x86-setup.exe` —— NSIS MUI2 安装包（管理员安装、开始菜单及可选桌面快捷方式、可选放行 Windows 防火墙 TCP 24800 / UDP 24801、卸载项）
+  - `dist/OpenSynergy-0.0.6-win32-portable.zip` —— 免安装版
 - **`build-windows-cross-x64.sh`（Win10/11 x64）** 使用 `cmake/mingw-x86_64-win10.cmake` 配置，静态链接 `libgcc`/`libstdc++`/`libwinpthread`，子系统版本 6.1。PE 审计：x86_64、子系统 6.1、无 `VCRUNTIME` / `MSVCP` / libstdc++ / libwinpthread 导入（允许 UCRT `api-ms-win-crt-*` 导入，Windows 10/11 自带）。产物：
-  - `dist/OpenSynergy-0.0.5-win10-x64-setup.exe` —— NSIS MUI2 安装包（安装到 `Program Files\OpenSynergy`，使用 64 位注册表视图；检测到旧的 32 位 Win7 版会先静默卸载）
-  - `dist/OpenSynergy-0.0.5-win64-portable.zip` —— 免安装版
-- 两个脚本都支持 `VERSION=<version>`（默认 `0.0.5`）与 `SKIP_PACKAGE=1`（跳过 NSIS/zip 打包），并打印安装包的 SHA-256 校验值。
+  - `dist/OpenSynergy-0.0.6-win10-x64-setup.exe` —— NSIS MUI2 安装包（安装到 `Program Files\OpenSynergy`，使用 64 位注册表视图；检测到旧的 32 位 Win7 版会先静默卸载）
+  - `dist/OpenSynergy-0.0.6-win64-portable.zip` —— 免安装版
+- 两个脚本都支持 `VERSION=<version>`（默认 `0.0.6`）与 `SKIP_PACKAGE=1`（跳过 NSIS/zip 打包），并打印安装包的 SHA-256 校验值。
 
 如果不使用封装脚本，也可手动交叉配置：
 
@@ -184,7 +185,7 @@ GUI 现已支持**中英双语（`zh-CN` / `en-US`）**：默认自动跟随系�
 
 配置主机：
 
-1. 两台电脑都启动 OpenSynergy。在「**概览**」页可直接查看**本机局域网 IP**（已自动过滤虚拟网卡/VPN 接口，支持一键复制与刷新）以及持久化**端到端加密指纹**。
+1. 两台电脑都启动 OpenSynergy。在「**概览**」页的「**本机 IP**」下拉框中可直接查看全部已检测网卡的名称与 IP（支持热插拔自动刷新、一键**复制**当前所选网卡 IP 及**刷新**）以及持久化**端到端加密指纹**。如需将主机监听/局域网发现或被控机出站流量固定在指定网卡（支持有线以太网、Wi-Fi、直连网线、VPN 或虚拟网卡），可在「**偏好设置 → 安全与高级**」中选择「**绑定网卡**」（默认「**自动 · 所有物理网卡**」）。
 2. 主机端（「**概览**」页）：在角色切换器中选择「**主机 (Server)**」，填写**本机名称**（如 `MacPC`）与端口 `24800`（默认），按需在「**偏好设置**」中调整剪贴板、切屏与安全参数后，点击右上角「**保存配置**」（`Cmd/Ctrl+S`）。
 3. 主机端：点击右上角「**启动共享**」（`Cmd/Ctrl+R`），或通过菜单「服务 → 启动共享」启动。
 4. 在一体化「**屏幕与设备**」页（`Cmd/Ctrl+2`）添加并排列被控机：
@@ -194,8 +195,8 @@ GUI 现已支持**中英双语（`zh-CN` / `en-US`）**：默认自动跟随系�
 
 配置被控机：
 
-5. 被控机端（「**概览**」页）：在角色切换器中选择「**被控机 (Client)**」，在「**局域网发现**」栏点击「**扫描**」选择在线主机后点「**填入**」（或手动填写主机局域网 IP）；若主机开启了 PIN 配对，可在「偏好设置 → 安全与高级」中填入 6 位 PIN。点击「**保存配置**」与「**启动共享**」。
-   - 开启自动发现时，主机 DHCP 更换 IP 后被控机会自动追踪；网络断开后按指数退避自动重连。
+5. 被控机端（「**概览**」页）：在角色切换器中选择「**被控机 (Client)**」，在「**局域网发现**」栏点击「**扫描**」选择在线主机后点「**填入**」（优先展示同网段有线主机），或手动填写主机局域网 IP（支持逗号分隔的多网卡备用 IP，例如 `10.0.0.1, 192.168.1.20`）；若主机开启了 PIN 配对，可在「偏好设置 → 安全与高级」中填入 6 位 PIN。点击「**保存配置**」与「**启动共享**」。
+   - 开启自动发现时，多网卡切换或主机 DHCP 更换 IP 后被控机会自动并发探测同指纹主机的可达地址并平滑切回；网络断开后按指数退避自动重连。
    - 握手成功后会自动上报多显示器真实几何信息，分辨率或显示器热插拔时自动同步主机画布。
 
 使用：
@@ -276,8 +277,10 @@ open-synergy-cli --backend null --role client --name ClientA \
 | `--role server\|client` | 覆盖配置中的角色 |
 | `--name <name>` | 本机屏幕名称 |
 | `--port <n>` | 监听端口（主机）/ 主机端口（被控机） |
-| `--server-host <ip>` | 主机地址（被控机角色） |
+| `--server-host <ip>` | 主机地址（被控机角色；支持逗号分隔的多网卡备用 IP，如 `10.0.0.1,192.168.1.20`） |
 | `--listen-host <ip>` | 监听地址（主机角色，默认 `0.0.0.0`） |
+| `--interface <nic\|ip>` | 将主机监听/发现或被控机出站流量绑定到指定网卡 ID、显示名称或 IPv4（`auto` 表示自动使用所有物理网卡） |
+| `--list-interfaces` | 列出所有检测到的 IPv4 网卡及类型、网段、广播地址、网关、跃点数与优先级评分后退出 |
 | `--backend real\|null` | 输入后端（`null` 表示不捕获/不注入真实输入，用于测试） |
 | `--no-clipboard` | 关闭剪贴板同步（文字/图片/文件） |
 | `--no-encryption` | 关闭 OSE2/Noise_XX 端到端加密（明文调试模式） |
@@ -303,6 +306,7 @@ GUI 与 CLI 共用同一套 UTF-8 原子保存的 INI 配置文件。GUI 保存�
 role=server
 name=MyMac
 listen=0.0.0.0
+networkInterface=
 port=24800
 serverHost=192.168.1.20
 serverPort=24800
@@ -361,8 +365,8 @@ mouseScale=1
 | 键 | 含义 |
 | --- | --- |
 | `role`、`name` | `server`（主机）或 `client`（被控机）；区分大小写的屏幕名 |
-| `listen`、`port` | 主机监听地址（`0.0.0.0`）与 TCP 端口（默认 `24800`） |
-| `serverHost`、`serverPort` | 被控机连接的主机地址与端口 |
+| `listen`、`networkInterface`、`port` | 主机监听地址（`0.0.0.0`）、可选绑定网卡（空/`auto` 表示自动使用所有物理网卡；也可填稳定网卡 ID/GUID、显示名或 IPv4，主机与被控机通用）与 TCP 端口（默认 `24800`） |
+| `serverHost`、`serverPort` | 被控机连接的主机地址（支持多网卡逗号分隔备用 IP）与端口 |
 | `backend` | `real`（默认）或 `null`（虚拟测试后端） |
 | `clipboard`、`clipboardMaxMB` | 剪贴板同步总开关（默认 `1`）及单次上限（MB，默认 `100`，最大 `1024`） |
 | `clipSyncText`、`clipSyncImage`、`clipSyncFiles` | 剪贴板按类型过滤开关（均默认 `1`） |
@@ -425,6 +429,7 @@ Linux：`ctest --test-dir build-linux --output-on-failure`。MSVC：`ctest --tes
 - 双引擎加密回环集成与 TSan 高并发压力测试（跨屏切换、死角保护、主机修饰键连发不卡键、全局快捷键、Ctrl↔Cmd 互换、滚轮反转、客户端服务端公钥 TOFU 钉扎、指纹校验一键批准）
 - 流式剪贴板（`OSCB`）安全与 I/O（32 位溢出与 OOM DoS 防御、分片序号校验、严格哈希校验、文件读错中止不填零、半成品目录清理、快速复制切回不丢、空手不误触发拖拽、按需延迟拉取与跨机拖拽）
 - 共享 `GuiModel` 统一导航架构、双语状态格式化器、画布计算、锚点拖拽会话 `LayoutDragSession` 回归测试（120Hz 微步长跨侧脱磁吸、边缘平滑滑动、点击防抖、取消回滚与最小可视命中）、双语 `I18n` 与并发 `Logger::setSink(nullptr)` 无 UAF 回归测试
+- 多网卡适配与兼容测试套件：网卡优先级评分排序（有线以太网 > Wi-Fi > 网桥 > 直连链路本地 > 虚拟网卡 > VPN > 代理 Fake-IP TUN）、稳定 ID/GUID/IP/显示名解析、CIDR 子网匹配与亲和度排序、多主机地址拆分、`networkInterface` 配置持久化、向下兼容多 IP UDP 广播帧编解码、Happy-Eyeballs 并行多地址建连（绕过黑洞 IP + 指定出站网卡绑定）、主机指定网卡严格隔离（禁止静默回退 `0.0.0.0`）、多主机加密故障转移及 `GuiModel` 网卡展示格式化
 - 非阻塞 TCP 连接与握手途中取消响应速度
 
 ## 已知限制
@@ -444,6 +449,8 @@ Linux：`ctest --test-dir build-linux --output-on-failure`。MSVC：`ctest --tes
 - **系统级隔离：** 身份密钥与 POSIX 配置以 `0600` 原子写入；POSIX 剪贴板落盘目录为当前用户私有 `0700`；Windows `LocalSystem` 锁屏服务从 ACL 锁紧的 `%ProgramData%\OpenSynergy\bin\` 运行并将接收文件写入活动用户私有 `%LOCALAPPDATA%\Temp`。
 
 ## 路线图
+
+已在 **0.0.6** 完成：全平台深度多网卡适配与兼容（macOS、Windows 7 SP1 x86 / 10/11 x64、Linux） —— 跨平台结构化网卡发现与优先级评分（macOS `SystemConfiguration` + RFC 3927 `/32` 链路本地掩码归一化、Windows `GetAdaptersAddresses` 网关与 `Ipv4Metric` 跃点数、Linux `sysfs` + `/proc/net/route`）；UDP 局域网自动发现升级为按每张网卡独立绑定套接字广播与探测（`IP_BOUND_IF` / `IP_UNICAST_IF` / `SO_BINDTODEVICE`）+ 联合 `poll`/`select` 接收、主机严格网卡隔离、同网段回包亲和与向下兼容多 IP 广播扩展；TCP 建连升级为 Happy-Eyeballs 并行多地址 `TcpConnection::connectToAny`（支持逗号分隔多网卡备用 `serverHost` 并防止黑洞/失联网卡阻塞可达网卡）及同指纹多网卡故障转移防抖动；新增 `networkInterface` 配置持久化与 CLI `--interface` / `--list-interfaces`；macOS 与 Windows 统一新增概览页全量网卡/IP 下拉（单网卡复制 + 3 秒热插拔自动刷新）与「偏好设置 → 安全与高级」**绑定网卡**选择（支持物理/直连/VPN/虚拟网卡与离线绑定保护）；自动化回归测试扩充至 **290 项断言**，在 Release、ASan+UBSan 与 TSan 下全量通过。
 
 已在 **0.0.5** 完成：跨平台桌面端 UI 与交互体验全面重构 —— 摒弃碎片化多弹窗设计，在 macOS（原生 AppKit 浅/深色自适应表面、半透明侧边栏与 SF Symbols）与 Windows（现代扁平白卡片、双缓冲自绘侧边栏、分段标签与高亮主操作按钮，100% 兼容 Windows 7 SP1 x86 及 Windows 10/11 x64）上打造完全统一的单窗口现代工具台；左侧统一 5 页导航（**概览** / **屏幕与设备** / **偏好设置** / **运行日志** / **帮助与关于**）搭配底栏实时状态卡、右上角常驻操作栏（**保存配置** + 未保存状态指示 + **启动/停止共享**）与全局上下文横幅（权限引导 / 新设备审批 / 剪贴板进度）；将「屏幕布局」与「控制机器列表」合二为一为「**屏幕与设备**」一体化页面并升级蓝图画布与单机独立调优栏；将「**偏好设置**」按「**常规与系统 / 输入与剪贴板 / 安全与高级**」三分栏重新组织；统一顶部菜单栏（**服务 / 视图 / 工具 / 帮助**）、跨平台快捷键（`Cmd/Ctrl+1..5`、`Cmd/Ctrl+,`、`Cmd/Ctrl+R`、`Cmd/Ctrl+S`、`Cmd/Ctrl+E`、`F1`）与托盘菜单；下沉统一导航模型与双语格式化逻辑至 `GuiModel`，自动化回归测试扩充至 **250 项断言**。
 

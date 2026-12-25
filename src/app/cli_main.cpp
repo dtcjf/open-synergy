@@ -28,14 +28,16 @@ void onSignal(int) { g_stop = true; }
 
 void printHelp() {
   std::printf(
-      "OpenSynergy CLI (v0.0.5)\n"
+      "OpenSynergy CLI (v0.0.6)\n"
       "Usage: open-synergy-cli [options]\n"
       "  --config <path>        config file (default: open-synergy.conf; created if missing)\n"
       "  --role server|client   override config role\n"
       "  --name <name>          this machine's screen name\n"
       "  --port <n>             listen port (server) / server port (client)\n"
-      "  --server-host <ip>     server address (client role)\n"
-      "  --listen-host <ip>     listen address (server role)\n"
+      "  --server-host <ip>     server address (client; supports comma-separated fallback IPs)\n"
+      "  --listen-host <ip>     listen address (server role, default 0.0.0.0)\n"
+      "  --interface <nic|ip>   bind to a specific network interface ID/name/IP (or 'auto' for all)\n"
+      "  --list-interfaces      list detected network interfaces with priority and exit\n"
       "  --backend real|null    input backend (null = no real capture/inject, for testing)\n"
       "  --no-clipboard         disable clipboard sync (text / images / files)\n"
       "  --no-encryption        disable OSE2/Noise_XX E2E encryption (plaintext debug mode)\n"
@@ -207,7 +209,8 @@ int main(int argc, char** argv) {
   bool demo = false;
   std::vector<osyn::ScreenRect> extraClients;
   osyn::AppConfig cfg = osyn::defaultConfig();
-  bool hasRole = false, hasName = false, hasPort = false, hasServer = false, hasListen = false, hasBackend = false;
+  bool hasRole = false, hasName = false, hasPort = false, hasServer = false, hasListen = false, hasInterface = false, hasBackend = false;
+  bool listIfaces = false;
   bool noClipboard = false, noEnc = false, reqPair = false, noDisc = false;
   bool hasPin = false, hasDeadCorner = false, hasDelay = false, hasLang = false;
 #ifdef _WIN32
@@ -248,6 +251,11 @@ int main(int argc, char** argv) {
       hasPort = true;
     } else if (a == "--server-host") { cfg.serverHost = next("--server-host"); hasServer = true; }
     else if (a == "--listen-host") { cfg.listenHost = next("--listen-host"); hasListen = true; }
+    else if (a == "--interface" || a == "--bind-interface") {
+      std::string v = next("--interface");
+      cfg.networkInterface = osyn::isWildcardInterfaceSelector(v) ? "" : v;
+      hasInterface = true;
+    } else if (a == "--list-interfaces") { listIfaces = true; }
     else if (a == "--backend") {
       std::string v = toLowerAscii(next("--backend"));
       if (v == "null") cfg.backend = osyn::Backend::Null;
@@ -296,6 +304,41 @@ int main(int argc, char** argv) {
     else if (a == "--restart-service") restartSvc = true;
 #endif
     else { std::fprintf(stderr, "unknown option: %s\n", a.c_str()); printHelp(); return 2; }
+  }
+
+  if (listIfaces) {
+    osyn::netInit();
+    auto nics = osyn::listNetworkInterfaces(true);
+    if (nics.empty()) {
+      std::printf("No active IPv4 network interfaces detected.\n");
+      return 0;
+    }
+    auto kindName = [](osyn::InterfaceKind k) -> const char* {
+      switch (k) {
+        case osyn::InterfaceKind::Ethernet: return "Ethernet";
+        case osyn::InterfaceKind::Wifi:     return "Wi-Fi";
+        case osyn::InterfaceKind::Bridge:   return "Bridge";
+        case osyn::InterfaceKind::Vpn:      return "VPN";
+        case osyn::InterfaceKind::Virtual:  return "Virtual";
+        default:                            return "Other";
+      }
+    };
+    std::printf("%-10s %-18s %-16s %-5s %-6s %-6s %-16s %s\n",
+                "TYPE", "IP/PREFIX", "BROADCAST", "GW", "METRIC", "SCORE", "ID", "NAME");
+    for (const auto& ni : nics) {
+      std::string ipCidr = ni.ip + "/" + std::to_string(ni.prefixLen);
+      std::printf("%-10s %-18s %-16s %-5s %-6u %-6d %-16s %s%s\n",
+                  kindName(ni.kind),
+                  ipCidr.c_str(),
+                  ni.broadcast.empty() ? "-" : ni.broadcast.c_str(),
+                  ni.hasGateway ? "yes" : "no",
+                  unsigned(ni.metric),
+                  ni.priorityScore,
+                  ni.id.c_str(),
+                  ni.displayName.c_str(),
+                  ni.isFakeIpTun ? " [Fake-IP]" : (ni.isLinkLocal ? " [Link-Local]" : ""));
+    }
+    return 0;
   }
 
 #ifdef _WIN32
@@ -351,6 +394,7 @@ int main(int argc, char** argv) {
       if (hasPort) { loaded.port = cfg.port; loaded.serverPort = cfg.serverPort; }
       if (hasServer) loaded.serverHost = cfg.serverHost;
       if (hasListen) loaded.listenHost = cfg.listenHost;
+      if (hasInterface) loaded.networkInterface = cfg.networkInterface;
       if (hasBackend) loaded.backend = cfg.backend;
       if (hasPin) loaded.pairingPin = cfg.pairingPin;
       if (hasDeadCorner) loaded.deadCornerPx = cfg.deadCornerPx;

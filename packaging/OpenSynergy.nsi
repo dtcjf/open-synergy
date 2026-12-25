@@ -7,7 +7,7 @@
   !define SRCDIR "build-win-cross"
 !endif
 !ifndef VERSION
-  !define VERSION "0.0.5"
+  !define VERSION "0.0.6"
 !endif
 
 !ifdef X64

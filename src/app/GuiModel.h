@@ -1,6 +1,7 @@
 #pragma once
 #include "Discovery.h"
 #include "Layout.h"
+#include "Net.h"
 #include "Types.h"
 #include <cstdint>
 #include <string>
@@ -52,6 +53,15 @@ std::string formatClipboardProgressText(bool sending, const std::string& peer,
 std::string formatClipboardOfferText(const std::string& from, const std::string& summary,
                                      uint64_t totalBytes);
 std::string localizedShortcutsGuide();
+
+// Shared multi-NIC UI formatting and selection helpers (macOS & Windows parity).
+std::string formatNetworkInterfaceLabel(const NetworkInterface& nic, bool boundMark = false);
+std::string formatAutoInterfaceLabel(const std::vector<NetworkInterface>& allNics);
+std::string formatBindModeSummary(const AppConfig& cfg, const std::vector<NetworkInterface>& allNics);
+std::string formatHostTableIp(const AppConfig& cfg, const std::vector<NetworkInterface>& allNics,
+                              const std::string& selectedIp);
+int findInterfaceIndexBySelector(const std::vector<NetworkInterface>& nics, const std::string& selector);
+std::string computeInterfacesSignature(const std::vector<NetworkInterface>& nics);
 
 struct CanvasTransform {
   double scale = 1.0;
