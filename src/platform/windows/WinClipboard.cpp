@@ -160,8 +160,8 @@ struct Gdiplus {
   void term() {
     if (ok && shutdown) shutdown(token);
     ok = false;
-    if (dll) FreeLibrary(dll);
-    dll = nullptr;
+    // Intentionally keep gdiplus.dll mapped rather than calling FreeLibrary on a
+    // worker thread right after GdiplusShutdown (known Win7 GDI+ unload race).
   }
 };
 

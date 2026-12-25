@@ -331,11 +331,36 @@ LONG WINAPI unhandledCrashFilter(EXCEPTION_POINTERS* ep) {
     GetLocalTime(&st);
     DWORD code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0;
     void* addr = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionAddress : nullptr;
-    char buf[256];
+    HMODULE mod = nullptr;
+    char modUtf8[MAX_PATH] = "?";
+    uintptr_t rva = 0;
+    if (addr && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                       GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                   reinterpret_cast<LPCWSTR>(addr), &mod) && mod) {
+      wchar_t modPath[MAX_PATH] = {};
+      DWORD mn = GetModuleFileNameW(mod, modPath, MAX_PATH);
+      if (mn > 0 && mn < MAX_PATH) {
+        const wchar_t* leaf = modPath;
+        for (DWORD i = 0; i < mn; ++i) {
+          if (modPath[i] == L'\\' || modPath[i] == L'/') leaf = modPath + i + 1;
+        }
+        WideCharToMultiByte(CP_UTF8, 0, leaf, -1, modUtf8, sizeof(modUtf8), nullptr, nullptr);
+      }
+      rva = reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(mod);
+    }
+    char extra[96] = "";
+    if (ep && ep->ExceptionRecord && code == EXCEPTION_ACCESS_VIOLATION &&
+        ep->ExceptionRecord->NumberParameters >= 2) {
+      std::snprintf(extra, sizeof(extra), " av(op=%lu,target=%p)",
+                    static_cast<unsigned long>(ep->ExceptionRecord->ExceptionInformation[0]),
+                    reinterpret_cast<void*>(ep->ExceptionRecord->ExceptionInformation[1]));
+    }
+    char buf[512];
     int len = std::snprintf(buf, sizeof(buf),
-                            "%04u-%02u-%02u %02u:%02u:%02u OpenSynergy.exe crash: code=0x%08lX addr=%p\r\n",
+                            "%04u-%02u-%02u %02u:%02u:%02u OpenSynergy.exe crash: code=0x%08lX addr=%p mod=%s+0x%lX%s\r\n",
                             st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
-                            static_cast<unsigned long>(code), addr);
+                            static_cast<unsigned long>(code), addr, modUtf8,
+                            static_cast<unsigned long>(rva), extra);
     if (len > 0) {
       DWORD written = 0;
       WriteFile(f, buf, DWORD(len), &written, nullptr);
@@ -349,6 +374,7 @@ const UINT_PTR kTimerStatus = 1;
 const UINT kMsgLog = WM_USER + 100;
 const UINT kMsgTray = WM_USER + 101;
 const UINT kMsgSvcDone = WM_USER + 102;
+const UINT kMsgDeferredSvc = WM_USER + 103;
 
 struct SvcOpResult {
   bool ok = false;
@@ -1813,10 +1839,13 @@ void updateStatusDisplay() {
       setLiveStatus(kColError, buf, tr("钩子异常", "Hook Error"), tr("请管理员运行", "Run as Admin"));
     } else {
       std::string actDisp = act.empty() ? tr("本机", "Host") : act;
-      std::snprintf(buf, sizeof(buf), tr("主机运行中 · 端口 %d · %u 台在线 · 控制：%s",
-                                         "Host Running · Port %d · %u online · Active: %s"),
-                    g_engine->boundPort(), unsigned(clients.size()), actDisp.c_str());
-      setLiveStatus(kColSuccess, buf, tr("主机运行中", "Host Running"),
+      const char* fgNote = (g_cfg.backend == osyn::Backend::Real)
+                               ? tr("（前台模式·锁屏不可用）", " (Foreground · No Lock Screen)")
+                               : "";
+      std::snprintf(buf, sizeof(buf), tr("主机运行中 · 端口 %d · %u 台在线 · 控制：%s%s",
+                                         "Host Running · Port %d · %u online · Active: %s%s"),
+                    g_engine->boundPort(), unsigned(clients.size()), actDisp.c_str(), fgNote);
+      setLiveStatus(kColSuccess, buf, tr("前台·主机运行", "Foreground · Host"),
                     std::to_string(clients.size()) + tr(" 在线 · ", " online · ") + actDisp);
     }
     if (changed) updateScreensAndDevicesState();
@@ -1825,17 +1854,20 @@ void updateStatusDisplay() {
   } else {
     auto [srvHost, srvPort] = g_engine->connectedServerEndpoint();
     setTextUtf8(g_ovClientSec, std::string(tr("安全：", "Security: ")) + osyn::ui::formatSecuritySummary(g_cfg, fp, ""));
+    const char* fgNote = (g_cfg.backend == osyn::Backend::Real)
+                             ? tr("（前台模式·锁屏不可用）", " (Foreground · No Lock Screen)")
+                             : "";
     if (g_engine->connected()) {
       std::string enc = g_engine->connectionEncrypted() ? " [E2E]" : "";
-      std::snprintf(buf, sizeof(buf), tr("已连接主机 %s:%d%s", "Connected to %s:%d%s"),
-                    srvHost.c_str(), srvPort, enc.c_str());
-      setLiveStatus(kColSuccess, buf, tr("已连接主机", "Connected"), srvHost + ":" + std::to_string(srvPort));
+      std::snprintf(buf, sizeof(buf), tr("已连接主机 %s:%d%s%s", "Connected to %s:%d%s%s"),
+                    srvHost.c_str(), srvPort, enc.c_str(), fgNote);
+      setLiveStatus(kColSuccess, buf, tr("前台·已连接", "Foreground · Connected"), srvHost + ":" + std::to_string(srvPort));
       g_cliConnColor = kColSuccess;
       setTextUtf8(g_cliConn, std::string(tr("● 已连接 ", "● Connected ")) + srvHost + ":" + std::to_string(srvPort) + enc);
     } else {
-      std::snprintf(buf, sizeof(buf), tr("正在连接 %s:%d（断线自动重连）...", "Connecting to %s:%d..."),
-                    srvHost.c_str(), srvPort);
-      setLiveStatus(kColWarn, buf, tr("连接中...", "Connecting..."), srvHost + ":" + std::to_string(srvPort));
+      std::snprintf(buf, sizeof(buf), tr("正在连接 %s:%d%s...", "Connecting to %s:%d%s..."),
+                    srvHost.c_str(), srvPort, fgNote);
+      setLiveStatus(kColWarn, buf, tr("前台·连接中...", "Foreground · Connecting..."), srvHost + ":" + std::to_string(srvPort));
       g_cliConnColor = kColWarn;
       setTextUtf8(g_cliConn, std::string(tr("● 连接中 ", "● Connecting ")) + srvHost + ":" + std::to_string(srvPort) + "...");
     }
@@ -1939,6 +1971,7 @@ void startForegroundEngine() {
     return;
   }
   g_cfg.screens = g_engine->screensSnapshot();
+  refreshServiceStatus(true);
   refreshAllViews();
   updateStatusDisplay();
 }
@@ -3211,9 +3244,9 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           }
         }
         updateStatusDisplay();
-      } else {
-        refreshServiceStatus(false);
       }
+      // Keep lock-screen service status badge/buttons accurate even while foreground mode runs.
+      refreshServiceStatus(false);
       return 0;
     case WM_NOTIFY: {
       auto* hdr = reinterpret_cast<NMHDR*>(lParam);
@@ -3239,10 +3272,10 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
           ShowWindow(hwnd, SW_SHOW); ShowWindow(hwnd, SW_RESTORE); SetForegroundWindow(hwnd);
           syncDiscoveryBrowserState();
           break;
-        case kIdStart: startStop(); break;
+        case kIdStart: PostMessageW(hwnd, kMsgDeferredSvc, WPARAM(kIdStart), 0); break;
         case kIdReturnHost: if (g_engine && g_cfg.role == osyn::Role::Server) g_engine->returnToHost(); break;
-        case kIdSvc: case kIdOvSvcBtn: case kIdCfgSvc: toggleLockScreenService(hwnd); break;
-        case kIdSvcUninst: case kIdCfgSvcUninst: uninstallLockScreenService(hwnd); break;
+        case kIdSvc: case kIdOvSvcBtn: case kIdCfgSvc: PostMessageW(hwnd, kMsgDeferredSvc, WPARAM(kIdSvc), 0); break;
+        case kIdSvcUninst: case kIdCfgSvcUninst: PostMessageW(hwnd, kMsgDeferredSvc, WPARAM(kIdSvcUninst), 0); break;
         case kIdSave: saveConfigWithLog(); break;
         case kIdExit: g_quitting = true; DestroyWindow(hwnd); break;
 
@@ -3546,6 +3579,14 @@ LRESULT CALLBACK mainProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
       }
       g_startFailed = false;
       refreshServiceStatus(true);
+      return 0;
+    }
+    case kMsgDeferredSvc: {
+      // Run engine stop / ShellExecuteExW elevation cleanly outside child SendMessageW(WM_COMMAND).
+      int action = int(wParam);
+      if (action == kIdStart) startStop();
+      else if (action == kIdSvc) toggleLockScreenService(hwnd);
+      else if (action == kIdSvcUninst) uninstallLockScreenService(hwnd);
       return 0;
     }
     case WM_CLOSE:

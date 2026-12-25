@@ -39,6 +39,11 @@ elseif(WIN32)
     add_compile_options(/utf-8)
   elseif(MINGW)
     add_compile_options(-static-libgcc -static-libstdc++ -finput-charset=UTF-8 -fexec-charset=UTF-8)
+    if(CMAKE_SIZEOF_VOID_P EQUAL 4)
+      # Windows 7 x86 callbacks (WndProc/WinMain/COM/FLS) only guarantee 4-byte stack alignment;
+      # realign stack on entry so GCC SSE/XMM codegen never faults with 0xC0000005.
+      add_compile_options(-mstackrealign)
+    endif()
     add_link_options(-static-libgcc -static-libstdc++ -static
       -Wl,--major-subsystem-version=6 -Wl,--minor-subsystem-version=1)
   endif()

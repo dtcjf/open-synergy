@@ -14,9 +14,11 @@
 //     %ProgramData%\OpenSynergy\bin\ directory and rewrites identityKeyPath to
 //     %ProgramData%\OpenSynergy\identity.key so LocalSystem never executes or
 //     writes through user-writable directories.
-//   - Spawned session workers drop unneeded high-impact token privileges
-//     (SeTcbPrivilege, SeAssignPrimaryTokenPrivilege, SeIncreaseQuotaPrivilege)
-//     and receive properly CommandLineToArgvW-escaped arguments.
+//   - Spawned session workers prefer duplicating the active session's
+//     winlogon.exe primary token (matching Synergy/TightVNC so Win7/Win10
+//     Winlogon SendInput & WTSQueryUserToken work reliably), falling back to a
+//     session-targeted LocalSystem token while preserving SeTcbPrivilege, and
+//     receive properly CommandLineToArgvW-escaped arguments.
 //
 // Compatible with Windows 7 SP1 x86 (uses only Win2k/XP/Vista+ APIs).
 #ifndef UNICODE
@@ -32,6 +34,7 @@
 #include <objbase.h>
 #include <sddl.h>
 #include <shellapi.h>
+#include <tlhelp32.h>
 #include <algorithm>
 #include <climits>
 #include <cstdio>
@@ -44,8 +47,8 @@
 #include <string>
 #include <vector>
 
-#ifndef SE_PRIVILEGE_REMOVED
-#define SE_PRIVILEGE_REMOVED 0x00000004L
+#ifndef CREATE_BREAKAWAY_FROM_JOB
+#define CREATE_BREAKAWAY_FROM_JOB 0x01000000
 #endif
 #ifndef SEE_MASK_NOASYNC
 #define SEE_MASK_NOASYNC 0x00000100
@@ -270,6 +273,61 @@ void setPrivilegeAttr(HANDLE tok, const wchar_t* name, DWORD attrs) {
   AdjustTokenPrivileges(tok, FALSE, &tp, sizeof(tp), nullptr, nullptr);
 }
 
+DWORD findWinlogonPidInSession(DWORD sessionId) {
+  HANDLE snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+  if (snap == INVALID_HANDLE_VALUE) return 0;
+  PROCESSENTRY32W pe{};
+  pe.dwSize = sizeof(pe);
+  DWORD foundPid = 0;
+  if (Process32FirstW(snap, &pe)) {
+    do {
+      if (_wcsicmp(pe.szExeFile, L"winlogon.exe") == 0) {
+        DWORD psid = 0xFFFFFFFFu;
+        if (ProcessIdToSessionId(pe.th32ProcessID, &psid) && psid == sessionId) {
+          foundPid = pe.th32ProcessID;
+          break;
+        }
+      }
+    } while (Process32NextW(snap, &pe));
+  }
+  CloseHandle(snap);
+  return foundPid;
+}
+
+bool duplicateWinlogonPrimaryToken(DWORD sessionId, HANDLE& outTok, DWORD& outWlPid, DWORD& outErr) {
+  outTok = nullptr;
+  outWlPid = findWinlogonPidInSession(sessionId);
+  outErr = 0;
+  if (outWlPid == 0) {
+    outErr = ERROR_NOT_FOUND;
+    return false;
+  }
+  HANDLE wlProc = OpenProcess(MAXIMUM_ALLOWED, FALSE, outWlPid);
+  if (!wlProc) wlProc = OpenProcess(PROCESS_QUERY_INFORMATION, FALSE, outWlPid);
+  if (!wlProc) {
+    outErr = GetLastError();
+    return false;
+  }
+  HANDLE wlTok = nullptr;
+  BOOL tokOk = OpenProcessToken(
+      wlProc,
+      TOKEN_DUPLICATE | TOKEN_QUERY | TOKEN_ASSIGN_PRIMARY | TOKEN_ADJUST_DEFAULT |
+          TOKEN_ADJUST_SESSIONID | TOKEN_ADJUST_PRIVILEGES,
+      &wlTok);
+  if (!tokOk) tokOk = OpenProcessToken(wlProc, TOKEN_DUPLICATE | TOKEN_QUERY, &wlTok);
+  if (!tokOk) {
+    outErr = GetLastError();
+    CloseHandle(wlProc);
+    return false;
+  }
+  BOOL dupOk = DuplicateTokenEx(wlTok, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation,
+                                TokenPrimary, &outTok);
+  if (!dupOk) outErr = GetLastError();
+  CloseHandle(wlTok);
+  CloseHandle(wlProc);
+  return dupOk != FALSE;
+}
+
 bool spawnWorkerInSession(DWORD sessionId,
                           const std::wstring& exePath,
                           const std::string& configPathUtf8,
@@ -285,6 +343,7 @@ bool spawnWorkerInSession(DWORD sessionId,
     OSYN_LOGE(winErrStr("OpenProcessToken failed", GetLastError()));
     return false;
   }
+  setPrivilegeAttr(selfTok, SE_DEBUG_NAME, SE_PRIVILEGE_ENABLED);
   setPrivilegeAttr(selfTok, SE_TCB_NAME, SE_PRIVILEGE_ENABLED);
   setPrivilegeAttr(selfTok, SE_ASSIGNPRIMARYTOKEN_NAME, SE_PRIVILEGE_ENABLED);
   setPrivilegeAttr(selfTok, SE_INCREASE_QUOTA_NAME, SE_PRIVILEGE_ENABLED);
@@ -295,66 +354,80 @@ bool spawnWorkerInSession(DWORD sessionId,
     cmd += L" --config " + quoteWinArg(utf8ToWide(configPathUtf8));
   }
 
-  auto tryLaunchWithUiAccess = [&](bool enableUiAccess, DWORD& outErr) -> bool {
+  auto tryCreateWithToken = [&](HANDLE workerTok, const std::string& tokenDesc, DWORD& outErr) -> bool {
     outErr = 0;
-    HANDLE workerTok = nullptr;
-    if (!DuplicateTokenEx(selfTok, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation,
-                          TokenPrimary, &workerTok)) {
-      outErr = GetLastError();
-      OSYN_LOGE(winErrStr("DuplicateTokenEx failed", outErr));
-      return false;
-    }
-
-    if (!SetTokenInformation(workerTok, TokenSessionId, &sessionId, sizeof(sessionId))) {
-      outErr = GetLastError();
-      OSYN_LOGE(winErrStr("SetTokenInformation(TokenSessionId) failed", outErr));
-      CloseHandle(workerTok);
-      return false;
-    }
-
-    if (enableUiAccess) {
-      DWORD uiAccess = 1;
-      if (!SetTokenInformation(workerTok, TokenUIAccess, &uiAccess, sizeof(uiAccess))) {
-        OSYN_LOGW(winErrStr("SetTokenInformation(TokenUIAccess=1) warning", GetLastError()));
-      }
-    }
-
-    // Drop high-impact privileges not needed by the input/clipboard session worker.
-    setPrivilegeAttr(workerTok, SE_TCB_NAME, SE_PRIVILEGE_REMOVED);
-    setPrivilegeAttr(workerTok, SE_ASSIGNPRIMARYTOKEN_NAME, SE_PRIVILEGE_REMOVED);
-    setPrivilegeAttr(workerTok, SE_INCREASE_QUOTA_NAME, SE_PRIVILEGE_REMOVED);
+    // Keep SE_TCB_NAME enabled: required on Windows 7 for Winlogon/TCB operations and
+    // WTSQueryUserToken (private user clipboard directory resolution).
+    setPrivilegeAttr(workerTok, SE_TCB_NAME, SE_PRIVILEGE_ENABLED);
 
     // Try WinSta0\Default first; if unavailable (e.g. early boot pre-logon), try Winlogon.
     const wchar_t* desktops[] = {L"winsta0\\default", L"winsta0\\winlogon"};
-    bool launched = false;
+    const DWORD flagSets[] = {
+        CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS | CREATE_BREAKAWAY_FROM_JOB,
+        CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS,
+    };
     for (const wchar_t* desk : desktops) {
-      STARTUPINFOW si{};
-      si.cb = sizeof(si);
-      si.lpDesktop = const_cast<LPWSTR>(desk);
-      std::wstring cmdBuf = cmd;
-      if (CreateProcessAsUserW(workerTok, exePath.c_str(), &cmdBuf[0],
-                               nullptr, nullptr, FALSE,
-                               CREATE_NO_WINDOW | NORMAL_PRIORITY_CLASS,
-                               nullptr, workDir.empty() ? nullptr : workDir.c_str(),
-                               &si, &outPi)) {
-        launched = true;
-        OSYN_LOGI("service worker launched in session " + std::to_string(sessionId) +
-                  " (pid " + std::to_string(outPi.dwProcessId) +
-                  (enableUiAccess ? ", uiAccess=1)" : ", uiAccess=0)"));
-        break;
+      for (DWORD flags : flagSets) {
+        STARTUPINFOW si{};
+        si.cb = sizeof(si);
+        si.lpDesktop = const_cast<LPWSTR>(desk);
+        std::wstring cmdBuf = cmd;
+        if (CreateProcessAsUserW(workerTok, exePath.c_str(), &cmdBuf[0],
+                                 nullptr, nullptr, FALSE, flags,
+                                 nullptr, workDir.empty() ? nullptr : workDir.c_str(),
+                                 &si, &outPi)) {
+          OSYN_LOGI("service worker launched in session " + std::to_string(sessionId) +
+                    " (pid " + std::to_string(outPi.dwProcessId) + ", " + tokenDesc +
+                    ", desktop=" + wideToUtf8(desk) + ")");
+          return true;
+        }
+        outErr = GetLastError();
+        if (outErr != ERROR_ACCESS_DENIED) break;
       }
-      outErr = GetLastError();
     }
-    CloseHandle(workerTok);
-    return launched;
+    return false;
   };
 
   DWORD lastErr = 0;
-  bool launched = tryLaunchWithUiAccess(true, lastErr);
-  if (!launched) {
-    OSYN_LOGW(winErrStr("worker launch with uiAccess=1 failed, retrying without uiAccess", lastErr));
-    launched = tryLaunchWithUiAccess(false, lastErr);
+  bool launched = false;
+
+  // 1. Primary path (Synergy / TightVNC / RustDesk pattern): duplicate the target session's
+  //    winlogon.exe primary token directly. It already belongs to sessionId at System integrity
+  //    with the exact LogonSession/privileges expected by WinSta0\Winlogon on Windows 7+.
+  HANDLE wlTok = nullptr;
+  DWORD wlPid = 0;
+  DWORD wlErr = 0;
+  if (duplicateWinlogonPrimaryToken(sessionId, wlTok, wlPid, wlErr)) {
+    launched = tryCreateWithToken(wlTok, "token=winlogon(" + std::to_string(wlPid) + ")", lastErr);
+    CloseHandle(wlTok);
+    if (!launched) {
+      OSYN_LOGW(winErrStr("worker launch with winlogon token failed, falling back to self token", lastErr));
+    }
+  } else {
+    std::string msg = "could not duplicate winlogon.exe token for session " +
+                      std::to_string(sessionId) + ", falling back to self token";
+    OSYN_LOGW(winErrStr(msg.c_str(), wlErr));
   }
+
+  // 2. Fallback path: duplicate LocalSystem service token and retarget TokenSessionId.
+  //    Do NOT force TokenUIAccess=1 on an unsigned binary or strip SE_TCB_NAME.
+  if (!launched) {
+    HANDLE workerTok = nullptr;
+    if (DuplicateTokenEx(selfTok, MAXIMUM_ALLOWED, nullptr, SecurityImpersonation,
+                         TokenPrimary, &workerTok)) {
+      if (SetTokenInformation(workerTok, TokenSessionId, &sessionId, sizeof(sessionId))) {
+        launched = tryCreateWithToken(workerTok, "token=self-session", lastErr);
+      } else {
+        lastErr = GetLastError();
+        OSYN_LOGE(winErrStr("SetTokenInformation(TokenSessionId) failed", lastErr));
+      }
+      CloseHandle(workerTok);
+    } else {
+      lastErr = GetLastError();
+      OSYN_LOGE(winErrStr("DuplicateTokenEx failed", lastErr));
+    }
+  }
+
   CloseHandle(selfTok);
   if (!launched) {
     OSYN_LOGE(winErrStr("CreateProcessAsUserW failed", lastErr));
@@ -417,7 +490,11 @@ VOID WINAPI serviceMain(DWORD /*argc*/, LPWSTR* /*argv*/) {
 
     // Check whether existing worker exited on its own.
     if (workerProc && WaitForSingleObject(workerProc, 0) == WAIT_OBJECT_0) {
-      OSYN_LOGW("service worker exited; restarting soon");
+      DWORD exitCode = 0;
+      GetExitCodeProcess(workerProc, &exitCode);
+      char codeBuf[64];
+      std::snprintf(codeBuf, sizeof(codeBuf), "0x%08lX", static_cast<unsigned long>(exitCode));
+      OSYN_LOGW(std::string("service worker exited (code=") + codeBuf + "); restarting soon");
       stopWorker(workerProc, workerStopEv);
       workerSession = 0xFFFFFFFFu;
       if (WaitForSingleObject(stopEv, 1000) == WAIT_OBJECT_0) break;

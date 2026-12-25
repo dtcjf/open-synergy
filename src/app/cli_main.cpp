@@ -26,6 +26,71 @@ namespace {
 std::atomic<bool> g_stop{false};
 void onSignal(int) { g_stop = true; }
 
+#ifdef _WIN32
+std::atomic<bool> g_cliIsServiceRole{false};
+
+LONG WINAPI cliUnhandledCrashFilter(EXCEPTION_POINTERS* ep) {
+  SYSTEMTIME st{};
+  GetLocalTime(&st);
+  DWORD code = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionCode : 0;
+  void* addr = (ep && ep->ExceptionRecord) ? ep->ExceptionRecord->ExceptionAddress : nullptr;
+  HMODULE mod = nullptr;
+  char modUtf8[MAX_PATH] = "?";
+  uintptr_t rva = 0;
+  if (addr && GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
+                                     GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
+                                 reinterpret_cast<LPCWSTR>(addr), &mod) && mod) {
+    wchar_t modPath[MAX_PATH] = {};
+    DWORD mn = GetModuleFileNameW(mod, modPath, MAX_PATH);
+    if (mn > 0 && mn < MAX_PATH) {
+      const wchar_t* leaf = modPath;
+      for (DWORD i = 0; i < mn; ++i) {
+        if (modPath[i] == L'\\' || modPath[i] == L'/') leaf = modPath + i + 1;
+      }
+      WideCharToMultiByte(CP_UTF8, 0, leaf, -1, modUtf8, sizeof(modUtf8), nullptr, nullptr);
+    }
+    rva = reinterpret_cast<uintptr_t>(addr) - reinterpret_cast<uintptr_t>(mod);
+  }
+  char extra[96] = "";
+  if (ep && ep->ExceptionRecord && code == EXCEPTION_ACCESS_VIOLATION &&
+      ep->ExceptionRecord->NumberParameters >= 2) {
+    std::snprintf(extra, sizeof(extra), " av(op=%lu,target=%p)",
+                  static_cast<unsigned long>(ep->ExceptionRecord->ExceptionInformation[0]),
+                  reinterpret_cast<void*>(ep->ExceptionRecord->ExceptionInformation[1]));
+  }
+  char buf[512];
+  int len = std::snprintf(buf, sizeof(buf),
+                          "%04u-%02u-%02u %02u:%02u:%02u [crash] open-synergy-cli.exe pid=%lu code=0x%08lX addr=%p mod=%s+0x%lX%s\r\n",
+                          st.wYear, st.wMonth, st.wDay, st.wHour, st.wMinute, st.wSecond,
+                          static_cast<unsigned long>(GetCurrentProcessId()),
+                          static_cast<unsigned long>(code), addr, modUtf8,
+                          static_cast<unsigned long>(rva), extra);
+  if (len > 0) {
+    auto writeCrashLine = [&](const std::wstring& p) {
+      HANDLE f = CreateFileW(p.c_str(), FILE_APPEND_DATA, FILE_SHARE_READ | FILE_SHARE_WRITE,
+                             nullptr, OPEN_ALWAYS, FILE_ATTRIBUTE_NORMAL, nullptr);
+      if (f != INVALID_HANDLE_VALUE) {
+        DWORD written = 0;
+        WriteFile(f, buf, DWORD(len), &written, nullptr);
+        CloseHandle(f);
+      }
+    };
+    wchar_t tmpDir[MAX_PATH] = {};
+    DWORD tn = GetTempPathW(MAX_PATH, tmpDir);
+    if (tn > 0 && tn < MAX_PATH - 32) {
+      writeCrashLine(std::wstring(tmpDir, tn) + L"OpenSynergy-cli-crash.log");
+    }
+    if (g_cliIsServiceRole.load(std::memory_order_acquire)) {
+      wchar_t pd[MAX_PATH] = {};
+      DWORD pn = GetEnvironmentVariableW(L"ProgramData", pd, MAX_PATH);
+      std::wstring base = (pn > 0 && pn < MAX_PATH) ? std::wstring(pd, pn) : L"C:\\ProgramData";
+      writeCrashLine(base + L"\\OpenSynergy\\service.log");
+    }
+  }
+  return EXCEPTION_CONTINUE_SEARCH;
+}
+#endif
+
 void printHelp() {
   std::printf(
       "OpenSynergy CLI (v0.0.6)\n"
@@ -202,6 +267,9 @@ std::vector<std::string> collectUtf8Args(int argc, char** argv) {
 }  // namespace
 
 int main(int argc, char** argv) {
+#ifdef _WIN32
+  SetUnhandledExceptionFilter(cliUnhandledCrashFilter);
+#endif
   std::vector<std::string> args = collectUtf8Args(argc, argv);
 
   std::string configPath = "open-synergy.conf";
@@ -342,7 +410,10 @@ int main(int argc, char** argv) {
   }
 
 #ifdef _WIN32
-  if (runService) return osyn::runWindowsServiceMain();
+  if (runService) {
+    g_cliIsServiceRole.store(true, std::memory_order_release);
+    return osyn::runWindowsServiceMain();
+  }
   if (installSvc || uninstallSvc || startSvc || stopSvc || restartSvc) {
     osyn::setupServiceFileLogging("svc-cmd");
     osyn::recordServiceLastError("");
@@ -371,6 +442,7 @@ int main(int argc, char** argv) {
   }
   HANDLE workerStopHandle = nullptr;
   if (runServiceWorker) {
+    g_cliIsServiceRole.store(true, std::memory_order_release);
     osyn::setupServiceFileLogging("worker");
     if (!hasConfigArg) configPath = osyn::loadServiceConfigPath();
     if (!stopEventName.empty()) {

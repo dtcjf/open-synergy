@@ -85,6 +85,11 @@ audit_pe() {
     fi
     exit 1
   fi
+  # Guard against 32-bit MinGW-w64 GCC __cxa_thread_atexit ABI mismatch (__cdecl caller vs __thiscall dtor).
+  if i686-w64-mingw32-objdump -t "$exe" 2>/dev/null | grep -q '__cxa_thread_atexit'; then
+    echo "ERROR: $exe references __cxa_thread_atexit (non-trivial thread_local dtor crashes on i686 MinGW; use FlsAlloc)." >&2
+    exit 1
+  fi
   # Subsystem version fields are printed by objdump on PE targets; require exact 6.1 when present.
   if grep -qi 'MajorSubsystemVersion' <<< "$hdr"; then
     grep -qiE 'MajorSubsystemVersion[[:space:]]+6([^0-9]|$)' <<< "$hdr" || { echo "ERROR: MajorSubsystemVersion is not 6" >&2; exit 1; }
