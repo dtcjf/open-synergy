@@ -14,6 +14,9 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #include <iphlpapi.h>
+#ifndef IP_UNICAST_IF
+#define IP_UNICAST_IF 31
+#endif
 using SockLen = int;
 #else
 #include <arpa/inet.h>
